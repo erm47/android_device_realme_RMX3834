@@ -1,0 +1,30 @@
+# System properties for Realme Note 50 (RMX3834 / ums9230_hulk).
+# Derived from the stock Android 15 vendor prop.default (read-only stock dump).
+# Stock prop.default has no ro.crypto.* keys; FBE/metadata parameters come from
+# the stock recovery.fstab. Decryption remains unverified on physical hardware.
+
+# Platform and hardware identity
+ro.board.platform=ums9230
+ro.hardware=ums9230_hulk
+ro.boot.hardware=ums9230_hulk
+ro.product.board=ums9230_hulk
+ro.product.hardware=ums9230_hulk
+ro.vndk.version=33
+ro.product.first_api_level=33
+
+# Display and recovery UI
+ro.sf.lcd_density=320
+ro.minui.pixel_format=RGBX_8888
+ro.recovery.ui.dropscreen=1
+ro.recovery.ui.margin_height=45
+
+# USB (stock recovery USB IDs and controller)
+sys.usb.controller=musb-hdrc.0.auto
+ro.recovery.usb.vid=18D1
+ro.recovery.usb.adb.pid=D001
+ro.recovery.usb.fastboot.pid=4EE0
+
+# Dynamic partitions and virtual A/B
+ro.boot.dynamic_partitions=true
+ro.build.ab_update=true
+ro.virtual_ab.enabled=true

@@ -1,15 +1,15 @@
 name: Build OrangeFox Recovery (RMX3834)
 
-# Heavy AOSP/OrangeFox build.  It is intentionally NOT triggered by pull
-# requests.  A default GitHub-hosted ubuntu-latest runner may be too small for
-# fox_12.1 (OrangeFox documents at least 45 GB free disk for a sync and a
+# Heavy AOSP/OrangeFox build.  It is manual dispatch only
+# (`workflow_dispatch`) and is intentionally NOT triggered by pull requests or
+# branch pushes.  A default GitHub-hosted ubuntu-latest runner is below the
+# 45 GiB free-disk threshold required by this workflow's capacity check
+# (OrangeFox documents at least 45 GB free disk for a sync and a
 # 300 GB / 32 GB RAM build environment); dispatch with `runner` set to a
-# larger GitHub-hosted label or a self-hosted runner when available.  Pushes to
-# `orangefox` also trigger this workflow with all optional inputs empty; the
-# capacity check below fails fast if the default runner does not have enough
-# disk space.  Self-hosted runners must have the build dependencies (see the
-# prerequisite check below) preinstalled; disk cleanup and apt install only run
-# on ephemeral GitHub-hosted Linux runners.
+# larger GitHub-hosted label or a self-hosted runner.  Self-hosted runners
+# must have the build dependencies (see the prerequisite check below)
+# preinstalled; disk cleanup and apt install only run on ephemeral
+# GitHub-hosted Linux runners.
 #
 # fox_12.1 (OrangeFox R12.0) syncs tens of GB and takes a long time.  Optional
 # reference stock vendor_boot input (needed to preserve the stock PLATFORM
@@ -65,9 +65,6 @@ on:
         required: false
         default: ""
         type: string
-  push:
-    branches:
-      - orangefox
 
 permissions:
   contents: read

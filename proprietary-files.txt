@@ -1,0 +1,50 @@
+# Minimal audited recovery-decryption closure for RMX3834 (ums9230_hulk).
+#
+# These files are sourced from the stock Android 15 vendor partition and are
+# the exact stock files overlaid under recovery/root/vendor/ for the OrangeFox
+# recovery build. Sizes and SHA-256 hashes are recorded in
+# recovery/OVERLAY_AUDIT.md. This list is an extraction manifest for future
+# vendor/realme/RMX3834 generation (extract-files.sh); no blobs are stored here
+# and no unverified entries are listed.
+#
+# The 14 shared libraries already present in the stock recovery ramdisk
+# system/lib64/ (libc.so, libm.so, libbase.so, etc.) are intentionally not
+# listed or duplicated: prepare_recovery.py keeps the stock ramdisk copies.
+
+# KeyMint / Gatekeeper / Trusty binaries
+vendor/bin/tee_rpc
+vendor/bin/hw/android.hardware.gatekeeper@1.0-service.trusty
+vendor/bin/hw/android.hardware.security.keymint@2.0-unisoc.service.trusty
+vendor/bin/hw/vendor.sprd.hardware.trusty-service
+
+# Vendor init scripts and ueventd rules
+vendor/etc/ueventd.rc
+vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc
+vendor/etc/init/android.hardware.security.keymint@2.0-unisoc.service.trusty.rc
+vendor/etc/init/tee_rpc.rc
+vendor/etc/init/trusty-default.rc
+
+# VINTF manifests
+vendor/etc/vintf/manifest/android.hardware.gatekeeper@1.0-service.trusty.xml
+vendor/etc/vintf/manifest/android.hardware.security.keymint@2.0-unisoc.service.trusty.xml
+vendor/etc/vintf/manifest/trusty-default.xml
+
+# Vendor shared libraries
+vendor/lib64/android.hardware.common-V2-ndk.so
+vendor/lib64/android.hardware.gatekeeper@1.0.so
+vendor/lib64/android.hardware.security.keymint-V2-ndk.so
+vendor/lib64/android.hardware.security.secureclock-V1-ndk.so
+vendor/lib64/android.hardware.security.sharedsecret-V1-ndk.so
+vendor/lib64/hw/vendor.sprd.hardware.trusty-impl.so
+vendor/lib64/lib_android_keymaster_keymint_utils.so
+vendor/lib64/libclang_rt.ubsan_standalone-aarch64-android.so
+vendor/lib64/libcppbor_external.so
+vendor/lib64/libcppcose_rkp.so
+vendor/lib64/libgatekeeper.so
+vendor/lib64/libkeymaster_messages.so
+vendor/lib64/libkeymaster_portable.so
+vendor/lib64/libkeymint.so
+vendor/lib64/libpuresoftkeymasterdevice.so
+vendor/lib64/libsoft_attestation_cert.so
+vendor/lib64/libtrusty.so
+vendor/lib64/vendor.sprd.hardware.trusty-V1-ndk.so

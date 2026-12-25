@@ -1,0 +1,82 @@
+RMX3834 OrangeFox Recovery device tree
+======================================
+
+Target device: Realme Note 50 (RMX3834 / model RE5C9F / board ums9230_hulk,
+Unisoc UMS9230 / Tiger T612).
+Target recovery: OrangeFox Recovery fox_12.1 (R12.0), product twrp_RMX3834.
+Stock baseline: Android 15, SDK 35, build RMX3834export_15.H.05, fingerprint
+realme/RMX3834/RE5C9F:15/AP3A.240905.015.A2/T.R4T2.1777915073:user/release-keys.
+
+Licensing
+---------
+The device-tree makefiles, shell scripts, Python tools and documentation in
+this repository are provided under the Apache License, Version 2.0 unless a
+file states otherwise. OrangeFox Recovery is distributed under the GNU General
+Public License, version 3 or later. TWRP and Android/AOSP components retain
+their respective licenses (Apache-2.0, GPL-2.0/GPL-3.0 and others). This
+repository does not relicense any upstream component.
+
+Stock-derived artifacts
+-----------------------
+All stock-derived files were extracted locally from the read-only stock Android
+15 dump of the device. No files were downloaded and no complete system, vendor
+or super partition image is stored in this tree.
+
+The prebuilt files are minimal boot/kernel-related artifacts from the stock
+dump, with sizes and SHA-256 hashes verified by
+.github/scripts/validate_static.py:
+
+  prebuilt/kernel                    49,789,440  B  4b5ada58b94859957b53ef27f26954aca4fd3d2d4f27127ee7a9d69778685382
+  prebuilt/dtb/ums9230_hulk.dtb        134,558  B  44903d3728064d3953a8c41e1ad93202b28ad61896a5270b5fb1bbf6a28268bb
+  prebuilt/dtbo.img                   2,397,623  B  890089e188e141477e9e2b077b70c8428ef9ee97b6447d2722f477c5f10ff0cb
+  prebuilt/vendor_ramdisk00.lz4      36,105,869  B  2f87cd4f82742386470f790d9f2b9a4d74c2b7221ad421d5286be9e9af58053c
+
+The prebuilt/vendor_ramdisk00.lz4 artifact is the unmodified stock vendor_boot
+PLATFORM ramdisk used as the merge input for tools/prepare_recovery.py. The
+prebuilt/dtbo.img is the first 2,397,623 bytes of stock dtbo_a (VBMeta footer
+and padding stripped).
+
+recovery/root/ contains a curated overlay of 35 files (2,552,284 bytes): 13
+curated configuration/init/VINTF/fstab/flags files and 22 byte-identical stock
+vendor-partition closure binaries and libraries for KeyMint, Gatekeeper and
+Trusty. Provenance, sizes, SHA-256 hashes and rationale for every overlay file
+are recorded in recovery/OVERLAY_AUDIT.md. The 14 shared libraries already
+present in the stock recovery ramdisk system/lib64/ are not duplicated.
+
+proprietary-files.txt lists only that audited stock vendor recovery-decryption
+closure as an extraction manifest for future vendor/realme/RMX3834 generation.
+No proprietary blobs beyond the audited overlay closure are committed, and the
+manifest does not claim a complete proprietary blob set for a full ROM build.
+
+Stock vendor files remain the property of their respective copyright holders
+(Realme, Unisoc and other licensors) and are included only for interoperability
+with the user's own device backup.
+
+Verified boot and signing
+-------------------------
+The stock AVB signing private keys are unavailable. The BoardConfig.mk enables
+AVB with the AOSP test key (external/avb/test/data/testkey_rsa4096.pem) as a
+build-time placeholder only. Resulting images are not signed with stock keys,
+and device acceptance, vbmeta verification behavior and flashing safety have
+not been verified on physical RMX3834 hardware.
+
+Vendor_boot flashing caution
+----------------------------
+Stock vendor_boot_a/b contain a single ~36 MB PLATFORM ramdisk fragment with
+the stock vendor recovery resources and kernel modules. A fox_12.1 header-v4
+vendor_boot build using MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT and
+INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT produces a 4-byte empty PLATFORM
+fragment plus a separate RECOVERY fragment. Flashing the whole built
+vendor_boot.img may remove the stock PLATFORM resources needed for normal boot.
+Do not flash vendor_boot.img whole without a verified PLATFORM-preserving
+deployment method and verified stock vendor_boot_a/b backups.
+
+Hardware validation status
+--------------------------
+This tree has been validated statically only (makefile contracts, prebuilt
+hashes, fstab/flags, XML/JSON, init rc and ramdisk merge unit tests). It has not
+been built in CI here and has not been tested on a physical RMX3834. Display
+brightness path/max, touch input, USB behavior, KeyMint/Gatekeeper/Trusty SELinux
+and FBE decryption, AVB behavior, dynamic-partition backup/restore and boot
+behavior all remain device-pending. Deferred crDroid Android 17 full-ROM and
+SUSFS kernel work is not enabled or claimed by this tree.
