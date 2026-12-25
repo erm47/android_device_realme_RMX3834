@@ -5,12 +5,16 @@ OrangeFox Recovery `fox_12.1` (R12.0) device tree for the **Realme Note 50**
 T612).
 
 - Repository: <https://github.com/real-erm/android_device_realme_RMX3834>
-- Branch/status: **WIP snapshot on `wip`**; the final validated tree is
-  intended for the `orangefox` branch.
-- Validation status: **static validation and tool unit tests only.** The
-  workflows have not been dispatched, no AOSP/OrangeFox build has been run or
-  verified, and nothing has been tested on a physical RMX3834. Do not assume
-  Actions are green or that a default branch has been established.
+- Branch/status: `orangefox` exists and is the repository default branch
+  (pushed at commit `bda1959`); the `wip` snapshot remains.
+- Validation status: **static validation and tool unit tests only.** GitHub
+  Actions `Validate Device Tree` ran on the `orangefox` push and succeeded
+  (run [51718033505](https://github.com/real-erm/android_device_realme_RMX3834/actions/runs/51718033505);
+  unit tests, `py_compile`, `bash -n` and `validate_static.py` all passed).
+  The heavy `build-orangefox.yml` workflow has **not** been dispatched/run and
+  requires a larger or self-hosted runner (>=45 GiB free disk; 300 GB / 32 GB
+  RAM recommended). No AOSP/OrangeFox build has been run or verified, and no
+  device testing has been done.
 
 This tree targets OrangeFox Recovery first and is structured so a future
 crDroid Android 17 full-ROM product can reuse it. Full-ROM work and SUSFS
@@ -555,9 +559,14 @@ Before any flashing:
 
 ## GitHub Actions workflows
 
-Both workflow files are present and locally syntax-checked, but **have not
-been dispatched or run**. No green CI status is claimed and no default branch
-is assumed.
+Both workflow files are present and locally syntax-checked.
+`validate.yml` ran on the `orangefox` push and succeeded: run
+[51718033505](https://github.com/real-erm/android_device_realme_RMX3834/actions/runs/51718033505)
+completed all steps (unit tests, `py_compile`, `bash -n`,
+`validate_static.py`). `build-orangefox.yml` has **not** been dispatched or
+run; it is manual-dispatch only and requires a larger/self-hosted runner
+(>=45 GiB free disk; 300 GB / 32 GB RAM recommended). No device testing has
+been done.
 
 ### `.github/workflows/validate.yml`
 
@@ -749,7 +758,9 @@ formats, modes/mtimes/hardlinks), property merging, protected-file and
 repeated-run idempotency behavior of `prepare_recovery.py`, the shell wrapper,
 and stock-fixture checks when the fixture is available.
 
-No local AOSP build was run and no workflow was dispatched. Local tools
+No local AOSP build was run, and `build-orangefox.yml` has not been dispatched
+or run. The lightweight `validate.yml` workflow succeeded on GitHub Actions
+(run 51718033505); no device testing has been done. Local tools
 available during preparation included `python3`, `unpack_bootimg`,
 `mkbootimg`, `avbtool`, `bash`, `jq`, `perl` and `yq`; `make`, `gcc`,
 `mkbootfs`, `mkfs.erofs` and the `lz4` CLI were not on `PATH`. No files were
