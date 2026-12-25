@@ -1,0 +1,38 @@
+# Linker configuration for the RMX3834 recovery ramdisk.
+# Stock recovery ld.config.txt only defines dir.recovery = /system/bin.
+# Overlayed stock vendor binaries live under /vendor/bin and /vendor/bin/hw
+# and resolve their vendor and system libraries through the [vendor] section.
+# OrangeFox init.rc copies this file to /linkerconfig/ld.config.txt and
+# init.recovery.ldconfig.rc exports LD_CONFIG_FILE=/system/etc/ld.config.txt.
+
+dir.recovery = /system/bin
+dir.vendor = /vendor/bin
+
+[recovery]
+namespace.default.isolated = false
+namespace.default.search.paths = /system/${LIB}
+namespace.default.asan.search.paths = /data/asan/system/${LIB}
+namespace.default.asan.search.paths += /system/${LIB}
+namespace.default.hwasan.search.paths = /system/${LIB}/hwasan
+namespace.default.hwasan.search.paths += /system/${LIB}
+
+[vendor]
+namespace.default.isolated = false
+namespace.default.search.paths = /vendor/${LIB}
+namespace.default.search.paths += /vendor/${LIB}/hw
+namespace.default.search.paths += /system/${LIB}
+namespace.default.permitted.paths = /vendor/${LIB}
+namespace.default.permitted.paths += /vendor/${LIB}/hw
+namespace.default.permitted.paths += /system/${LIB}
+namespace.default.asan.search.paths = /data/asan/vendor/${LIB}
+namespace.default.asan.search.paths += /vendor/${LIB}
+namespace.default.asan.search.paths += /data/asan/system/${LIB}
+namespace.default.asan.search.paths += /system/${LIB}
+namespace.default.asan.permitted.paths = /data/asan/vendor/${LIB}
+namespace.default.asan.permitted.paths += /vendor/${LIB}
+namespace.default.asan.permitted.paths += /data/asan/system/${LIB}
+namespace.default.asan.permitted.paths += /system/${LIB}
+namespace.default.hwasan.search.paths = /vendor/${LIB}/hwasan
+namespace.default.hwasan.search.paths += /vendor/${LIB}
+namespace.default.hwasan.search.paths += /system/${LIB}/hwasan
+namespace.default.hwasan.search.paths += /system/${LIB}

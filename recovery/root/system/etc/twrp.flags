@@ -1,0 +1,28 @@
+# Curated TWRP/OrangeFox fox_12.1 flags for RMX3834 (ums9230_hulk).
+# Format: <mount_point> <fstype> <primary_block_device> [alt] flags=<flags>
+# All flags used below are parsed by OrangeFox fox_12.1 partition.cpp.
+# Logical entries rely on OrangeFox's built-in logical/erofs handling;
+# Prepare_Super_Volume marks individual logical partitions non-backupable
+# (the /super entry added by TWRP covers super backup). No partition.cpp or
+# partitionmanager.cpp patch is required or claimed by this overlay.
+
+# Dynamic/logical partitions from stock super
+/system         erofs  /dev/block/mapper/system          flags=display="System";logical;backup=1;flashimg=1
+/system_ext     erofs  /dev/block/mapper/system_ext      flags=display="System_ext";logical;backup=1;flashimg=1
+/vendor         erofs  /dev/block/mapper/vendor          flags=display="Vendor";logical;backup=1;flashimg=1
+/odm            erofs  /dev/block/mapper/odm             flags=display="ODM";logical;backup=1;flashimg=1
+/product        erofs  /dev/block/mapper/product         flags=display="Product";logical;backup=1;flashimg=1
+/vendor_dlkm    erofs  /dev/block/mapper/vendor_dlkm     flags=display="Vendor DLKM";logical;backup=1;flashimg=1
+/system_dlkm    erofs  /dev/block/mapper/system_dlkm     flags=display="System DLKM";logical;backup=1;flashimg=1
+
+# Boot / DTBO / AVB partitions (A/B slotselect)
+/boot           emmc   /dev/block/by-name/boot           flags=display="Boot";slotselect;backup=1;flashimg=1
+/vendor_boot    emmc   /dev/block/by-name/vendor_boot    flags=display="Vendor Boot";slotselect;backup=1;flashimg=1
+/dtbo           emmc   /dev/block/by-name/dtbo           flags=display="DTBO";slotselect;backup=1;flashimg=1
+/vbmeta         emmc   /dev/block/by-name/vbmeta         flags=display="vbmeta";slotselect;backup=1;flashimg=1
+/vbmeta_system  emmc   /dev/block/by-name/vbmeta_system  flags=display="vbmeta_system";slotselect;backup=1;flashimg=1
+/vbmeta_vendor  emmc   /dev/block/by-name/vbmeta_vendor  flags=display="vbmeta_vendor";slotselect;backup=1;flashimg=1
+
+# Removable storage
+/external_sd    vfat   /dev/block/mmcblk1p1  /dev/block/mmcblk1  flags=display="MicroSD";storage;wipeingui;removable;fsflags="utf8"
+/usb_otg        vfat   /dev/block/sda1       /dev/block/sda      flags=display="USB OTG";storage;wipeingui;removable;fsflags="utf8"

@@ -1,0 +1,67 @@
+name: Validate Device Tree
+
+# Lightweight checks only: no AOSP sync, compilation, or downloads of stock
+# images.  The heavy OrangeFox build lives in build-orangefox.yml and is never
+# triggered by pull requests.
+
+on:
+  push:
+    branches:
+      - orangefox
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-validation:
+    name: Unit tests and static validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout device tree
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run ramdisk tool unit tests
+        env:
+          # Stock 75 MB CPIO fixture and /mnt/core_jade are only present on the
+          # maintainer workstation; tests that need them skip automatically on
+          # CI.  Synthetic CPIO/LZ4 tests and the checked-in prebuilt checks
+          # still run.
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -p 'test*.py' -v
+
+      - name: Byte-compile Python tools/tests/scripts
+        run: |
+          set -euo pipefail
+          find . -path ./.git -prune -o -name '*.py' -print0 \
+            | xargs -0 -r python3 -m py_compile
+
+      - name: Syntax-check shell scripts
+        run: |
+          set -euo pipefail
+          find . -path ./.git -prune -o -name '*.sh' -print0 \
+            | xargs -0 -r -n 1 bash -n
+
+      - name: Run static device-tree validation
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/validate_static.py
