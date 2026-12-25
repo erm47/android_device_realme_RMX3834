@@ -392,10 +392,15 @@ the vendor_boot image/header variables.
   | `BOARD_PREBUILT_DTBIMAGE_DIR` | `$(DEVICE_PATH)/prebuilt/dtb` |
 
   `BOARD_MKBOOTIMG_ARGS` has no manual `--dtb`, `--vendor_cmdline` or
-  `--pagesize`; AOSP adds those from the variables above. Do not manually
-  append `bootconfig` to the cmdline; AOSP appends it when `BOARD_BOOTCONFIG`
-  is non-empty. See [Device-pending verification](#device-pending-verification)
-  for the stock duplicate `bootconfig` observation.
+  `--pagesize`; AOSP adds those from the variables above. It does pass
+  `--header_version $(BOARD_BOOT_HEADER_VERSION)` and the four load offsets
+  (`--kernel_offset`, `--ramdisk_offset`, `--tags_offset`, `--dtb_offset`),
+  because AOSP 12.1's vendor_boot rule does not forward them; without
+  `--header_version 4`, `mkbootimg` rejects the RECOVERY fragment arguments.
+  Do not manually append `bootconfig` to the cmdline; AOSP appends it when
+  `BOARD_BOOTCONFIG` is non-empty. See
+  [Device-pending verification](#device-pending-verification) for the stock
+  duplicate `bootconfig` observation.
 
 - With MOVE+INCLUDE, the header-v4 image has a **4-byte empty PLATFORM
   `vendor_ramdisk00` fragment** plus a separate **RECOVERY fragment**
