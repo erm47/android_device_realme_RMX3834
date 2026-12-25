@@ -566,16 +566,19 @@ jobs:
               echo "::warning::No reference stock vendor_boot supplied; vendor_boot.img keeps the OrangeFox 4-byte empty PLATFORM fragment and is NOT safe to flash whole. Stock PLATFORM-only references are not fixed by the current OrangeFox repack either; see README.md."
             fi
 
-            # Guard around source so a non-zero envsetup return is visible in
-            # the build log before aborting.
+            # AOSP/OrangeFox envsetup can return non-zero from its final
+            # addcompletions call after successfully sourcing vendorsetup.sh
+            # and defining lunch/mka.  Log the rc for diagnostics only, then
+            # verify lunch is actually defined before building.
             set +e
             # shellcheck disable=SC1091
             source build/envsetup.sh
             envsetup_rc=$?
             set -e
-            echo "## envsetup rc=${envsetup_rc}"
-            if [ "$envsetup_rc" -ne 0 ]; then
-              exit "$envsetup_rc"
+            echo "## envsetup rc=${envsetup_rc} (informational; not fatal)"
+            if ! type lunch >/dev/null 2>&1; then
+              echo "::error::build/envsetup.sh did not define the lunch function"
+              exit 1
             fi
             lunch twrp_RMX3834-eng
             mka adbd vendorbootimage -j"$(nproc)"
