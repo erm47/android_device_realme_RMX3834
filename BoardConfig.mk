@@ -145,7 +145,10 @@ TARGET_SYSTEM_PROP := $(DEVICE_PATH)/system.prop
 TARGET_NO_RECOVERY := true
 TW_HAS_NO_RECOVERY_PARTITION := true
 TARGET_RECOVERY_PIXEL_FORMAT := "RGBX_8888"
-BOARD_RECOVERY_IMAGE_PREPARE := $(DEVICE_PATH)/tools/prepare_recovery.sh $(TARGET_RECOVERY_ROOT_OUT)
+# Recursive assignment (=), not :=: envsetup.mk defines
+# TARGET_RECOVERY_ROOT_OUT after including BoardConfig.mk, so it must be
+# expanded when the recipe runs. A := assignment made it empty at parse time.
+BOARD_RECOVERY_IMAGE_PREPARE = $(DEVICE_PATH)/tools/prepare_recovery.sh $(TARGET_RECOVERY_ROOT_OUT)
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/system/etc/recovery.fstab
 TARGET_RECOVERY_FLAGS := $(DEVICE_PATH)/recovery/root/system/etc/twrp.flags
 
