@@ -291,6 +291,9 @@ auto-copied.
   - `PRODUCT_DEVICE := RMX3834`
   - `PRODUCT_NAME := twrp_RMX3834` (must remain this so OrangeFox derives
     `FOX_DEVICE=RMX3834` from `TARGET_PRODUCT`)
+  - `PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true` (product variable; AOSP marks
+    product variables readonly before `BoardConfig.mk` is evaluated, so this
+    must live here rather than in `BoardConfig.mk`)
   - `PRODUCT_BRAND := realme`, `PRODUCT_MODEL := RMX3834`,
     `PRODUCT_MANUFACTURER := realme`, `PRODUCT_GMS_CLIENTID_BASE := android-oppo`
   - `PRODUCT_BUILD_PROP_OVERRIDES` for `TARGET_DEVICE="RMX3834"` and
@@ -335,19 +338,24 @@ auto-copied.
 ```make
 ifeq ($(TARGET_PRODUCT),twrp_RMX3834)
     TARGET_NO_KERNEL := true
-    PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true
 else
     # Future crDroid Android 17 full-ROM product: kernel-backed build.
     TARGET_NO_KERNEL := false
-    PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true
 endif
 ```
 
-- Recovery product `twrp_RMX3834`: `TARGET_NO_KERNEL := true`,
-  `PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true`, **no**
-  `BOARD_RECOVERYIMAGE_PARTITION_SIZE`, build target `vendorbootimage`
-  (not `recoveryimage`). Also `TARGET_NO_RECOVERY := true`,
-  `TW_HAS_NO_RECOVERY_PARTITION := true`, `TW_EXCLUDE_NANO := true`.
+`PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true` is set in `twrp_RMX3834.mk`
+(product makefile), not in `BoardConfig.mk`: AOSP marks product variables
+readonly before `BoardConfig.mk` runs, so assigning it there fails at lunch.
+`BoardConfig.mk` keeps the `TARGET_PRODUCT` branch for `TARGET_NO_KERNEL` and
+the vendor_boot image/header variables.
+
+- Recovery product `twrp_RMX3834`: `TARGET_NO_KERNEL := true` from the
+  `BoardConfig.mk` branch and `PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true` from
+  `twrp_RMX3834.mk`; **no** `BOARD_RECOVERYIMAGE_PARTITION_SIZE`, build target
+  `vendorbootimage` (not `recoveryimage`). Also
+  `TARGET_NO_RECOVERY := true`, `TW_HAS_NO_RECOVERY_PARTITION := true`,
+  `TW_EXCLUDE_NANO := true`.
 - `BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 104857600`.
 - Common build flags: `BUILD_BROKEN_DUP_RULES := true`,
   `ALLOW_MISSING_DEPENDENCIES := true`.
@@ -840,7 +848,8 @@ Not started or enabled by this tree:
 
 - **crDroid Android 17 full-ROM:** the device tree keeps a `TARGET_PRODUCT`
   branch for a future full-ROM product (`else` branch in `BoardConfig.mk` sets
-  `TARGET_NO_KERNEL := false` and `PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true`),
+  `TARGET_NO_KERNEL := false`; the product makefile sets
+  `PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true`),
   reserves stock partition sizes (`boot` 64 MiB, `init_boot` 8 MiB, `dtbo`
   8 MiB, `vendor_boot` 100 MiB) and keeps the stock super/group layout
   (8,388,608,000 bytes; group `group_unisoc_a` size 8,384,413,696 with 4 MiB

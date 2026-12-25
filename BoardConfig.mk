@@ -72,12 +72,10 @@ AB_OTA_PARTITIONS += \
 # product; future full-ROM products branch to a kernel-backed build.
 ifeq ($(TARGET_PRODUCT),twrp_RMX3834)
     TARGET_NO_KERNEL := true
-    PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true
 else
     # Future crDroid Android 17 full-ROM product: kernel-backed build.
     # Provisioning $(PRODUCT_OUT)/kernel from prebuilt/kernel stays deferred.
     TARGET_NO_KERNEL := false
-    PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true
 endif
 BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 104857600
 
