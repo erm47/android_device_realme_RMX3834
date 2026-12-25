@@ -196,7 +196,9 @@ The recovery overlay is curated and audited in
 `BoardConfig.mk` drives the merge in AOSP recovery preparation:
 
 ```make
-BOARD_RECOVERY_IMAGE_PREPARE := $(DEVICE_PATH)/tools/prepare_recovery.sh $(TARGET_RECOVERY_ROOT_OUT)
+# Recursive assignment: TARGET_RECOVERY_ROOT_OUT is defined later in envsetup.mk,
+# so it must expand when the recipe runs; ':=' would expand it to empty.
+BOARD_RECOVERY_IMAGE_PREPARE = $(DEVICE_PATH)/tools/prepare_recovery.sh $(TARGET_RECOVERY_ROOT_OUT)
 ```
 
 `tools/prepare_recovery.sh` validates its first argument and execs
