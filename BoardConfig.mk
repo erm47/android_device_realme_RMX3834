@@ -101,6 +101,16 @@ BOARD_RAMDISK_OFFSET := 0x05400000
 BOARD_TAGS_OFFSET := 0x00000100
 BOARD_DTB_OFFSET := 0x01f00000
 
+# AOSP 12.1's vendor_boot rule passes --base/--pagesize/--vendor_cmdline/--dtb/
+# --vendor_bootconfig, but not --header_version or the load offsets, so pass
+# them here. Without --header_version 4, mkbootimg rejects the RECOVERY
+# fragment arguments (--ramdisk_type/--ramdisk_name/--vendor_ramdisk_fragment).
+BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION)
+BOARD_MKBOOTIMG_ARGS += --kernel_offset $(BOARD_KERNEL_OFFSET)
+BOARD_MKBOOTIMG_ARGS += --ramdisk_offset $(BOARD_RAMDISK_OFFSET)
+BOARD_MKBOOTIMG_ARGS += --tags_offset $(BOARD_TAGS_OFFSET)
+BOARD_MKBOOTIMG_ARGS += --dtb_offset $(BOARD_DTB_OFFSET)
+
 BOARD_KERNEL_CMDLINE := console=ttyS1,115200n8
 BOARD_BOOTCONFIG := androidboot.hardware=ums9230_hulk androidboot.dtbo_idx=0
 BOARD_PREBUILT_DTBIMAGE_DIR := $(DEVICE_PATH)/prebuilt/dtb
