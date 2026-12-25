@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+# Board recovery init for Realme Note 50 / RMX3834 (ums9230_hulk).
+# bootconfig sets androidboot.hardware=ums9230_hulk, which AOSP init maps
+# to ro.hardware=ums9230_hulk, so OrangeFox init.rc imports this file.
+
+import /init.recovery.common.rc
+
+# OrangeFox etc/init.rc only starts class default on boot.  The stock
+# vendor rc files under /vendor/etc/init put tee_rpc in core, trusty and
+# gatekeeper in hal, and keymint in early_hal.
+on boot
+    class_start core
+    class_start hal
+    class_start early_hal

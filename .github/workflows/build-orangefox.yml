@@ -1,0 +1,920 @@
+name: Build OrangeFox Recovery (RMX3834)
+
+# Heavy AOSP/OrangeFox build.  It is intentionally NOT triggered by pull
+# requests.  A default GitHub-hosted ubuntu-latest runner may be too small for
+# fox_12.1 (OrangeFox documents at least 45 GB free disk for a sync and a
+# 300 GB / 32 GB RAM build environment); dispatch with `runner` set to a
+# larger GitHub-hosted label or a self-hosted runner when available.  Pushes to
+# `orangefox` also trigger this workflow with all optional inputs empty; the
+# capacity check below fails fast if the default runner does not have enough
+# disk space.  Self-hosted runners must have the build dependencies (see the
+# prerequisite check below) preinstalled; disk cleanup and apt install only run
+# on ephemeral GitHub-hosted Linux runners.
+#
+# fox_12.1 (OrangeFox R12.0) syncs tens of GB and takes a long time.  Optional
+# reference stock vendor_boot input (needed to preserve the stock PLATFORM
+# vendor ramdisk/resources in the resulting vendor_boot.img):
+#   * artifact route: reference_vendor_boot_artifact + reference_vendor_boot_run_id
+#     (the artifact must exist in a previous run in this repository; requires
+#     actions:read, which is granted below)
+#   * URL route: reference_vendor_boot_url (HTTPS only; URL contents are not
+#     printed because signed URLs may contain credentials)
+# Never commit the 100 MB stock vendor_boot image to this repository.
+#
+# IMPORTANT: OrangeFox_A12.sh process_reference_vendor_boot_image() only
+# replaces a recovery fragment that already exists in the reference image.
+# Stock RMX3834 vendor_boot_a/b unpack with magiskboot to a single PLATFORM
+# file (vendor_ramdisk/ramdisk.cpio) and have no recovery fragment, so the
+# OrangeFox repack silently does nothing for them.  The post-build verify step
+# below fails if a reference was requested and vendor_boot.img still has an
+# empty PLATFORM fragment.  Do NOT whole-flash the built vendor_boot.img.  See
+# README.md before flashing anything.
+#
+# graphics_drm audit: the OrangeFox fox_12.1 minuitwrp/graphics_drm.cpp is the
+# upstream atomic-DRM implementation and is kept as-is.  The older
+# issue_atomic/graphics_drm.cpp found in RMX3760 reference trees is a legacy
+# non-atomic DRM port with error-path bugs (double drmModeFreeResources, NULL
+# dereferences) and has no RMX3834 validation evidence, so it is intentionally
+# NOT copied over minuitwrp/graphics_drm.cpp by this workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (larger GitHub-hosted or self-hosted; letters/digits/._- only)"
+        required: false
+        default: ubuntu-latest
+        type: string
+      reference_vendor_boot_artifact:
+        description: "Optional artifact name containing a stock vendor_boot image (requires run id)"
+        required: false
+        default: ""
+        type: string
+      reference_vendor_boot_run_id:
+        description: "Prior workflow run ID that contains reference_vendor_boot_artifact"
+        required: false
+        default: ""
+        type: string
+      reference_vendor_boot_url:
+        description: "Optional HTTPS URL to a stock vendor_boot image (alternative to artifact)"
+        required: false
+        default: ""
+        type: string
+      of_default_keymaster_version:
+        description: "Optional OF_DEFAULT_KEYMASTER_VERSION (leave empty unless verified; stock uses KeyMint 2.0)"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches:
+      - orangefox
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: build-orangefox-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate dispatch inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.validate.outputs.runner }}
+    steps:
+      - name: Validate inputs before selecting build runner
+        id: validate
+        env:
+          INPUT_RUNNER: ${{ inputs.runner }}
+          INPUT_REFERENCE_ARTIFACT: ${{ inputs.reference_vendor_boot_artifact }}
+          INPUT_REFERENCE_RUN_ID: ${{ inputs.reference_vendor_boot_run_id }}
+          INPUT_REFERENCE_URL: ${{ inputs.reference_vendor_boot_url }}
+          INPUT_KEYMASTER_VERSION: ${{ inputs.of_default_keymaster_version }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          fail() {
+            echo "::error::$*"
+            exit 1
+          }
+
+          runner="${INPUT_RUNNER:-}"
+          if [ -z "$runner" ]; then
+            runner="ubuntu-latest"
+          fi
+          if ! [[ "$runner" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            fail "runner label must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+          fi
+
+          artifact="${INPUT_REFERENCE_ARTIFACT:-}"
+          run_id="${INPUT_REFERENCE_RUN_ID:-}"
+          url="${INPUT_REFERENCE_URL:-}"
+          keymaster="${INPUT_KEYMASTER_VERSION:-}"
+
+          if [ -n "$artifact" ]; then
+            if ! [[ "$artifact" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$ ]]; then
+              fail "reference_vendor_boot_artifact must be 1-255 chars of letters, digits, '.', '_' or '-'"
+            fi
+            if [ -z "$run_id" ]; then
+              fail "reference_vendor_boot_run_id is required when reference_vendor_boot_artifact is set"
+            fi
+            if [ -n "$url" ]; then
+              fail "Set either reference_vendor_boot_artifact (+ run id) or reference_vendor_boot_url, not both"
+            fi
+          fi
+          if [ -n "$run_id" ]; then
+            if [ -z "$artifact" ]; then
+              fail "reference_vendor_boot_run_id requires reference_vendor_boot_artifact"
+            fi
+            if ! [[ "$run_id" =~ ^[0-9]{1,20}$ ]] || ! [[ "$run_id" =~ [1-9] ]]; then
+              fail "reference_vendor_boot_run_id must be a positive numeric workflow run ID"
+            fi
+          fi
+          if [ -n "$url" ]; then
+            if [ "${#url}" -gt 2048 ]; then
+              fail "reference_vendor_boot_url is too long (max 2048 characters)"
+            fi
+            if ! [[ "$url" == https://* ]]; then
+              fail "reference_vendor_boot_url must be an https:// URL"
+            fi
+            if [[ "$url" =~ [[:space:][:cntrl:]] ]]; then
+              fail "reference_vendor_boot_url must not contain whitespace or control characters"
+            fi
+          fi
+          if [ -n "$keymaster" ]; then
+            if [ "${#keymaster}" -gt 16 ] || ! [[ "$keymaster" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+              fail "of_default_keymaster_version must look like 4.1 (or be empty)"
+            fi
+          fi
+
+          {
+            echo "runner=$runner"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ -n "$artifact" ]; then
+            echo "Dispatch input validation passed: runner=${runner}, reference=artifact (run ${run_id})"
+          elif [ -n "$url" ]; then
+            echo "Dispatch input validation passed: runner=${runner}, reference=https URL"
+          else
+            echo "Dispatch input validation passed: runner=${runner}, no reference vendor_boot"
+          fi
+          if [ -n "$keymaster" ]; then
+            echo "OF_DEFAULT_KEYMASTER_VERSION will be set to ${keymaster}"
+          else
+            echo "OF_DEFAULT_KEYMASTER_VERSION left unset (stock uses KeyMint 2.0)"
+          fi
+
+  build-orangefox:
+    name: Build OrangeFox fox_12.1 for RMX3834
+    needs: prepare
+    # GitHub-hosted runners cap a job at 6 hours; self-hosted runners can raise
+    # this value to match their capacity.
+    timeout-minutes: 360
+    runs-on: ${{ needs.prepare.outputs.runner }}
+
+    steps:
+      - name: Show runner environment
+        run: |
+          set -euo pipefail
+          echo "Runner environment: ${{ runner.environment }}"
+          echo "Runner name: ${RUNNER_NAME:-unknown}"
+          uname -a
+          echo "CPU count: $(nproc)"
+          free -h || true
+          df -h . || true
+
+      # Free disk space only on ephemeral GitHub-hosted Ubuntu images.  Never
+      # delete files on a self-hosted runner or custom label.
+      - name: Free disk space (GitHub-hosted Ubuntu only)
+        if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          echo "Disk usage before cleanup:"
+          df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache \
+            /usr/local/share/chromium || true
+          sudo apt-get clean || true
+          if command -v docker >/dev/null 2>&1; then
+            docker system prune -af --volumes >/dev/null 2>&1 || true
+          fi
+          echo "Disk usage after cleanup:"
+          df -h /
+
+      - name: Install build dependencies (GitHub-hosted Ubuntu only)
+        if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y \
+            git-core \
+            gnupg \
+            flex \
+            bison \
+            build-essential \
+            gcc-multilib \
+            g++-multilib \
+            gperf \
+            bc \
+            zip \
+            unzip \
+            curl \
+            zlib1g-dev \
+            libc6-dev-i386 \
+            libncurses-dev \
+            libssl-dev \
+            libelf-dev \
+            x11proto-core-dev \
+            libx11-dev \
+            libgl1-mesa-dev \
+            libxml2-utils \
+            xsltproc \
+            fontconfig \
+            python3 \
+            binutils \
+            file \
+            rsync \
+            device-tree-compiler \
+            libfdt-dev \
+            cpio \
+            lz4
+          sudo apt-get clean
+
+      - name: Ensure python resolves to python3
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            echo "::error::python3 is not installed"
+            exit 1
+          fi
+          if command -v python >/dev/null 2>&1 && \
+             python -c 'import sys; raise SystemExit(0 if sys.version_info.major == 3 else 1)' >/dev/null 2>&1; then
+            echo "python already resolves to Python 3: $(command -v python)"
+          else
+            mkdir -p "$HOME/.local/bin"
+            ln -sf "$(command -v python3)" "$HOME/.local/bin/python"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            echo "Queued Python 3 symlink in $HOME/.local/bin for subsequent steps"
+          fi
+
+      - name: Check build prerequisites
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          missing=()
+          for cmd in \
+            git curl python3 make gcc g++ flex bison gperf bc zip unzip \
+            perl rsync file cpio lz4 patch diff tar gzip rm cp mv mkdir \
+            sha256sum nproc head stat od awk sed find xargs; do
+            if ! command -v "$cmd" >/dev/null 2>&1; then
+              missing+=("$cmd")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required commands: ${missing[*]}"
+            echo "GitHub-hosted Ubuntu runners install these automatically; self-hosted runners must provision them (and the AOSP build dependencies) in advance."
+            exit 1
+          fi
+          echo "All required host commands are available."
+
+      - name: Check free disk capacity
+        run: |
+          set -euo pipefail
+          min_kib=$((45 * 1024 * 1024))
+          avail_kib=$(df -Pk . | awk 'NR==2 {print $4}')
+          if ! [[ "$avail_kib" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not determine free disk space for the workspace"
+            exit 1
+          fi
+          echo "Available space in workspace filesystem: $((avail_kib / 1024 / 1024)) GiB"
+          df -h .
+          if [ "$avail_kib" -lt "$min_kib" ]; then
+            echo "::error::OrangeFox fox_12.1 sync needs at least 45 GiB free (300 GB recommended for a full build environment); only $((avail_kib / 1024 / 1024)) GiB available. Dispatch with a larger GitHub-hosted runner label or a self-hosted runner with sufficient disk."
+            exit 1
+          fi
+
+      - name: Install repo tool
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/bin"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --retry 3 --retry-delay 5 \
+            https://storage.googleapis.com/git-repo-downloads/repo \
+            --output "$HOME/bin/repo"
+          test -s "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          case ":$PATH:" in
+            *":$HOME/bin:"*) ;;
+            *) echo "$HOME/bin" >> "$GITHUB_PATH" ;;
+          esac
+          echo "repo launcher downloaded to $HOME/bin/repo"
+
+      - name: Sync OrangeFox sources (fox_12.1)
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          # Self-hosted runners keep workspaces between runs.  The sync script
+          # reinitializes and patches its manifest, which is not safe to apply
+          # twice in place, so remove only our generated directories first.
+          rm -rf "$GITHUB_WORKSPACE/OrangeFox_sync" "$GITHUB_WORKSPACE/workspace"
+          if ! git config --global --get user.name >/dev/null 2>&1; then
+            git config --global user.name "github-actions"
+          fi
+          if ! git config --global --get user.email >/dev/null 2>&1; then
+            git config --global user.email "github-actions@users.noreply.github.com"
+          fi
+          git clone --depth 1 https://gitlab.com/OrangeFox/sync.git "$GITHUB_WORKSPACE/OrangeFox_sync"
+          cd "$GITHUB_WORKSPACE/OrangeFox_sync"
+          bash ./orangefox_sync.sh --branch 12.1 --path "$GITHUB_WORKSPACE/workspace"
+          for required in \
+            "$GITHUB_WORKSPACE/workspace/build/envsetup.sh" \
+            "$GITHUB_WORKSPACE/workspace/bootable/recovery/minuitwrp/graphics_drm.cpp" \
+            "$GITHUB_WORKSPACE/workspace/vendor/recovery/OrangeFox_A12.sh" \
+            "$GITHUB_WORKSPACE/workspace/vendor/twrp"; do
+            if [ ! -e "$required" ]; then
+              echo "::error::OrangeFox sync did not produce expected path: $required"
+              exit 1
+            fi
+          done
+          if [ ! -x "$GITHUB_WORKSPACE/workspace/vendor/recovery/tools/magiskboot" ]; then
+            echo "::error::OrangeFox sync did not produce executable vendor/recovery/tools/magiskboot"
+            exit 1
+          fi
+          echo "OrangeFox fox_12.1 sync completed."
+
+      - name: Checkout device tree into OrangeFox workspace
+        uses: actions/checkout@v4
+        with:
+          path: workspace/device/realme/RMX3834
+          persist-credentials: false
+
+      - name: Verify device tree placement
+        run: |
+          set -euo pipefail
+          dt="$GITHUB_WORKSPACE/workspace/device/realme/RMX3834"
+          for required in BoardConfig.mk AndroidProducts.mk twrp_RMX3834.mk vendorsetup.sh; do
+            if [ ! -f "$dt/$required" ]; then
+              echo "::error::Missing device tree file after checkout: device/realme/RMX3834/$required"
+              exit 1
+            fi
+          done
+          echo "Device tree checked out at workspace/device/realme/RMX3834"
+
+      - name: Download reference vendor_boot artifact
+        if: ${{ inputs.reference_vendor_boot_artifact != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.reference_vendor_boot_artifact }}
+          path: reference_vendor_boot
+          run-id: ${{ inputs.reference_vendor_boot_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Download reference vendor_boot URL
+        if: ${{ inputs.reference_vendor_boot_url != '' }}
+        env:
+          REFERENCE_VENDOR_BOOT_URL: ${{ inputs.reference_vendor_boot_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p reference_vendor_boot
+          part="reference_vendor_boot/vendor_boot.img.part"
+          trap 'rm -f -- "$part"' EXIT
+          curl --fail --location --silent --show-error \
+            --proto '=https' --proto-redir '=https' --tlsv1.2 --globoff \
+            --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 1800 \
+            --max-filesize 268435456 \
+            --output "$part" \
+            "$REFERENCE_VENDOR_BOOT_URL"
+          mv -f -- "$part" reference_vendor_boot/vendor_boot.img
+          trap - EXIT
+          ls -lh reference_vendor_boot/vendor_boot.img
+
+      - name: Resolve reference vendor_boot path
+        id: reference_vendor_boot
+        env:
+          REQUESTED: ${{ inputs.reference_vendor_boot_artifact != '' || inputs.reference_vendor_boot_url != '' }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          if [ "$REQUESTED" != "true" ]; then
+            echo "No reference vendor_boot requested."
+            echo "path=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ref=""
+          all_files=()
+          if [ -d reference_vendor_boot ]; then
+            mapfile -d '' all_files < <(find reference_vendor_boot -type f -print0 | sort -z)
+          fi
+          if [ "${#all_files[@]}" -eq 1 ]; then
+            ref="${all_files[0]}"
+          elif [ "${#all_files[@]}" -gt 1 ]; then
+            matches=()
+            others=()
+            for f in "${all_files[@]}"; do
+              base=$(basename -- "$f")
+              case "$base" in
+                vendor_boot.img|vendor_boot.bin|vendor_boot_a|vendor_boot_b|vendor_boot|vendor_boot_*.img|vendor_boot_*.bin)
+                  matches+=("$f")
+                  ;;
+                *.sha256|*.md5|*.txt|*.json|*.log|SHA256SUMS|MD5SUMS)
+                  ;;
+                *)
+                  others+=("$f")
+                  ;;
+              esac
+            done
+            if [ "${#matches[@]}" -ge 1 ]; then
+              ref="${matches[0]}"
+              if [ "${#matches[@]}" -gt 1 ]; then
+                echo "::warning::Multiple candidate vendor_boot images found; using $(basename -- "$ref") (prefer a single-image artifact)"
+              fi
+            elif [ "${#others[@]}" -eq 1 ]; then
+              ref="${others[0]}"
+            else
+              echo "::error::Reference vendor_boot was requested but multiple files were found and none has a recognizable vendor_boot image name"
+              exit 1
+            fi
+          fi
+          if [ -z "$ref" ]; then
+            echo "::error::Reference vendor_boot was requested but no image file was found"
+            exit 1
+          fi
+          if [[ "$ref" == *[[:cntrl:]]* ]]; then
+            echo "::error::Reference vendor_boot path contains control characters"
+            exit 1
+          fi
+          abs_ref="$GITHUB_WORKSPACE/$ref"
+          if [ ! -f "$abs_ref" ] || [ ! -s "$abs_ref" ]; then
+            echo "::error::Reference vendor_boot is not a non-empty regular file: $ref"
+            exit 1
+          fi
+          size=$(stat -c '%s' -- "$abs_ref")
+          if [ "$size" -lt 4096 ] || [ "$size" -gt 268435456 ]; then
+            echo "::error::Reference vendor_boot size ($size bytes) is outside the expected 4 KiB..256 MiB range"
+            exit 1
+          fi
+          magic=$(head -c 8 -- "$abs_ref")
+          if [ "$magic" != "VNDRBOOT" ]; then
+            echo "::error::Reference file does not start with the VNDRBOOT magic: $ref"
+            exit 1
+          fi
+          header_version=$(od -An -tu4 -j 8 -N 4 -- "$abs_ref" | tr -d '[:space:]')
+          if [ "$header_version" != "4" ]; then
+            echo "::error::Reference vendor_boot header version is '${header_version:-unknown}', expected 4 (RMX3834 stock vendor_boot is header v4)"
+            exit 1
+          fi
+          echo "Reference vendor_boot image: $abs_ref"
+          echo "size=${size} header_version=${header_version}"
+          sha256sum "$abs_ref"
+          echo "path=$abs_ref" >> "$GITHUB_OUTPUT"
+
+      - name: Keep upstream OrangeFox graphics_drm.cpp
+        run: |
+          set -euo pipefail
+          upstream="$GITHUB_WORKSPACE/workspace/bootable/recovery/minuitwrp/graphics_drm.cpp"
+          if [ ! -s "$upstream" ]; then
+            echo "::error::Synced OrangeFox tree is missing minuitwrp/graphics_drm.cpp"
+            exit 1
+          fi
+          sha256sum "$upstream"
+          echo "Using upstream OrangeFox fox_12.1 minuitwrp/graphics_drm.cpp (atomic DRM); no device-tree override is applied."
+          legacy="$GITHUB_WORKSPACE/workspace/device/realme/RMX3834/issue_atomic/graphics_drm.cpp"
+          if [ -f "$legacy" ]; then
+            echo "::warning::issue_atomic/graphics_drm.cpp exists in the device tree but is intentionally NOT copied over minuitwrp/graphics_drm.cpp: it is an older non-atomic DRM implementation with error-path bugs and has not been validated on RMX3834."
+          fi
+
+      - name: Prepare build tree stubs and locate tools
+        env:
+          HAS_REFERENCE: ${{ steps.reference_vendor_boot.outputs.path != '' }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/workspace"
+          test -s build/envsetup.sh
+          test -s bootable/recovery/minuitwrp/graphics_drm.cpp
+          test -f vendor/recovery/OrangeFox_A12.sh
+          # OrangeFox's patched build/envsetup.sh sources
+          # vendor/twrp/build/envsetup.sh; the TWRP vendor tree may not ship it.
+          mkdir -p vendor/twrp/build
+          if [ ! -e vendor/twrp/build/envsetup.sh ]; then
+            : > vendor/twrp/build/envsetup.sh
+          fi
+          # orangefox_envsetup() checks this file with -s and then truncates it;
+          # provide a non-empty stub only when it is missing or empty.
+          vts_mk="frameworks/base/services/core/xsd/vts/Android.mk"
+          if [ ! -s "$vts_mk" ]; then
+            mkdir -p "$(dirname "$vts_mk")"
+            printf '# stub for OrangeFox envsetup check\n' > "$vts_mk"
+          fi
+          magiskboot=""
+          for candidate in vendor/recovery/tools/magiskboot vendor/twrp/tools/magiskboot; do
+            if [ -x "$candidate" ]; then
+              magiskboot="$candidate"
+              break
+            fi
+          done
+          if [ -z "$magiskboot" ]; then
+            magiskboot=$(find vendor -type f -path '*/tools/magiskboot' -perm -u+x -print -quit 2>/dev/null || true)
+          fi
+          if [ -n "$magiskboot" ]; then
+            echo "magiskboot found: $magiskboot"
+            sha256sum "$magiskboot"
+          elif [ "$HAS_REFERENCE" = "true" ]; then
+            echo "::error::magiskboot not found under vendor/recovery/tools or vendor/twrp/tools; cannot repack reference vendor_boot"
+            exit 1
+          else
+            echo "::warning::magiskboot not found under vendor/recovery/tools or vendor/twrp/tools; reference repack and v4 ZIP installer may be unavailable"
+          fi
+
+      - name: Build OrangeFox (fox_12.1 R12.0)
+        id: build
+        working-directory: workspace
+        env:
+          INPUT_OF_DEFAULT_KEYMASTER_VERSION: ${{ inputs.of_default_keymaster_version }}
+          INPUT_REFERENCE_VENDOR_BOOT_IMAGE: ${{ steps.reference_vendor_boot.outputs.path }}
+        run: |
+          set -eo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          {
+            set -eo pipefail
+            export FOX_BUILD_DEVICE=RMX3834
+            export FOX_AB_DEVICE=1
+            export FOX_VIRTUAL_AB_DEVICE=1
+            export FOX_VANILLA_BUILD=1
+            export FOX_VENDOR_BOOT_RECOVERY=1
+            export ALLOW_MISSING_DEPENDENCIES=true
+            export LC_ALL=C
+            export LANG=C
+
+            if [ -n "${INPUT_OF_DEFAULT_KEYMASTER_VERSION:-}" ]; then
+              export OF_DEFAULT_KEYMASTER_VERSION="$INPUT_OF_DEFAULT_KEYMASTER_VERSION"
+              echo "-- OF_DEFAULT_KEYMASTER_VERSION=${OF_DEFAULT_KEYMASTER_VERSION}"
+            else
+              echo "-- OF_DEFAULT_KEYMASTER_VERSION is unset (stock uses KeyMint 2.0; do not force 4.1 blindly)"
+            fi
+            if [ -n "${INPUT_REFERENCE_VENDOR_BOOT_IMAGE:-}" ]; then
+              export FOX_REFERENCE_VENDOR_BOOT_IMAGE="$INPUT_REFERENCE_VENDOR_BOOT_IMAGE"
+              echo "-- FOX_REFERENCE_VENDOR_BOOT_IMAGE=${FOX_REFERENCE_VENDOR_BOOT_IMAGE}"
+            else
+              echo "::warning::No reference stock vendor_boot supplied; vendor_boot.img keeps the OrangeFox 4-byte empty PLATFORM fragment and is NOT safe to flash whole. Stock PLATFORM-only references are not fixed by the current OrangeFox repack either; see README.md."
+            fi
+
+            # Guard around source so a non-zero envsetup return is visible in
+            # the build log before aborting.
+            set +e
+            # shellcheck disable=SC1091
+            source build/envsetup.sh
+            envsetup_rc=$?
+            set -e
+            echo "## envsetup rc=${envsetup_rc}"
+            if [ "$envsetup_rc" -ne 0 ]; then
+              exit "$envsetup_rc"
+            fi
+            lunch twrp_RMX3834-eng
+            mka adbd vendorbootimage -j"$(nproc)"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/artifacts/build.log"
+
+      - name: Verify reference vendor_boot was actually repacked
+        if: always() && steps.reference_vendor_boot.outputs.path != ''
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -euo pipefail
+          artifacts="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$artifacts"
+          img="$GITHUB_WORKSPACE/workspace/out/target/product/RMX3834/vendor_boot.img"
+          rm -f "$artifacts/REFERENCE_MERGE_VERIFIED.txt" \
+            "$artifacts/REFERENCE_MERGE_UNVERIFIED.txt" \
+            "$artifacts/DO_NOT_FLASH_WHOLE.txt"
+          if [ ! -f "$img" ]; then
+            printf 'No built vendor_boot.img was produced to verify; do not flash anything whole.\n' \
+              > "$artifacts/DO_NOT_FLASH_WHOLE.txt"
+            if [ "${BUILD_OUTCOME:-}" = "success" ]; then
+              echo "::error::Build step reported success, but vendor_boot.img was not produced; nothing is verified for flashing"
+              exit 1
+            fi
+            echo "::warning::Reference vendor_boot was supplied, but the build did not produce vendor_boot.img (build outcome: ${BUILD_OUTCOME:-unknown}); see build.log"
+            exit 0
+          fi
+          python3 - "$img" "$artifacts" <<'PY'
+          import os
+          import struct
+          import sys
+
+          img_path, artifacts = sys.argv[1], sys.argv[2]
+          type_names = {0: "NONE", 1: "PLATFORM", 2: "RECOVERY", 3: "DLKM"}
+
+          def write_artifact(name, message):
+              path = os.path.join(artifacts, name)
+              with open(path, "w", encoding="utf-8") as fh:
+                  fh.write(message if message.endswith("\n") else message + "\n")
+
+          def fail_unverified(message):
+              write_artifact("REFERENCE_MERGE_UNVERIFIED.txt", message)
+              print("::error::" + message)
+              sys.exit(1)
+
+          def fail_unsafe(message):
+              write_artifact("DO_NOT_FLASH_WHOLE.txt", message)
+              print("::error::" + message)
+              sys.exit(1)
+
+          try:
+              file_size = os.path.getsize(img_path)
+              with open(img_path, "rb") as fh:
+                  header = fh.read(2128)
+          except OSError as exc:
+              fail_unverified("Could not read built vendor_boot.img: %s" % exc)
+
+          if len(header) < 28 or header[:8] != b"VNDRBOOT":
+              fail_unverified("Built vendor_boot.img does not have VNDRBOOT magic; reference merge cannot be verified")
+
+          header_version, page_size, _kaddr, _raddr, vendor_ramdisk_size = struct.unpack_from("<5I", header, 8)
+          if page_size < 2048 or page_size > 131072 or (page_size & (page_size - 1)) != 0:
+              fail_unverified("Built vendor_boot.img has invalid page_size=%d" % page_size)
+
+          entries = []
+          if header_version <= 3:
+              if vendor_ramdisk_size:
+                  entries.append({"type": 1, "size": vendor_ramdisk_size, "name": "vendor_ramdisk"})
+          else:
+              if len(header) < 2128:
+                  fail_unverified("Built vendor_boot.img has a truncated v4 header")
+              header_size, dtb_size = struct.unpack_from("<II", header, 2096)
+              table_size, entry_num, entry_size, _bootconfig_size = struct.unpack_from("<4I", header, 2112)
+              if header_size < 2128 or entry_num == 0 or entry_num > 64 or entry_size < 108:
+                  fail_unverified("Built vendor_boot.img has invalid v4 header/table geometry")
+              if table_size < entry_num * entry_size:
+                  fail_unverified("Built vendor_boot.img vendor ramdisk table size is inconsistent")
+              pages = lambda n: (n + page_size - 1) // page_size
+              table_offset = page_size * (pages(header_size) + pages(vendor_ramdisk_size) + pages(dtb_size))
+              if table_offset + entry_num * entry_size > file_size:
+                  fail_unverified("Built vendor_boot.img vendor ramdisk table extends past end of file")
+              try:
+                  with open(img_path, "rb") as fh:
+                      fh.seek(table_offset)
+                      for _idx in range(entry_num):
+                          raw = fh.read(entry_size)
+                          if len(raw) != entry_size:
+                              fail_unverified("Built vendor_boot.img vendor ramdisk table entry is truncated")
+                          ramdisk_size, ramdisk_offset, ramdisk_type = struct.unpack_from("<III", raw, 0)
+                          if ramdisk_offset + ramdisk_size > vendor_ramdisk_size:
+                              fail_unverified("Built vendor_boot.img vendor ramdisk fragment exceeds total ramdisk size")
+                          name = raw[12:44].split(b"\0", 1)[0].decode("utf-8", "replace")
+                          entries.append({
+                              "type": ramdisk_type,
+                              "size": ramdisk_size,
+                              "offset": ramdisk_offset,
+                              "name": name,
+                          })
+              except OSError as exc:
+                  fail_unverified("Could not read built vendor_boot.img fragment table: %s" % exc)
+
+          if not entries:
+              fail_unverified("Could not parse any vendor ramdisk fragments from vendor_boot.img")
+
+          summary = ["header_version=%s page_size=%s vendor_ramdisk_size=%s" % (header_version, page_size, vendor_ramdisk_size)]
+          for idx, entry in enumerate(entries):
+              summary.append(
+                  "fragment[%d] type=%s(%d) size=%d offset=%d name=%r"
+                  % (idx, type_names.get(entry["type"], "UNKNOWN"), entry["type"], entry["size"], entry.get("offset", 0), entry["name"])
+              )
+          print("Parsed vendor_boot.img: " + "; ".join(summary))
+
+          platform_sizes = [e["size"] for e in entries if e["type"] == 1]
+          recovery_sizes = [e["size"] for e in entries if e["type"] == 2]
+          if not platform_sizes:
+              fail_unsafe(
+                  "Built vendor_boot.img has no PLATFORM vendor ramdisk fragment (entries: %s); do not flash whole."
+                  % "; ".join(summary[1:])
+              )
+          if max(platform_sizes) <= 4:
+              fail_unsafe(
+                  "Reference vendor_boot was requested, but vendor_boot.img still has an empty PLATFORM fragment (max size=%d bytes). "
+                  "OrangeFox process_reference_vendor_boot_image() only replaces an existing recovery cpio and silently skips repacking "
+                  "when the stock reference has no recovery fragment (stock RMX3834 vendor_boot_a/b have only PLATFORM). "
+                  "The resulting image is NOT safe to flash whole. See README.md." % max(platform_sizes)
+              )
+          if not recovery_sizes or max(recovery_sizes) <= 4:
+              fail_unsafe(
+                  "Built vendor_boot.img has no non-empty RECOVERY vendor ramdisk fragment (recovery sizes=%r); do not flash whole."
+                  % (recovery_sizes,)
+              )
+
+          message = (
+              "Reference merge check passed: PLATFORM ramdisk size=%d bytes, RECOVERY ramdisk size=%d bytes"
+              % (max(platform_sizes), max(recovery_sizes))
+          )
+          write_artifact("REFERENCE_MERGE_VERIFIED.txt", message)
+          print(message)
+          PY
+
+      - name: Inspect build outputs (unpack_bootimg / avbtool)
+        if: always()
+        run: |
+          set -uo pipefail
+          OUT_DIR="$GITHUB_WORKSPACE/workspace/out/target/product/RMX3834"
+          shopt -s nullglob
+          images=(
+            "$OUT_DIR/vendor_boot.img"
+            "$OUT_DIR"/OrangeFox*.img
+          )
+          found=0
+          for img in "${images[@]}"; do
+            if [ ! -f "$img" ]; then
+              continue
+            fi
+            found=1
+            echo "== $(basename "$img") =="
+            ls -l "$img"
+            sha256sum "$img"
+            if command -v unpack_bootimg >/dev/null 2>&1; then
+              unpack_bootimg --boot_img "$img" --format info || true
+            elif [ -f "$GITHUB_WORKSPACE/workspace/system/tools/mkbootimg/unpack_bootimg.py" ]; then
+              python3 "$GITHUB_WORKSPACE/workspace/system/tools/mkbootimg/unpack_bootimg.py" \
+                --boot_img "$img" --format info || true
+            else
+              echo "::warning::unpack_bootimg is not available; skipping tool header inspection for $(basename "$img")"
+            fi
+            if command -v avbtool >/dev/null 2>&1; then
+              avbtool info_image --image "$img" 2>&1 \
+                || echo "note: avbtool found no readable AVB footer in $(basename "$img")"
+            elif [ -f "$GITHUB_WORKSPACE/workspace/external/avb/avbtool" ]; then
+              python3 "$GITHUB_WORKSPACE/workspace/external/avb/avbtool" info_image --image "$img" 2>&1 \
+                || echo "note: avbtool found no readable AVB footer in $(basename "$img")"
+            else
+              echo "::warning::avbtool is not available; skipping AVB footer inspection for $(basename "$img")"
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::warning::No vendor_boot.img or OrangeFox*.img found to inspect"
+          fi
+          for zip in "$OUT_DIR"/OrangeFox*.zip; do
+            if [ ! -f "$zip" ]; then
+              continue
+            fi
+            echo "== $(basename "$zip") =="
+            ls -lh "$zip"
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -l "$zip" 2>/dev/null | head -n 40 || true
+            fi
+          done
+
+      - name: Summarize vendor_boot image headers and fragments
+        if: always()
+        env:
+          OUT_DIR: ${{ github.workspace }}/workspace/out/target/product/RMX3834
+          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          import struct
+
+          out_dir = os.environ["OUT_DIR"]
+          artifacts_dir = os.environ["ARTIFACTS_DIR"]
+          os.makedirs(artifacts_dir, exist_ok=True)
+          candidates = [os.path.join(out_dir, "vendor_boot.img")]
+          candidates.extend(sorted(glob.glob(os.path.join(out_dir, "OrangeFox*.img"))))
+          paths = []
+          for candidate in candidates:
+              if os.path.isfile(candidate) and candidate not in paths:
+                  paths.append(candidate)
+
+          type_names = {0: "NONE", 1: "PLATFORM", 2: "RECOVERY", 3: "DLKM"}
+          lines = []
+          if not paths:
+              lines.append("No vendor_boot.img or OrangeFox*.img found under %s" % out_dir)
+          for path in paths:
+              lines.append("== %s (%d bytes) ==" % (os.path.basename(path), os.path.getsize(path)))
+              try:
+                  with open(path, "rb") as fh:
+                      head = fh.read(2128)
+                  if len(head) < 28 or head[:8] != b"VNDRBOOT":
+                      lines.append("  not a VNDRBOOT image (too short or bad magic)")
+                      continue
+                  version, page_size, _kaddr, _raddr, vramdisk_size = struct.unpack_from("<5I", head, 8)
+                  lines.append(
+                      "  header_version=%d page_size=%d vendor_ramdisk_size=%d"
+                      % (version, page_size, vramdisk_size)
+                  )
+                  if version <= 3:
+                      lines.append("  legacy vendor_boot header (no v4 fragment table)")
+                      continue
+                  if len(head) < 2128 or page_size < 2048:
+                      lines.append("  truncated or invalid v4 header")
+                      continue
+                  header_size, dtb_size = struct.unpack_from("<II", head, 2096)
+                  table_size, count, entry_size, bootconfig_size = struct.unpack_from("<4I", head, 2112)
+                  lines.append(
+                      "  header_size=%d dtb_size=%d vendor_ramdisk_table_size=%d entries=%d entry_size=%d bootconfig_size=%d"
+                      % (header_size, dtb_size, table_size, count, entry_size, bootconfig_size)
+                  )
+                  if entry_size < 108 or count > 64:
+                      lines.append("  invalid fragment table geometry")
+                      continue
+
+                  def pages(n):
+                      return (n + page_size - 1) // page_size
+
+                  table_offset = page_size * (pages(header_size) + pages(vramdisk_size) + pages(dtb_size))
+                  with open(path, "rb") as fh:
+                      fh.seek(table_offset)
+                      for idx in range(count):
+                          raw = fh.read(entry_size)
+                          if len(raw) != entry_size:
+                              lines.append("  fragment[%d]: truncated table entry" % idx)
+                              break
+                          fsize, foff, ftype = struct.unpack_from("<III", raw, 0)
+                          name = raw[12:44].split(b"\0", 1)[0].decode("utf-8", "replace")
+                          lines.append(
+                              "  fragment[%d]: type=%s(%d) size=%d offset=%d name=%r"
+                              % (idx, type_names.get(ftype, "UNKNOWN"), ftype, fsize, foff, name)
+                          )
+              except Exception as exc:
+                  lines.append("  parse error: %s" % exc)
+
+          text = "\n".join(lines)
+          print(text)
+          with open(os.path.join(artifacts_dir, "vendor_boot_header_summary.txt"), "w", encoding="utf-8") as fh:
+              fh.write(text + "\n")
+          PY
+
+      - name: Collect build artifacts
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          OUT_DIR="$GITHUB_WORKSPACE/workspace/out/target/product/RMX3834"
+          shopt -s nullglob
+          for f in \
+            "$OUT_DIR/vendor_boot.img" \
+            "$OUT_DIR"/OrangeFox*.img \
+            "$OUT_DIR"/OrangeFox*.zip \
+            "$OUT_DIR"/OrangeFox*.md5; do
+            if [ -f "$f" ]; then
+              cp -f -- "$f" "$GITHUB_WORKSPACE/artifacts/"
+              echo "collected: $(basename -- "$f")"
+            fi
+          done
+          checksums=()
+          for f in \
+            "$GITHUB_WORKSPACE/artifacts/vendor_boot.img" \
+            "$GITHUB_WORKSPACE/artifacts"/OrangeFox*.img \
+            "$GITHUB_WORKSPACE/artifacts"/OrangeFox*.zip; do
+            if [ -f "$f" ]; then
+              checksums+=("$(basename -- "$f")")
+            fi
+          done
+          if [ "${#checksums[@]}" -gt 0 ]; then
+            (cd "$GITHUB_WORKSPACE/artifacts" && sha256sum "${checksums[@]}" > SHA256SUMS.txt)
+          fi
+          cat > "$GITHUB_WORKSPACE/artifacts/DEPLOYMENT-CAUTION.txt" <<'EOF'
+          OrangeFox RMX3834 build artifacts - read README.md before flashing.
+
+          If DO_NOT_FLASH_WHOLE.txt or REFERENCE_MERGE_UNVERIFIED.txt is present,
+          or REFERENCE_MERGE_VERIFIED.txt is absent, do NOT flash the built
+          vendor_boot.img (or any OrangeFox*.img containing it) as a whole image.
+
+          Built vendor_boot.img is expected to carry a 4-byte empty PLATFORM
+          vendor ramdisk fragment unless a reference merge was verified. Stock
+          RMX3834 vendor_boot_a/b carry a single ~36 MB PLATFORM fragment with
+          the stock vendor/recovery resources. Flashing vendor_boot.img whole
+          replaces that stock PLATFORM fragment and may break normal boot and
+          rollback.
+
+          OrangeFox FOX_REFERENCE_VENDOR_BOOT_IMAGE repack does not preserve the
+          stock PLATFORM fragment for a stock PLATFORM-only reference (verified
+          locally with magiskboot: its expected recovery-fragment filename is
+          absent, so repacking is silently skipped). If requested, the workflow
+          fails when PLATFORM is still empty and writes DO_NOT_FLASH_WHOLE.txt.
+
+          Do not whole-flash vendor_boot.img without a verified PLATFORM-preserving
+          deployment method and verified stock vendor_boot_a/b backups. AVB is
+          test-key or unsigned/hash-only at best; stock private keys are
+          unavailable. Nothing here has been tested on a physical RMX3834.
+
+          Note: the upstream OrangeFox fox_12.1 minuitwrp/graphics_drm.cpp is used
+          as-is; the legacy issue_atomic/graphics_drm.cpp is intentionally not
+          applied and has not been validated on RMX3834.
+          EOF
+          ls -lh "$GITHUB_WORKSPACE/artifacts" || true
+
+      - name: Upload OrangeFox artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-RMX3834-fox_12.1-run-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
