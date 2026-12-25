@@ -4,17 +4,20 @@ OrangeFox Recovery `fox_12.1` (R12.0) device tree for the **Realme Note 50**
 (`RMX3834` / model `RE5C9F` / board `ums9230_hulk`, Unisoc UMS9230 / Tiger
 T612).
 
-- Repository: <https://github.com/real-erm/android_device_realme_RMX3834>
-- Branch/status: `orangefox` exists and is the repository default branch
-  (pushed at commit `bda1959`); the `wip` snapshot remains.
-- Validation status: **static validation and tool unit tests only.** GitHub
-  Actions `Validate Device Tree` ran on the `orangefox` push and succeeded
-  (run [51718033505](https://github.com/real-erm/android_device_realme_RMX3834/actions/runs/51718033505);
-  unit tests, `py_compile`, `bash -n` and `validate_static.py` all passed).
-  The heavy `build-orangefox.yml` workflow has **not** been dispatched/run and
-  requires a larger or self-hosted runner (>=45 GiB free disk; 300 GB / 32 GB
-  RAM recommended). No AOSP/OrangeFox build has been run or verified, and no
-  device testing has been done.
+- Repository: <https://github.com/erm47/android_device_realme_RMX3834>
+- Branch/status: `orangefox` is the repository default branch (initial push
+  `bda1959`; the CI build ran on commit `d8112cf`); the `wip` snapshot remains.
+- Build/validation status: **CI build and static validation succeeded; no
+  device testing has been done.** `Validate Device Tree` passed on the
+  `orangefox` push and again on commit `d8112cf` (run #6). A manual
+  `workflow_dispatch` of `build-orangefox.yml` succeeded in run
+  [51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
+  on commit `d8112cf` (`ubuntu-latest`), producing artifact
+  `OrangeFox-RMX3834-fox_12.1-run-5-1`. The built `vendor_boot.img` /
+  `OrangeFox-R12.0-Unofficial-RMX3834.img` carry a 4-byte empty PLATFORM
+  fragment and are **not safe to flash whole** (see
+  [Critical flashing warning](#critical-flashing-warning)); AVB uses the AOSP
+  test key and bootloader acceptance is unverified.
 
 This tree targets OrangeFox Recovery first and is structured so a future
 crDroid Android 17 full-ROM product can reuse it. Full-ROM work and SUSFS
@@ -516,9 +519,11 @@ whole-image flashing and is unsafe here. See
 [Critical flashing warning](#critical-flashing-warning).
 
 Full AOSP builds are heavy: OrangeFox documents at least 45 GB free disk for a
-sync and recommends a 300 GB / 32 GB RAM build environment. The local
-maintainer host has no `make`, `gcc`, `mkbootfs` or `mkfs.erofs`, and no local
-AOSP build was run; use a sufficiently sized CI runner or host.
+sync and recommends a 300 GB / 32 GB RAM build environment (the workflow
+enforces a 45 GiB free-disk floor). The local maintainer host has no `make`,
+`gcc`, `mkbootfs` or `mkfs.erofs`, so no local AOSP build was run; the manual
+CI workflow build did succeed on `ubuntu-latest` (see
+[GitHub Actions workflows](#github-actions-workflows)).
 
 ## Critical flashing warning
 
@@ -534,6 +539,17 @@ containing it) as-is.**
   `BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT=true` produces a **4-byte
   empty PLATFORM fragment** plus a separate RECOVERY fragment
   (`vendor_ramdisk01`, name `recovery`, type `0x2`).
+- The completed CI run
+  [51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
+  confirms this: its `vendor_boot.img` and
+  `OrangeFox-R12.0-Unofficial-RMX3834.img` (both 104,857,600 bytes, SHA-256
+  `fec7b0e80eade0dd3fb15ed2f39790fd2619cc6a4481b293a4dfbb4905b1fb84`) contain
+  a 4-byte empty PLATFORM fragment at offset 0 and a 38,017,250-byte RECOVERY
+  fragment at offset 4 (`recovery`). Because reference repack was skipped
+  (no reference vendor_boot was supplied), the artifact contains neither
+  `DO_NOT_FLASH_WHOLE.txt` nor `REFERENCE_MERGE_VERIFIED.txt`; the absence of
+  `DO_NOT_FLASH_WHOLE.txt` does **not** make whole-image flashing safe.
+  `DEPLOYMENT-CAUTION.txt` is present in the artifact.
 - Flashing the whole built image overwrites the stock PLATFORM fragment and
   may remove the vendor resources/modules needed for normal boot and
   rollback.
@@ -542,8 +558,12 @@ Safe deployment options (none validated on physical RMX3834):
 
 1. **OrangeFox v4 ZIP ramdisk-only install.** Because
    `FOX_INSTALLER_VENDOR_BOOT_RAMDISK_INSTALL` defaults to 1 for header v4,
-   the ZIP installer replaces only the vendor_boot recovery ramdisk rather
-   than flashing the whole image. No ZIP has been produced or verified here.
+   the ZIP installer is intended to replace only the vendor_boot recovery
+   ramdisk rather than flashing the whole image. The CI run's
+   `OrangeFox-R12.0-Unofficial-RMX3834.zip` (84 MB, containing `recovery.img`
+   104,857,600 bytes, `vendor_ramdisk_recovery.cpio` 38,017,250 bytes,
+   `magiskboot`, installer scripts, and supporting ZIPs) is built for this
+   route, but it has **not** been flashed or tested on an RMX3834 device.
 2. **`FOX_REFERENCE_VENDOR_BOOT_IMAGE` pointed at a stock `vendor_boot`.**
    The intended behavior is to repack only the built recovery ramdisk into a
    reference stock `vendor_boot`, preserving the stock PLATFORM fragment, with
@@ -569,19 +589,23 @@ Before any flashing:
     non-empty PLATFORM (>4 bytes) **and** a non-empty RECOVERY (>4 bytes)
     fragment; do not expect stock PLATFORM-only references to produce it;
   - `DEPLOYMENT-CAUTION.txt` repeats these cautions in the uploaded artifact.
-- AVB is at best test-key signed or unsigned/hash-only; stock private keys are
-  unavailable and bootloader acceptance is unverified.
+- AVB signing uses the AOSP test key as a placeholder (or unsigned/hash-only
+  in other configurations), not stock keys. The built image has an AVB hash
+  footer with `SHA256_RSA4096`, test public key SHA-1
+  `2597c218aae470a130f61162feaae70afd97f011`, and rollback index 0; stock
+  private keys are unavailable and bootloader acceptance on RMX3834 is
+  unverified.
 
 ## GitHub Actions workflows
 
-Both workflow files are present and locally syntax-checked.
-`validate.yml` ran on the `orangefox` push and succeeded: run
-[51718033505](https://github.com/real-erm/android_device_realme_RMX3834/actions/runs/51718033505)
-completed all steps (unit tests, `py_compile`, `bash -n`,
-`validate_static.py`). `build-orangefox.yml` has **not** been dispatched or
-run; it is manual-dispatch only and requires a larger/self-hosted runner
-(>=45 GiB free disk; 300 GB / 32 GB RAM recommended). No device testing has
-been done.
+Both workflow files are present and have run on GitHub Actions.
+`validate.yml` succeeded on the `orangefox` push (run
+[51718033505](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51718033505))
+and again on commit `d8112cf` (run #6), completing all steps (unit tests,
+`py_compile`, `bash -n`, `validate_static.py`). The manual-dispatch
+`build-orangefox.yml` workflow succeeded in run
+[51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
+on commit `d8112cf` (`ubuntu-latest`). No device testing has been done.
 
 ### `.github/workflows/validate.yml`
 
@@ -615,10 +639,10 @@ branch pushes.
 
 Heavy OrangeFox `fox_12.1` build; manual `workflow_dispatch` only and
 intentionally not triggered by pull requests or branch pushes (including
-`orangefox`). A default `ubuntu-latest` runner is below this workflow's 45 GiB
-free-disk threshold, so an automatic push trigger would only produce a failing
-check; dispatch with a larger GitHub-hosted runner label or a self-hosted
-runner instead.
+`orangefox`). Run 5 succeeded on `ubuntu-latest`, but the workflow enforces a
+45 GiB free-disk floor and OrangeFox recommends a 300 GB disk / 32 GB RAM
+build environment; choose a runner with sufficient free disk (a larger
+GitHub-hosted label or a self-hosted runner when available).
 
 - Triggers: `workflow_dispatch` only, with the inputs below.
 - Permissions: `contents: read`, `actions: read` (needed to download a
@@ -690,8 +714,9 @@ runner instead.
      lunch twrp_RMX3834-eng
      mka adbd vendorbootimage -j"$(nproc)"
      ```
-     The build output is tee'd to `artifacts/build.log`; a non-zero envsetup
-     return code is surfaced and aborts.
+     The build output is tee'd to `artifacts/build.log`; the envsetup return
+     code is logged for diagnostics only, and the step verifies that the
+     `lunch` shell function is defined before continuing.
    - Verify reference repack (when a reference was requested): parse
      `out/target/product/RMX3834/vendor_boot.img` header v4 and fragment table.
      - Missing/unreadable/bad-geometry image or fragments ->
@@ -713,6 +738,54 @@ runner instead.
    - Upload artifacts as
      `OrangeFox-RMX3834-fox_12.1-run-${{ github.run_number }}-${{ github.run_attempt }}`
      with 14-day retention.
+
+#### Completed build run (run 51742999219)
+
+`build-orangefox.yml` run 5 (run id
+[51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219))
+succeeded on commit `d8112cf` (`RMX3834: pass header v4 and load offsets to
+mkbootimg`), manually dispatched on `ubuntu-latest`; `Validate Device Tree`
+also succeeded on the same commit (run #6).
+
+- Job `159958159717` steps 17-22 all succeeded; step 18 reference repack was
+  skipped because no reference vendor_boot was supplied. The build step took
+  43m43s and the whole job ran 51m23s (06:54:10–07:45:12 UTC).
+- Artifact `OrangeFox-RMX3834-fox_12.1-run-5-1` (artifact id `17834535835`,
+  153,354,337 bytes) was uploaded 2026-12-25 07:45:12 UTC and expires
+  2027-01-08 07:45:05 UTC (14 days). Its 9 files are `vendor_boot.img`,
+  `OrangeFox-R12.0-Unofficial-RMX3834.img`,
+  `OrangeFox-R12.0-Unofficial-RMX3834.zip` (84 MB update ZIP),
+  image/ZIP MD5 checksum files, `SHA256SUMS.txt`,
+  `vendor_boot_header_summary.txt`, `build.log`, and
+  `DEPLOYMENT-CAUTION.txt`. Neither `DO_NOT_FLASH_WHOLE.txt` nor
+  `REFERENCE_MERGE_VERIFIED.txt` is present because reference repack was
+  skipped.
+- `vendor_boot.img` and `OrangeFox-R12.0-Unofficial-RMX3834.img` are both
+  104,857,600 bytes with identical SHA-256
+  `fec7b0e80eade0dd3fb15ed2f39790fd2619cc6a4481b293a4dfbb4905b1fb84`.
+  The ZIP contains `recovery.img` (104,857,600 bytes),
+  `vendor_ramdisk_recovery.cpio` (38,017,250 bytes), `magiskboot`,
+  `flash-ramdisk.sh/.bat`, `flash-whole-image.sh/.bat`, `update-binary`,
+  `Magisk.zip`, `uninstall.zip`, `AromaFM.zip`, and related installer files.
+- Verified `vendor_boot.img` header: `VNDRBOOT` v4, page size 4096, kernel
+  load `0x00008000`, ramdisk load `0x05400000`, tags `0x00000100`, DTB
+  address `0x01f00000`, DTB size 134,558 bytes, header size 2128 bytes,
+  vendor ramdisk total 38,017,254 bytes, vendor cmdline
+  `console=ttyS1,115200n8 bootconfig` (single `bootconfig`), bootconfig size
+  57 bytes. Fragment table has 2 entries: PLATFORM (type 1) 4 bytes at offset
+  0 (empty) and RECOVERY (type 2) 38,017,250 bytes at offset 4, name
+  `recovery`.
+- AVB hash footer present: AOSP test key (`SHA256_RSA4096`, public key SHA-1
+  `2597c218aae470a130f61162feaae70afd97f011`, rollback index 0), not stock
+  keys; fingerprint property
+  `realme/RMX3834/RE5C9F:15/AP3A.240905.015.A2/T.R4T2.1777915073:user/release-keys`.
+- Prepare log: stock ramdisk merge saw 1,136 entries (264 created), the
+  overlay applied 35 files, and 587 missing stock property keys were merged
+  into `prop.default`.
+
+The built image and ZIP are **not device-verified**; see
+[Critical flashing warning](#critical-flashing-warning) before using the
+artifact.
 
 ### Graphics DRM decision
 
@@ -773,18 +846,19 @@ formats, modes/mtimes/hardlinks), property merging, protected-file and
 repeated-run idempotency behavior of `prepare_recovery.py`, the shell wrapper,
 and stock-fixture checks when the fixture is available.
 
-No local AOSP build was run, and `build-orangefox.yml` has not been dispatched
-or run. The lightweight `validate.yml` workflow succeeded on GitHub Actions
-(run 51718033505); no device testing has been done. Local tools
-available during preparation included `python3`, `unpack_bootimg`,
-`mkbootimg`, `avbtool`, `bash`, `jq`, `perl` and `yq`; `make`, `gcc`,
-`mkbootfs`, `mkfs.erofs` and the `lz4` CLI were not on `PATH`. No files were
-downloaded.
+No local AOSP build was run on the maintainer host. On GitHub Actions,
+`validate.yml` succeeded (run 51718033505 and run #6 on commit `d8112cf`) and
+the manual-dispatch `build-orangefox.yml` succeeded in run 51742999219 on
+commit `d8112cf`; no device testing has been done. Local tools available
+during preparation included `python3`, `unpack_bootimg`, `mkbootimg`,
+`avbtool`, `bash`, `jq`, `perl` and `yq`; `make`, `gcc`, `mkbootfs`,
+`mkfs.erofs` and the `lz4` CLI were not on `PATH`. No files were downloaded.
 
 ## Device-pending verification
 
-The following are **not verified on physical RMX3834 hardware** and must be
-checked on-first-boot/debug before treating images as working:
+The completed CI build has **not** been booted or tested on physical RMX3834
+hardware. The following remain unverified and must be checked on first
+boot/debug before treating images as working:
 
 - **Display geometry/density:** expected 720x1600 panel, `portrait_hdpi`
   theme, stock density 320 (`TARGET_SCREEN_DENSITY := 320`); `OF_SCREEN_W/H`,
