@@ -1,0 +1,266 @@
+# AGENTS.md — RMX3834 OrangeFox Recovery
+
+Operating notes for agents working on the Realme Note 50 OrangeFox recovery
+device tree. Keep these facts current as hardware/CI verification advances.
+
+## Project and goal
+
+- Device: **Realme Note 50** (`RMX3834` / model `RE5C9F` / board
+  `ums9230_hulk`), Unisoc UMS9230 / Tiger T612, stock Android 15 (stock build
+  `RMX3834export_15.H.05`).
+- Stock fingerprint:
+  `realme/RMX3834/RE5C9F:15/AP3A.240905.015.A2/T.R4T2.1777915073:user/release-keys`
+- Working tree:
+  `$HOME/android/realme_note50/device/realme/RMX3834` (placed as
+  `device/realme/RMX3834` in an OrangeFox `fox_12.1` / R12.0 source tree).
+- Goal: build-ready OrangeFox `fox_12.1` (R12.0) recovery device tree for
+  product `twrp_RMX3834` / lunch `twrp_RMX3834-eng`, structured for future
+  reuse by a **crDroid Android 17 full-ROM** product. SUSFS kernel and
+  full-ROM work are deferred/not started.
+- Current status: run-5 CI build completed and **froze on hardware**; stock
+  recovery remains reachable only with stock `vendor_boot`. The configfs/USB
+  overlay fix, `OVERLAY_AUDIT.md`, and `AGENTS.md` are being integrated into
+  the `orangefox` branch in the current commit; no new CI run yet, unbuilt and
+  phone-untested. See
+  [Hardware status](#hardware-status-run-5-freeze-current-blocker) and
+  [USB configfs overlay fix](#usb-configfs-overlay-fix-implemented-in-source-unverified).
+
+## Hard constraints and working style
+
+- **Do NOT download anything.**
+- Stock dump is **read-only**:
+  `"/opt/rmx3834/android_snapshot/realme note 50 backup (A15) (ERM phone)/"`
+- Never copy multi-GB stock blobs (`system`, `vendor`, `product`, `ODM`,
+  `super`) into the device tree. Only small audited prebuilts/overlay files
+  belong here.
+- Preserve unrelated files; only modify files in your assigned scope.
+- Do NOT create a git repo in `$HOME/android` or the device tree. Use the
+  staging clone `/opt/rmx3834/rmx3834-repo` for commits/pushes.
+- Do not pursue AVB hypotheses. The run-5 freeze is **explicitly NOT AVB**.
+- Never generate fake stock AVB keys or claim stock keys; stock private keys
+  are unavailable. Current AVB is AOSP test-key placeholder only.
+- Do not issue unsolicited flashing commands. Whole built `vendor_boot` images
+  are unsafe for permanent flashing (see locked decisions below).
+- User timezone **UTC+2**, **12-hour clock**; user wants **practical, concise
+  diagnosis** and clear next actions.
+- Delegate with **disjoint file ownership**; do not have multiple agents write
+  the same files, and keep `/opt/rmx3834` I/O sequential.
+
+### CRITICAL: `/opt/rmx3834` external USB disk
+
+Exact user operating note (verbatim):
+
+> `dont put so much strain on core_jade as its connection will drop and device will have to be rebooted by user`
+
+`/opt/rmx3834` is an external USB disk. It dropped offline under load at
+**19:18 on 2026-12-26** and required a user reboot. Keep I/O there minimal and
+sequential:
+
+- avoid large recursive scans/extractions and parallel writes;
+- keep temporary work small and clean it up;
+- sync only intended files to `/opt/rmx3834/rmx3834-repo` and avoid repeated
+  bulk copies/checks.
+
+## Locked build decisions and flashing safety
+
+- `TARGET_PRODUCT=twrp_RMX3834`; `PRODUCT_NAME := twrp_RMX3834` (OrangeFox
+  derives `FOX_DEVICE=RMX3834` from `TARGET_PRODUCT`; do not rename it).
+- `vendorsetup.sh` exports `FOX_BUILD_DEVICE=RMX3834`, `FOX_AB_DEVICE=1`,
+  `FOX_VIRTUAL_AB_DEVICE=1`, `FOX_VENDOR_BOOT_RECOVERY=1`,
+  `FOX_VANILLA_BUILD=1`.
+- `twrp_RMX3834.mk` sets `PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true` (product
+  variable; readonly before `BoardConfig.mk`, so it must stay in the product
+  makefile).
+- `BoardConfig.mk`: `TARGET_NO_KERNEL := true`,
+  `TARGET_NO_RECOVERY := true`, `TW_HAS_NO_RECOVERY_PARTITION := true`,
+  `BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 104857600`. Recovery target is
+  `vendorbootimage`, **not** `recoveryimage`.
+- Vendor boot header v4: page size **4096**, header size **2128**, base
+  `0x00000000`, kernel load `0x00008000`, ramdisk load `0x05400000`, tags
+  `0x00000100`, DTB address `0x01f00000`; stock A DTB
+  `prebuilt/dtb/ums9230_hulk.dtb` (134,558 bytes). Stock bootconfig (57 B):
+  ```text
+  androidboot.hardware=ums9230_hulk
+  androidboot.dtbo_idx=0
+  ```
+- Cmdline is `console=ttyS1,115200n8` plus bootconfig; built run-5 header has
+  `console=ttyS1,115200n8 bootconfig` (single `bootconfig`). The stock header
+  repeats `bootconfig bootconfig`; do not manually add/duplicate it because
+  AOSP appends bootconfig from non-empty `BOARD_BOOTCONFIG`.
+- Fragments: `BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT=true`,
+  `BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT=true`,
+  `BOARD_RAMDISK_USE_LZ4=true` produce a **4-byte empty PLATFORM fragment**
+  plus a separate **RECOVERY** fragment (`recovery`, type 2, LZ4). Stock
+  `vendor_boot_a/b` instead contain a single ~36 MB PLATFORM fragment and no
+  RECOVERY fragment.
+- Fingerprint remains
+  `realme/RMX3834/RE5C9F:15/AP3A.240905.015.A2/T.R4T2.1777915073:user/release-keys`.
+- AVB: `BOARD_AVB_ENABLE := true` uses the AOSP test key placeholder
+  (`external/avb/test/data/testkey_rsa4096.pem`, `SHA256_RSA4096`), not stock
+  keys; bootloader acceptance is unverified. Stock private keys are
+  unavailable; never invent stock key material.
+- **Flashing safety:** a whole built `vendor_boot.img` replaces the stock
+  PLATFORM vendor resources (modules/firmware) and is unsafe to flash
+  permanently. Intended deployment is either:
+  1. the OrangeFox **v4 ZIP ramdisk-only install** (replace only the recovery
+     ramdisk fragment), or
+  2. `FOX_REFERENCE_VENDOR_BOOT_IMAGE` pointed at a stock `vendor_boot` so the
+     stock PLATFORM is preserved.
+  Stock PLATFORM-only references cannot be repaired by the current OrangeFox
+  repack (`process_reference_vendor_boot_image()` only replaces an existing
+  recovery fragment); the workflow fails closed with `DO_NOT_FLASH_WHOLE.txt`
+  when PLATFORM remains empty. Whole-image tests (run-5) were **diagnostic
+  only**.
+
+## Repository, branches, and deployment state
+
+- Canonical repository:
+  <https://github.com/erm47/android_device_realme_RMX3834> (old `real-erm`
+  URL redirects).
+- Branches: `wip` is the WIP snapshot; `orangefox` is the final validated
+  default branch. Last pushed commit on `orangefox`:
+  `38f1e239b62826ef2ffc5214d867099f7044ed9d` (`README: record successful CI
+  build and artifact`).
+- Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox` (base
+  commit `38f1e23`; run-5 build commit was `d8112cf`). No new CI run yet.
+- Current commit integration: the overlay configfs/USB fix
+  (`recovery/root/init.recovery.common.rc`,
+  `recovery/root/init.recovery.usb.rc`), `recovery/OVERLAY_AUDIT.md`, and
+  `AGENTS.md` are being integrated into the `orangefox` branch in the current
+  commit (no commit hash to record yet); unbuilt and phone-untested.
+- Still uncommitted/not synced: `tools/prepare_recovery.py` (`_merge_stock`
+  accounting fix, `report.stock_skipped_existing += 1`) and
+  `tests/test_ramdisk_tools.py` regression tests, pending ramdisk-tooling
+  worker completion. Build-config audit found **no makefile defect**.
+- CI workflows:
+  - `.github/workflows/validate.yml`: runs on push to `main`/`orangefox`,
+    `pull_request`, and `workflow_dispatch`.
+  - `.github/workflows/build-orangefox.yml`: **manual `workflow_dispatch`
+    only** (not push/PR). Run-5 succeeded on `ubuntu-latest`, commit
+    `d8112cf`, run id `51742999219`; artifact
+    `OrangeFox-RMX3834-fox_12.1-run-5-1` (artifact id `17834535835`).
+
+## Hardware status: run-5 freeze (current blocker)
+
+**User correction:** stock recovery is reachable **ONLY when stock
+`vendor_boot` is flashed**. After flashing a custom `vendor_boot`, reboot or
+recovery freezes at the static realme logo with **no USB/ADB/fastboot**. The
+freeze is explicitly **NOT AVB**.
+
+- Run-5 built and froze on hardware. Both these images freeze identically:
+  - **plain** image: 4-byte PLATFORM + 38,017,250 B RECOVERY fragment;
+  - **merged** image: stock A PLATFORM (36,105,869 B) + the same RECOVERY
+    fragment.
+- Validated image internals:
+  - header/DTB/bootconfig values above are stock-derived;
+  - RECOVERY LZ4/CPIO is valid: 93,871,104 B newc CPIO, 1,330 entries,
+    166 `.ko` modules matching stock `g0ff`, dependency closure complete;
+  - fragment table is 216 B = 2 entries x 108 B: entry 0 type 1 PLATFORM,
+    entry 1 type 2 RECOVERY named `recovery`; offsets tightly packed and
+    matching the stock v4 layout;
+  - LK `vendor_boot` v4 parser confirmed header offsets: `0x834` dtb_size,
+    `0x840` table_size, `0x844` entry_num, `0x848` entry_size, `0x84c`
+    bootconfig_size;
+  - LK type-2 RECOVERY fragment selection/concatenation is still
+    **unconfirmed/pending**; the ramdisk-tooling worker is auditing it.
+- Reverse-engineering scratch: `/tmp/rmx3834/uboot.elf` and
+  `/tmp/rmx3834/uboot.asm`.
+
+### USB configfs overlay fix (implemented in source, unverified)
+
+Run-5 overlay defect: it removed the stock configfs USB gadget setup from
+`init.recovery.common.rc` and left upstream OrangeFox
+`init.recovery.usb.rc` writing the legacy
+`/sys/class/android_usb/android0` interface.
+
+The overlay configfs/USB fix is **being integrated into the `orangefox` branch
+in the current commit; no new CI run yet, unbuilt and phone-untested**:
+
+- `recovery/root/init.recovery.common.rc`: restored stock-style configfs
+  gadget setup on init (`g1`, OrangeFox IDs `18D1:D001` / `18D1:4EE0`,
+  `ffs.adb`/`ffs.fastboot`, functionfs mounts) and sets
+  `sys.usb.configfs 1` on boot. 151 lines, 5,843 B, SHA-256
+  `2f44b37f7212bd7722c3b9f21bf1ba4c17f18ef11112c937d40c07a30579d453`.
+- `recovery/root/init.recovery.usb.rc`: new configfs-only replacement (no
+  legacy `android0` paths; relies on OrangeFox `init.rc` configfs bind
+  triggers; adds sideload `adbd` start and `mtp,adb` / `mass_storage,adb`
+  configfs fallbacks). 48 lines, 2,453 B, SHA-256
+  `b99628ed3daeb0358ad15dc4c8223066ce204fafc0fa9326f4e780dd7cda60c0`.
+- `recovery/OVERLAY_AUDIT.md` updated; `recovery/root/` inventory is now
+  36 files / 2,555,949 B (14 curated + 22 stock binaries).
+
+Hardware verification is still pending; **do not claim fixed on hardware**.
+The next image must be tested on RMX3834 to confirm USB enumeration:
+`18d1:d001` ADB/sideload or `18d1:4ee0` fastboot.
+
+- OrangeFox `init.rc` early-init sets `sys.usb.configfs 0`, while its configfs
+  triggers require `sys.usb.configfs=1` plus `sys.usb.ffs.ready=1`.
+- The stock/most-modern kernel requires the configfs gadget at
+  `/config/usb_gadget/g1` with `ffs.adb`/`ffs.fastboot` and functionfs mounts;
+  setting `sys.usb.configfs 1` on boot/init is needed.
+- Working gopartner RMX3760 TWRP evidence uses configfs + ADB, but with
+  controller `musb-hdrc.1.auto`; **do NOT copy it** because RMX3834 stock
+  `prop.default`/`system.prop` use `sys.usb.controller=musb-hdrc.0.auto`.
+  OrangeFox USB IDs: `18D1:D001` ADB, `18D1:4EE0` fastboot. Stock configfs
+  block in `init.recovery.common.rc` uses `idVendor 0x1782`, `idProduct
+  0x4d00`.
+- Display/static logo may be a minui DRM failure while userspace is alive; do
+  not change DRM/minui until recovery logs justify it.
+
+### Other relevant evidence
+
+- Stock `init_boot_a/b` untouched (8,388,608 B each; first-stage `/init`
+  3,473,832 B static ELF, 21 entries). Stock `dtbo_a` is 8 MiB padded; stock
+  `vendor_boot_a/b` are 104,857,600 B each, single PLATFORM fragment, no
+  RECOVERY fragment, slots not byte-identical.
+- Stock PLATFORM contains the stock recovery binary,
+  `system/lib64/librecovery_ui.so`, `recovery.fstab`, and
+  `init.recovery.common.rc`. The stock `common.rc` configfs block sets
+  `sys.usb.configfs 1` on boot and has stock triggers `adb`, `vser`, `gser`
+  and `vser`.
+- Gopartner board rc starts extra HAL services but has caveats: controller
+  difference, missing root fstab, no `load_modules` service definition, and
+  unresolved `issue_atomic/graphics_drm.cpp` conflict. Do not copy it
+  blindly.
+- `issue_atomic/` is intentionally empty. Keep upstream OrangeFox
+  `minuitwrp/graphics_drm.cpp` (atomic DRM); the RMX3760 legacy
+  `graphics_drm.cpp` has audited error-path defects and no RMX3834
+  validation. Static validator warns only because optional
+  `issue_atomic/graphics_drm.cpp` is absent.
+- Overlay provenance: `recovery/root/` has 36 files / 2,555,949 B (14 curated
+  config/rc/fstab/flags files + 22 stock closure binaries); per-file hashes
+  and rationale are in `recovery/OVERLAY_AUDIT.md`. The stock merge tooling is
+  `tools/prepare_recovery.py` with `extract_ramdisk.py` and `lz4_legacy.py`.
+- Build-config audit found no makefile defect.
+
+## Validation and tooling state
+
+- Static validator:
+  `PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py`
+  Pre-commit result: **52 passed, 0 failed, 1 expected warning** (absent
+  optional `issue_atomic/graphics_drm.cpp`).
+- Ramdisk tooling tests:
+  `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v`
+  **19 tests OK (2 skipped on this host)**; stock-fixture tests skip off the
+  maintainer environment.
+- Overlay rc fix, `OVERLAY_AUDIT.md`, and `AGENTS.md` are being integrated in
+  the current commit. `tools/prepare_recovery.py` and
+  `tests/test_ramdisk_tools.py` remain uncommitted/not synced, pending
+  ramdisk-tooling worker completion. Remove `tools/__pycache__` before syncing
+  tools/tests; do not leave unrelated files modified or scratch files behind.
+
+## Next steps
+
+1. After ramdisk-tooling worker completion, remove `tools/__pycache__`; sync
+   `tools/prepare_recovery.py` and `tests/test_ramdisk_tools.py` to
+   `/opt/rmx3834/rmx3834-repo`, validate, and commit/push `orangefox` (keep
+   `/opt/rmx3834` I/O light). The overlay rc files, `OVERLAY_AUDIT.md`, and
+   `AGENTS.md` are being integrated in the current commit.
+2. Trigger a new CI build via manual `workflow_dispatch` and test the artifact
+   on RMX3834. Confirm USB enumeration `18d1:d001` ADB/sideload or `18d1:4ee0`
+   fastboot; do not claim fixed until device-tested.
+3. Ramdisk-tooling worker continues auditing LK type-2 RECOVERY fragment
+   selection/concatenation; result is pending/unconfirmed.
+4. After on-device verification, update the stale
+   `docs/HARDWARE_KEYS_UBOOT.md` module-mismatch claim and `README.md` to
+   reflect verified behavior (keep diagnostics/device-tested status accurate).

@@ -13,16 +13,20 @@ so it is not merged into the recovery ramdisk.
 - No makefiles, README, `prebuilt/`, `tests/`, `tools/`, or `.github/` files
   were modified. No git repository was created.
 - The stock dump was treated as read-only. No files were downloaded.
-- Scratch work lived under `/opt/rmx3834/rmx3834-work/` and was removed
-  after the merge smoke test.
+- Scratch work for this revision lived under
+  `/tmp/rmx3834/rmx3834-usb-work/` and was removed after the merge smoke
+  test. The `/opt/rmx3834` external disk was used only for minimal
+  inspection, not for scratch or test temp files.
 - `issue_atomic/` is intentionally left empty; see section 6.
 
 ## 2. Provenance and stock baseline
 
-Stock recovery ramdisk reference: `/opt/rmx3834/rmx3834-work/unpack/vendor_rd/`
-(decoded from stock `vendor_boot_a`). Stock vendor reference:
-`/opt/rmx3834/rmx3834-work/rootfs/vendor_a/` and
-`/opt/rmx3834/rmx3834-work/rootfs/vndk33/`.
+Stock recovery ramdisk reference: stock `vendor_boot_a` PLATFORM fragment /
+`prebuilt/vendor_ramdisk00.lz4` decoded to raw newc CPIO (table below); this
+revision extracted its stock root under
+`/tmp/rmx3834/rmx3834-usb-work/stock_root/` for comparison. Stock vendor
+reference: stock dump `rootfs/vendor_a/` and `rootfs/vndk33/` (earlier audit
+copy under `/opt/rmx3834/rmx3834-work/`).
 
 | Artifact | Size | SHA-256 |
 | --- | ---: | --- |
@@ -47,11 +51,11 @@ resolves to `/init.recovery.ums9230_hulk.rc` on this stock bootconfig.
 
 ## 3. Overlay inventory
 
-`recovery/root/` contains **35 files, 2,552,284 bytes**:
+`recovery/root/` contains **36 files, 2,555,949 bytes**:
 
-- 13 curated configuration/rc/VINTF files (30,804 B)
+- 14 curated configuration/rc/VINTF files (34,469 B)
 - 22 stock closure binaries (2,521,480 B)
-  (22 binaries + 30,804 = 2,552,284 bytes total)
+  (22 binaries + 34,469 = 2,555,949 bytes total)
 
 No other files are overlaid. In particular, the 14 stock closure files already
 present in the stock recovery ramdisk `system/lib64/` are **not** duplicated:
@@ -63,8 +67,9 @@ present in the stock recovery ramdisk `system/lib64/` are **not** duplicated:
 
 | Mode | Bytes | Path in `recovery/root/` | SHA-256 |
 | ---: | ---: | --- | --- |
-| 644 | 4,631 | `init.recovery.common.rc` | `e99add3455cac9fb88a3e19379d81990924b52b775d6822fe0906864ac1e52c2` |
+| 644 | 5,843 | `init.recovery.common.rc` | `2f44b37f7212bd7722c3b9f21bf1ba4c17f18ef11112c937d40c07a30579d453` |
 | 644 | 549 | `init.recovery.ums9230_hulk.rc` | `002b7738a857bf9cb4e65c3d51ae8268f7ed4abc94ce9f9fedf5d80a4567489a` |
+| 644 | 2,453 | `init.recovery.usb.rc` | `b99628ed3daeb0358ad15dc4c8223066ce204fafc0fa9326f4e780dd7cda60c0` |
 | 644 | 1,915 | `system/etc/ld.config.txt` | `7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18` |
 | 644 | 3,605 | `system/etc/recovery.fstab` | `61513bc576bcb18d6becf175543932b202d185fcc9f5a9ee09b5f642a5d2f1a6` |
 | 644 | 2,335 | `system/etc/twrp.flags` | `4c81a02a6563cae94a64456df477ca59ad839a27b2cd2a36764148cca6dc5bde` |
@@ -151,7 +156,8 @@ table (`display`, `backup`, `flashimg`, `logical`, `slotselect`, `storage`,
 
 ### 4.3 `init.recovery.common.rc`
 
-Curated from the stock 218-line file to 128 lines. Every diff:
+Curated from the stock 218-line file to 151 lines / 5,843 B (from 8,767 B).
+Every diff:
 
 1. Added header comment documenting the curation and this audit.
 2. Removed `service healthd /system/bin/healthd -r` and `start healthd`.
@@ -162,24 +168,45 @@ Curated from the stock 218-line file to 128 lines. Every diff:
 4. Removed the `on post-fs-data` `copy /system/etc/bluetooth/bt_stack.conf`
    plus its `chown`/`chmod`. `/system/etc/bluetooth/bt_stack.conf` is absent
    from the stock recovery ramdisk.
-5. Removed the stock `on init` Unisoc configfs USB gadget setup:
-   `mount configfs none /config`, `/config/usb_gadget/g1` with
-   `idVendor 0x1782` / `idProduct 0x4d00`, all `ffs.*` / `mtp.*` / `ptp.*` /
-   `rndis.*` / `vser.*` / `accessory.*` / `audio_source.*` / `midi.*` /
-   `sprdgser.*` functions, and the duplicate `functionfs` mounts for
-   `adb`/`fastboot` under `/dev/usb-ffs`. OrangeFox `etc/init.rc` and
-   `init.recovery.usb.rc` own USB setup and set `sys.usb.configfs 0` in
-   `early-init`; the stock configfs setup conflicts with those gadget IDs,
-   functionfs mounts and legacy USB triggers.
-6. Removed `setprop sys.usb.configfs 1` from `on boot`. Retained the stock
+5. Restored the stock-style `on init` configfs USB gadget setup using
+   OrangeFox recovery identities; run-5 had mistakenly removed it:
+   `mount configfs none /config` and `/config/usb_gadget/g1` with
+   `idVendor 0x18D1`, initial `idProduct 0xD001`, strings
+   `serialnumber ${ro.serialno}`, `manufacturer ${ro.product.manufacturer}`,
+   `product ${ro.product.model}`, `configs/b.1` with
+   `strings/0x409/configuration "Conf 1"` and `MaxPower 120`.
+   Functions `ffs.adb` and `ffs.fastboot` are created, plus functionfs
+   mounts `/dev/usb-ffs/adb uid=2000,gid=2000` and
+   `/dev/usb-ffs/fastboot rmode=0770,fmode=0660,uid=1000,gid=1000`.
+   The other stock Unisoc functions (`mtp.gs0`, `ptp.gs1`, `rndis.gs4`,
+   `vser.gs7`, `accessory.gs2`, `audio_source.gs3`, `midi.gs5`,
+   `sprdgser.gs0`..`gs7`) are intentionally omitted: OrangeFox recovery uses
+   only `ffs.adb`/`ffs.fastboot`, and gopartner logs showed this kernel
+   rejects those configfs function directories with `No such file or
+   directory`. Stock Unisoc IDs/strings (`0x1782`/`0x4d00`/`Unisoc Phone`) are
+   not used. The RMX3834 stock controller `sys.usb.controller=musb-hdrc.0.auto`
+   is left in `system.prop`/`prop.default`; gopartner's `musb-hdrc.1.auto` is not
+   copied.
+6. Restored `setprop sys.usb.configfs 1` in `on boot`. Retained the stock
    `write /sys/block/mmcblk0boot0/force_ro 0`,
    `write /sys/block/mmcblk0boot1/force_ro 0` and battery sysfs `chmod`
-   lines.
-7. Removed the stock USB configfs property triggers:
-   `sys.usb.configfs=1 && sys.usb.ffs.ready=1 && sys.usb.config=adb,vser,gser`,
+   lines. This fixes the run-5 freeze suspect: removing this line left
+   OrangeFox `early-init`'s `sys.usb.configfs 0` in effect for the whole
+   boot. OrangeFox `init.rc` only creates `g1` in
+   `on fs && property:sys.usb.configfs=1` (which cannot fire because `fs`
+   precedes `boot`), and its property-only configfs bind triggers require
+   `sys.usb.configfs=1`. The removed upstream `init.recovery.usb.rc` wrote
+   only legacy `/sys/class/android_usb/android0` and cannot create a configfs
+   gadget. The prior claim that OrangeFox owned configfs gadget setup was
+   therefore false. Creating `g1` in `on init` removes reliance on the
+   combined `on fs` action, and setting `sys.usb.configfs 1` on boot enables
+   OrangeFox's property-only configfs triggers once `sys.usb.ffs.ready=1`.
+7. Removed the stock Unisoc USB configfs property triggers
+   (`sys.usb.configfs=1 && sys.usb.ffs.ready=1 && sys.usb.config=adb,vser,gser`,
    `sys.usb.configfs=1 && sys.usb.config=vser`, and
-   `ro.bootmode=factorytest && ro.debuggable=0` (which set
-   `sys.usb.config vser`).
+   `ro.bootmode=factorytest && ro.debuggable=0` which set
+   `sys.usb.config vser`). Those use stock IDs and vendor serial functions;
+   OrangeFox's property-only triggers handle adb/sideload/fastboot instead.
 8. Removed `on property:ro.bootmode=recovery` / `class_start recovery`.
    OrangeFox has no `recovery` service class: its `recovery` service has no
    class (so it is in `default`) and is started by OrangeFox `init.rc`'s
@@ -199,7 +226,55 @@ node is absent, not confirmed on hardware): `/sys/fs/selinux/checkreqprot`,
 `/proc/mdbg/*`, `/proc/cpwcn/wdtirq`, and the
 `/sys/class/power_supply/battery/charger.0/*` chmod paths.
 
-### 4.4 `init.recovery.ums9230_hulk.rc`
+`README.md` still summarizes the superseded run-5 removal of stock configfs
+setup. It is outside this overlay's owned paths and was not edited; it should
+be updated separately after hardware verification.
+
+### 4.4 `init.recovery.usb.rc`
+
+New 48-line / 2,453 B configfs-only replacement for upstream OrangeFox
+`init.recovery.usb.rc`. The upstream file wrote only the legacy
+`/sys/class/android_usb/android0` interface (`on fs` ID/function setup and
+`on property:sys.usb.config=adb|mtp,adb|mass_storage,adb|none` enable/function
+writes), which cannot create a configfs gadget on this recovery. The overlay
+file contains **no** `/sys/class/android_usb/android0` operations.
+
+OrangeFox `system/etc/init/hw/init.rc` (imported `/init.recovery.usb.rc`)
+already provides the configfs bind/unbind property triggers for
+`sys.usb.config=adb`, `sideload`, `fastboot` (requiring
+`sys.usb.ffs.ready=1 && sys.usb.configfs=1`) and `none`: they write
+`idProduct` `0xD001`/`0x4EE0`, configuration string `adb`/`fastboot`, symlink
+`configs/b.1/f1` to `ffs.adb`/`ffs.fastboot`, write
+`UDC ${sys.usb.controller}` and set `sys.usb.state`. The overlay file
+**deliberately does not duplicate those trigger conditions**, because
+Android init runs every matching action: a second copy would retry the
+`f1` symlink (`EEXIST`) and rewrite UDC after bind (`EBUSY`). The effective
+bind path for `adb`/`sideload`/`fastboot` is therefore OrangeFox `init.rc`
+(reachable now that `g1` exists and `sys.usb.configfs=1` on boot), with
+`${sys.usb.controller}` resolving to stock `musb-hdrc.0.auto` from
+`system.prop`.
+
+What this file adds without overlapping those triggers:
+
+- `on property:sys.usb.config=sideload`: stop `fastbootd`, start `adbd`.
+  OrangeFox `init.rc` only starts `adbd` for `sys.usb.config=adb`; `adbd`
+  opens `/dev/usb-ffs/adb` and sets `sys.usb.ffs.ready=1`, enabling the
+  upstream configfs sideload trigger.
+- `on property:sys.usb.config=mtp,adb` and `mass_storage,adb` (combined modes
+  from the legacy file): stop `fastbootd`, start `adbd`; once `ffs.ready=1`
+  and `configfs=1`, bind `g1` as ADB over configfs (`idProduct 0xD001`,
+  configuration `adb`, `ffs.adb` -> `f1`, UDC `${sys.usb.controller}`,
+  `sys.usb.state` updated). The gadget exposes only `ffs.adb`/`ffs.fastboot`,
+  so ADB is kept available instead of performing legacy `android_usb` writes.
+
+Expected flow after this fix: `early-init` sets `sys.usb.configfs 0` ->
+`init` creates `g1` and mounts functionfs -> `fs` OrangeFox sets
+`sys.usb.config adb` (`ro.debuggable=1`) and starts `adbd` -> `adbd` sets
+`sys.usb.ffs.ready=1` -> `boot` sets `sys.usb.configfs=1` -> OrangeFox
+property trigger writes `idProduct 0xD001`, links `ffs.adb` and binds UDC
+`musb-hdrc.0.auto`.
+
+### 4.5 `init.recovery.ums9230_hulk.rc`
 
 New 14-line board file:
 
@@ -211,7 +286,7 @@ New 14-line board file:
   and `vendor.keymint-unisoc-2.0` in `early_hal`.
 - No duplicate service definitions or imports.
 
-### 4.5 `system/etc/ld.config.txt`
+### 4.6 `system/etc/ld.config.txt`
 
 Stock file (356 B) only defined `dir.recovery = /system/bin` and a `[recovery]`
 namespace searching `/system/${LIB}`. The overlay replaces it with a 1,915 B
@@ -232,7 +307,7 @@ OrangeFox `etc/init.rc` copies `/system/etc/ld.config.txt` to
 `init.recovery.ldconfig.rc` exports `LD_CONFIG_FILE=/system/etc/ld.config.txt`
 on `fs`.
 
-### 4.6 `vendor/etc/ueventd.rc`
+### 4.7 `vendor/etc/ueventd.rc`
 
 Byte-identical copy of stock `rootfs/vendor_a/etc/ueventd.rc` (15,960 B, no
 `import` lines). It is overlaid at `/vendor/etc/ueventd.rc` because the stock
@@ -373,7 +448,7 @@ Verified from stock artifacts:
   defaults to `"4.x"`. This overlay does not set `keymaster_ver`.
 - Stock vendor `ueventd.rc` grants `/dev/trusty-ipc-dev0` to
   `system:system`, `/dev/input/event*` to `system:input`, and backlight/panel
-  sysfs attributes (see section 4.6).
+  sysfs attributes (see section 4.7).
 - Stock DTBO index 0 (matching `dtbo_idx=0`) contains `oled-backlight` nodes
   with `sprd,max-level = <0xfff>` (4095). The base DTB defines
   `dsi@31100000` under `soc/ap-ahb` and `pwm_backlight: sprd_backlight`.
@@ -396,10 +471,17 @@ Device-pending (not tested on a physical RMX3834):
   availability and decryption behavior are unverified on hardware. OrangeFox
   keymaster version fallback to `"4.x"` remains in effect unless a future
   device tree property sets `keymaster_ver`.
-- USB: OrangeFox legacy USB path (`sys.usb.configfs 0` plus
-  `init.recovery.usb.rc`) is preserved; actual adb/sideload/OTG behavior is
-  device-pending. Stock configfs gadget definitions were removed as
-  conflicting with OrangeFox.
+- USB: the overlay restores stock-style configfs gadget creation (`g1` with
+  `ffs.adb`/`ffs.fastboot`, OrangeFox IDs `18D1:D001`/`18D1:4EE0`) in
+  `init.recovery.common.rc` and sets `sys.usb.configfs 1` on boot so
+  OrangeFox `init.rc`'s property-only configfs triggers can bind UDC
+  `${sys.usb.controller}`. Actual adb/sideload/fastboot/OTG behavior, the
+  runtime `/sys/class/udc` name (`musb-hdrc.0.auto` is from stock props) and
+  functionfs readiness are device-pending. The upstream legacy android_usb
+  rc is replaced by a configfs-only file with no android0 writes.
+- SELinux is not the freeze differentiator: contexts and policy match the
+  working gopartner reference, whose permissive logs show denials while USB
+  still fails for the controller/UDC reason above.
 - Boot, flashing, backup and restore behavior of `/vendor_boot`,
   `/vendor_boot` backup/restore and dynamic logical partitions are
   device-pending.
@@ -415,62 +497,111 @@ Device-pending (not tested on a physical RMX3834):
 Command (from the device tree root):
 
 ```bash
-python3 .github/scripts/validate_static.py
+PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py
 ```
 
-Own-scope checks all pass:
+Result: **PASS** — `Summary: 52 passed, 0 failed, 1 warning(s)` (the warning is
+the expected absent optional `issue_atomic/graphics_drm.cpp`). Key checks:
 
-- `7 overlay init .rc file(s) present`
-- `PASS init rc sanity: 7 file(s), 5 service line(s), 1 import(s), quotes balanced`
-- `PASS parsed 3 XML file(s) with ElementTree`
-- `PASS no banned/stale tokens in 10 scanned build/overlay file(s)`
-- `PASS recovery.fstab has logical entries for all stock logical partitions`
-- `PASS recovery.fstab has vendor_boot entry at line 27`
-- `PASS twrp.flags has logical entries for all stock logical partitions`
-- `PASS twrp.flags has external_sd entry`
-- `PASS twrp.flags has usb_otg entry`
+- `[PASS] all 22 required files exist`
+- `[PASS] 8 overlay init .rc file(s) present`
+- `[PASS] init rc sanity: 8 file(s), 5 service line(s), 1 import(s), quotes balanced`
+- `[PASS] parsed 3 XML file(s) with ElementTree`
+- `[PASS] no banned/stale tokens in 20 scanned build/overlay file(s)`
+- `[PASS] recovery.fstab has logical entries for all stock logical partitions`
+- `[PASS] recovery.fstab has vendor_boot entry at line 27`
+- `[PASS] twrp.flags has logical entries for all stock logical partitions`
+- `[PASS] twrp.flags has external_sd entry`
+- `[PASS] twrp.flags has usb_otg entry`
 
-The full validator still reports `RESULT: FAIL` (17 passed, 29 failed, 4
-warnings) solely because other workers' root files are not yet present:
-`AndroidProducts.mk`, `Android.mk`, `BoardConfig.mk`, `device.mk`,
-`twrp_RMX3834.mk`, `fox_RMX3834.mk`, `vendorsetup.sh`, `system.prop`,
-`README.md`, plus their dependent makefile checks (`TARGET_RECOVERY_FSTAB`,
-`TARGET_RECOVERY_FLAGS`, partition sizes, header v4, etc.). Those paths are
-outside this overlay assignment and were not created.
+The run-5 validator failure recorded in earlier revisions is stale: all
+required root files were subsequently populated and the full validator now
+passes.
+
+### Ramdisk tool unit tests
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 \
+RMX3834_TEST_TMPDIR=/tmp/rmx3834/rmx3834-test-tmp \
+python3 tests/test_ramdisk_tools.py
+```
+
+Result: **19 tests, OK** (5.998 s), including full stock CPIO merge counts
+and LZ4 stock fixture decode. Test temp data was overridden to `/tmp/rmx3834`
+so no scratch or pycache was written under `/opt/rmx3834` or the device
+tree.
 
 ### `prepare_recovery.py` merge smoke test
 
-Run twice against a fresh target under `/opt/rmx3834/rmx3834-work/` using
-the raw stock CPIO:
+Run twice against a fresh target under `/tmp/rmx3834/rmx3834-usb-work/`
+using the raw stock newc CPIO (`75,779,072 B`, SHA-256
+`63cab3c4c268e9040468d7d448326c45c3c58b46369622593feb6b1817664ce4`):
 
 ```bash
 python3 tools/prepare_recovery.py \
-  --root <fresh-temp-root> \
-  --cpio /tmp/rmx3834/vendor_ramdisk_cli.cpio \
+  --root /tmp/rmx3834/rmx3834-usb-work/smoke_root \
+  --cpio /tmp/rmx3834/rmx3834-usb-work/stock.cpio \
   --overlay "$PWD/recovery/root" \
   --device-dir "$PWD" \
-  --staging-base /opt/rmx3834/rmx3834-work
+  --staging-base /tmp/rmx3834/rmx3834-usb-work
 ```
 
 Run 1:
 
-- stock `newc-cpio` 1,136 entries: created 596 (329 files, 222 symlinks,
-  45 dirs), skipped_protected 540
-- `props`: `created_from_stock=True`, `appended=0`, `default.prop` symlink
-  created
-- overlay: `present=True`, `applied=35`, `unchanged=0`, `dirs_created=8`,
-  `skipped_protected=0`
+- stock `newc-cpio` 1,136 entries: created=596 (files=329, symlinks=222,
+  dirs=45), skipped_existing=0, skipped_protected=540, skipped_special=0
+- `props`: `target_existed=False`, `appended=0`,
+  `created_from_stock=True`, `default_prop_symlink_created=True`
+- overlay: `present=True`, `applied=36`, `unchanged=0`, `dirs_created=8`,
+  `skipped_protected=0`, `skipped_special=0`
 
 Run 2 (same target):
 
-- stock: created 0, skipped_existing 551, skipped_protected 540
-- props: target existed, appended 0
-- overlay: `applied=0`, `unchanged=35`, `dirs_created=0`
-- Recursive tree listing (type/mode/mtime/target) and per-file SHA-256 lists
-  were byte-for-byte identical between runs; all 35 overlay files in the
-  merged root matched the overlay source content and mode (`overlay_mismatches=0`).
+- stock: created=0, skipped_existing=596, skipped_protected=540,
+  skipped_special=0
+- props: `target_existed=True`, `appended=0`,
+  `created_from_stock=False`, `default_prop_symlink_created=False`
+- overlay: `applied=0`, `unchanged=36`, `dirs_created=0`
+- A 640-entry recursive manifest (path/type/mode/size/mtime/symlink target
+  plus file SHA-256) was identical between runs (`manifest_equal=True`,
+  diff=0); all 36 overlay files in the merged root matched overlay source
+  content and mode (`overlay_checked=36`, `overlay_mismatches=0`), including
+  `init.recovery.common.rc` (644, 5,843 B), `init.recovery.usb.rc` (644,
+  2,453 B), `vendor/etc/ueventd.rc` (644, 15,960 B) and
+  `system/etc/recovery.fstab` (644, 3,605 B).
 - Stock `/system/etc/ueventd.rc` was present in the merged root and imports
-  `/vendor/etc/ueventd.rc`, which now resolves to the overlay vendor file.
+  `/vendor/etc/ueventd.rc`, which resolves to the 15,960 B overlay vendor
+  file.
 
-The temporary smoke root was deleted after verification; no scratch files
-remain under `/opt/rmx3834/rmx3834-work/` from this work.
+The temporary smoke root, manifests, test temp dir, `/tmp` CPIO/root
+extractions and symlink were deleted after verification; no scratch files
+remain under `/tmp/rmx3834/rmx3834-usb-work/`, and `/opt/rmx3834` was not
+used for writes.
+
+## 9. Next rebuilt image: evidence to collect
+
+No physical RMX3834 run has validated this USB change yet. On the next built
+`vendor_boot`/recovery ramdisk, collect from a boot that reaches recovery or
+from serial/`pstore`/last-kmsg if it still stalls:
+
+- `ls /sys/class/udc` — confirm the actual controller name; stock props use
+  `musb-hdrc.0.auto` (`getprop sys.usb.controller`). If UDC write fails with
+  `-19`/`No such device`, compare this list before changing anything.
+- `getprop sys.usb.configfs` (`1`), `sys.usb.config` (`adb` on debug builds),
+  `sys.usb.ffs.ready` (`1` after adbd/fastbootd opens functionfs) and
+  `sys.usb.state`.
+- Existence and contents of `/config/usb_gadget/g1/UDC` (bound controller),
+  `/config/usb_gadget/g1/idVendor` (`0x18d1`), `idProduct` (`0xd001` ADB /
+  `0x4ee0` fastboot), `configs/b.1/f1` symlink target (`ffs.adb` or
+  `ffs.fastboot`) and `/dev/usb-ffs/adb/ep0` permissions.
+- Init/kmsg logs around `init`: absence of `failed to start g1`, `Unable to
+  write ... UDC`, repeated configfs property-trigger loops, or symlink
+  `File exists` on the first bind. Benign expected noise: duplicate
+  functionfs mounts from OrangeFox `on fs` (already mounted in `on init`,
+  matching stock layout) and OrangeFox's remaining legacy `configfs=0`
+  branches before `on boot`.
+- Host side: USB enumeration as `18d1:d001` for ADB/sideload (`adb devices`
+  shows recovery) and `18d1:4ee0` for fastboot (`fastboot devices`).
+- Only after USB/ADB is reachable: capture DRM/minui logs (`Using drm
+  graphics.` vs `Using fbdev graphics.`) before changing
+  `graphics_drm.cpp` or display properties; `issue_atomic/` remains empty.

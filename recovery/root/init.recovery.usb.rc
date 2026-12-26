@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+# RMX3834 configfs-only recovery USB triggers.
+#
+# Replaces upstream OrangeFox init.recovery.usb.rc, which configured the
+# legacy /sys/class/android_usb/android0 interface.  This recovery uses the
+# configfs gadget g1 created in init.recovery.common.rc on init:
+#   idVendor 0x18D1, ADB/sideload idProduct 0xD001, fastboot idProduct 0x4EE0
+#   UDC ${sys.usb.controller} (musb-hdrc.0.auto from system.prop)
+#
+# OrangeFox system/etc/init/hw/init.rc already has the property-only
+# configfs bind/unbind triggers for sys.usb.config=adb, sideload, fastboot
+# (with sys.usb.ffs.ready=1 && sys.usb.configfs=1) and none.  Those triggers
+# write idProduct/configuration, create configs/b.1/f1 and write UDC.
+# They are intentionally not repeated here: Android init runs every matching
+# action, so duplicating them would create f1 twice (EEXIST) and rewrite UDC
+# while the gadget is bound (EBUSY).  No legacy android_usb writes remain.
+
+# Start adbd for sideload when the recovery UI selects it.  OrangeFox
+# init.rc only starts adbd for sys.usb.config=adb; adbd then signals
+# sys.usb.ffs.ready=1 so the upstream configfs sideload trigger can bind g1.
+on property:sys.usb.config=sideload
+    stop fastbootd
+    start adbd
+
+# Upstream legacy file also handled these combined modes.  This gadget has
+# only ffs.adb/ffs.fastboot, so keep ADB available over configfs (18D1:D001)
+# instead of writing the legacy android_usb interface.
+on property:sys.usb.config=mtp,adb
+    stop fastbootd
+    start adbd
+
+on property:sys.usb.config=mass_storage,adb
+    stop fastbootd
+    start adbd
+
+on property:sys.usb.config=mtp,adb && property:sys.usb.ffs.ready=1 && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/idProduct 0xD001
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "adb"
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state ${sys.usb.config}
+
+on property:sys.usb.config=mass_storage,adb && property:sys.usb.ffs.ready=1 && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/idProduct 0xD001
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "adb"
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state ${sys.usb.config}
