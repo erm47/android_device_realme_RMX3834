@@ -1237,6 +1237,14 @@ class PrepareTests(TmpCase):
         self.assertEqual(report.stock_symlinks_created, 222)
         self.assertEqual(report.stock_dirs_created, 45)
         self.assertEqual(report.stock_created, 596)
+        self.assertEqual(report.stock_skipped_existing, 0)
+        self.assertEqual(
+            report.stock_created
+            + report.stock_skipped_existing
+            + report.stock_skipped_protected
+            + report.stock_skipped_special,
+            report.stock_entries,
+        )
         self.assertEqual(report.props_created_from_stock, True)
         self.assertEqual(report.default_prop_created_symlink, True)
         self.assertEqual(os.listdir(staging_base), [])
@@ -1334,6 +1342,62 @@ class PrepareTests(TmpCase):
         self.assertFalse(report2.props_created_from_stock)
         self.assertFalse(report2.default_prop_created_symlink)
         self.assertGreater(report2.stock_skipped_existing, 0)
+        # Every non-protected entry is either newly created or reported as
+        # skipped existing; pre-existing stock directories must be counted.
+        self.assertEqual(report2.stock_skipped_existing, 596)
+        self.assertEqual(
+            report2.stock_created
+            + report2.stock_skipped_existing
+            + report2.stock_skipped_protected
+            + report2.stock_skipped_special,
+            report2.stock_entries,
+        )
+
+    def test_prepare_existing_stock_directories_counted_in_report(self):
+        root = os.path.join(self.tmp, "root-preexisting-dirs")
+        os.makedirs(os.path.join(root, "a/b"))
+        stock_cpio = os.path.join(self.tmp, "stock-dirs.cpio")
+        write_file(
+            stock_cpio,
+            build_cpio(
+                [
+                    cpio_entry("a", stat.S_IFDIR | 0o755),
+                    cpio_entry("a/b", stat.S_IFDIR | 0o750),
+                    cpio_entry("a/b/file.txt", stat.S_IFREG | 0o644, b"value"),
+                    cpio_entry("a/new", stat.S_IFDIR | 0o755),
+                    cpio_entry("top.txt", stat.S_IFREG | 0o644, b"top"),
+                ]
+            ),
+        )
+        overlay = os.path.join(self.tmp, "overlay-preexisting-dirs")
+        os.mkdir(overlay)
+        staging_base = os.path.join(self.tmp, "staging-preexisting-dirs")
+        os.mkdir(staging_base)
+        report = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        self.assertEqual(report.stock_entries, 5)
+        self.assertEqual(report.stock_skipped_existing, 2)
+        self.assertEqual(report.stock_dirs_created, 1)
+        self.assertEqual(report.stock_files_created, 2)
+        self.assertEqual(report.stock_created, 3)
+        self.assertEqual(
+            report.stock_created
+            + report.stock_skipped_existing
+            + report.stock_skipped_protected
+            + report.stock_skipped_special,
+            report.stock_entries,
+        )
+        # Pre-existing directory modes remain untouched.
+        self.assertEqual(
+            stat.S_IMODE(os.lstat(os.path.join(root, "a/b")).st_mode), 0o755
+        )
+        with open(os.path.join(root, "a/b/file.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"value")
+        self.assertEqual(os.listdir(staging_base), [])
 
     @unittest.skipUnless(
         os.path.isfile(PREBUILT_LZ4) and not SKIP_STOCK,

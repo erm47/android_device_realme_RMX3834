@@ -552,7 +552,7 @@ def _merge_stock(
                     report.stock_dirs_created += 1
                 elif stat.S_ISDIR(lst.st_mode):
                     # Existing directory: reuse untouched (no chmod/chown).
-                    pass
+                    report.stock_skipped_existing += 1
                 else:
                     # Existing symlink/file where stock expects a directory:
                     # never traverse or chmod it; skip the stock subtree.
