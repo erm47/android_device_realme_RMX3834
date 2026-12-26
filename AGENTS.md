@@ -19,9 +19,12 @@ device tree. Keep these facts current as hardware/CI verification advances.
   full-ROM work are deferred/not started.
 - Current status: CI **run 6** (run id `51987249720`, run number 6) succeeded
   on commit `2b660a3478` with the configfs/USB overlay fix and built artifact
-  `OrangeFox-RMX3834-fox_12.1-run-6-1.zip`. **Run 6 has not been tested on
-  RMX3834 yet** (run-5 froze on hardware at the static realme logo; stock
-  recovery remains reachable only with stock `vendor_boot`). See
+  `OrangeFox-RMX3834-fox_12.1-run-6-1.zip`. The follow-up LK/kernel framing
+  audit is **complete**: run-6's PLATFORM(4) + RECOVERY two-fragment layout is
+  **not a boot blocker by itself**, and the locked no-repack decision stands.
+  **Run 6 has not been tested on RMX3834 yet** (run-5 froze on hardware at the
+  static realme logo; stock recovery remains reachable only with stock
+  `vendor_boot`). See
   [Hardware status](#hardware-status-run-5-freeze-and-run-6-pending-test) and
   [USB configfs overlay fix](#usb-configfs-overlay-fix-committed-built-unverified-on-hardware).
 
@@ -111,6 +114,12 @@ sequential:
   recovery fragment); the workflow fails closed with `DO_NOT_FLASH_WHOLE.txt`
   when PLATFORM remains empty. Whole-image tests (run-5) were **diagnostic
   only**.
+- Rejected routes (unchanged): config route A (`INCLUDE=false`) and post-build
+  repack routes B/C. Keep all locked `BoardConfig.mk` flags; do not revisit
+  repack unless new evidence proves a blocker.
+- OrangeFox v4 ZIP installer fail-safe on stock single-PLATFORM `vendor_boot`
+  is documented: it aborts with the exact message
+  `- I cannot unpack the vendor_boot_<slot> image.`
 
 ## Repository, branches, and deployment state
 
@@ -121,10 +130,11 @@ sequential:
   default branch. Commits pushed to `orangefox`:
   - `2b660a3` (full build commit `2b660a3478`): overlay USB configfs fix +
     `OVERLAY_AUDIT.md` + `AGENTS.md` (CI run-6 build commit);
-  - `31563c2`: `tools/prepare_recovery.py` accounting fix + regression tests.
+  - `31563c2`: `tools/prepare_recovery.py` accounting fix + regression tests;
+  - `556ec64`: run-6 artifact verification and LK audit.
 - Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox`, clean at
-  `31563c2`. No uncommitted source-tree changes. Run-5 build commit was
-  `d8112cf`.
+  `556ec64`. Working tree tools/tests match HEAD `556ec64` (only this
+  `AGENTS.md` update is uncommitted). Run-5 build commit was `d8112cf`.
 - Build-config audit found **no makefile defect**.
 - CI workflows:
   - `.github/workflows/validate.yml`: runs on push to `main`/`orangefox`,
@@ -186,9 +196,45 @@ Source from the ramdisk-tooling worker: `/tmp/rmx3834/uboot.elf` and
 - Implication: fragment table type RECOVERY vs PLATFORM is ignored by LK;
   stock `boot_a/b` have `ramdisk_size=0`, and `init_boot` supplies the generic
   ramdisk.
-- Follow-up audit in progress: whether 4-byte PLATFORM + RECOVERY concatenated
-  LZ4 streams are unpackable by the kernel / what the gopartner working image
-  layout is. Do not overclaim boot root cause yet.
+
+### Follow-up LK/kernel framing audit (complete)
+
+Follow-up audit complete (no repo files changed). **Conclusion: run-6's
+PLATFORM(4) + RECOVERY two-fragment layout is NOT a boot blocker by itself;
+framing is ruled out as a blocker.**
+
+- Working gopartner RMX3760 TWRP image uses the identical layout/prefix:
+  PLATFORM 4 B @0 + RECOVERY 51,082,953 B @4, raw prefix
+  `02 21 4c 18 02 21 4c 18`, and boots userspace (ADB, blank display).
+- Isolate/gopartner stream measurements: stock A 36,105,869 B single PLATFORM;
+  stock B 36,140,535 B single PLATFORM; run-5 38,017,254 B; run-6 38,019,872 B;
+  merged stock-A + run-5 74,123,119 B with frames at `0x0` and `0x226ee8d`.
+- Stock kernel 5.15.178 (`prebuilt/kernel`) disassembly verified: `unlz4`
+  accepts repeated legacy LZ4 magic words between blocks, exact-exhaustion
+  legacy streams, and concatenated frames; `unpack_to_rootfs` CPIO state
+  machine accepts concatenated newc archives separated by zero padding ending
+  4-byte aligned; final state must be `Reset(7)`. Invalid states/magic produce
+  explicit errors.
+- Streaming validator modeled the kernel states on all six streams (stock A,
+  stock B, gopartner, run-5, run-6, merged): all **PASS**, ended in
+  `Reset(7)`, full input consumed, no junk/padding/trailer errors.
+  - Run-6: 12 LZ4 blocks, max compressed block 4,145,413 < `0x808090` cap,
+    decompressed 93,873,664 B (`0x5986600`), 1,101 CPIO entries (985 regular,
+    116 dir), trailer at `0x59864a4`, 224 trailing zeros (`0xe0`).
+  - Merged: 22 blocks, 169,650,176 B, 2,014 entries; archive 1 ends at
+    `0x4844bff` with 80 zeros to `0x4844c00`; archive 2 parses cleanly from
+    the aligned `'0'` byte.
+- Proven vs hypothesis: framing is ruled out as a blocker. The boot freeze
+  cause is not yet proven on hardware; the leading explanation remains the
+  run-5 overlay defect (legacy `android0` USB paths + removed configfs
+  gadget), fixed in run-6 and awaiting phone test. Remaining unproven
+  possibilities are payload/runtime causes: overlay init scripts, SELinux,
+  modules, firmware, DTB/bootconfig. Do not overclaim.
+- Decision unchanged: reject config route A (`INCLUDE=false`) and post-build
+  repack routes B/C; keep all locked `BoardConfig.mk` flags. Whole-image tests
+  remain diagnostic only; intended deployment is OrangeFox v4 ZIP ramdisk-only
+  install or `FOX_REFERENCE_VENDOR_BOOT_IMAGE` with stock `vendor_boot`. Do not
+  revisit repack unless new evidence proves a blocker.
 
 ### USB configfs overlay fix (committed, built, unverified on hardware)
 
@@ -266,20 +312,20 @@ hardware**. Test the run-6 artifact on RMX3834 and confirm USB enumeration:
   `issue_atomic/graphics_drm.cpp`).
 - Ramdisk tooling tests:
   `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v`
-  **19 tests OK (2 skipped on this host)**; stock-fixture tests skip off the
-  maintainer environment.
-- Source tree/staging clean at `31563c2`; no uncommitted source-tree changes
-  and no `__pycache__` left. Clean up any new cache/scratch before commits; do
-  not leave unrelated files modified.
+  **19 tests, 17 OK, 2 skipped on host** (ramdisk-tooling follow-up result);
+  stock-fixture tests skip off the maintainer environment.
+- Staging clone clean at `556ec64` (run-6 artifact verification and LK audit);
+  working tree tools/tests match HEAD `556ec64`; no `__pycache__` left. Clean
+  up any new cache/scratch before commits; do not leave unrelated files
+  modified.
 
 ## Next steps
 
 1. Hardware-test the run-6 artifact on RMX3834; confirm USB enumeration
    `18d1:d001` ADB/sideload or `18d1:4ee0` fastboot. Do not claim fixed on
    hardware until verified.
-2. Follow-up LK/container/build-layout audit: whether 4-byte PLATFORM +
-   RECOVERY concatenated LZ4 streams are unpackable by the kernel and what the
-   gopartner working image layout is; do not overclaim the boot root cause
-   yet.
+2. Follow-up LK/kernel framing audit is **complete** (evidence above): run-6's
+   PLATFORM(4) + RECOVERY layout is not a boot blocker by itself. Do not revisit
+   repack unless new evidence proves a blocker.
 3. After on-device verification, refresh `README.md` and docs, including the
    stale `docs/HARDWARE_KEYS_UBOOT.md` module-mismatch claim.
