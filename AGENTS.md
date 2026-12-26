@@ -17,13 +17,13 @@ device tree. Keep these facts current as hardware/CI verification advances.
   product `twrp_RMX3834` / lunch `twrp_RMX3834-eng`, structured for future
   reuse by a **crDroid Android 17 full-ROM** product. SUSFS kernel and
   full-ROM work are deferred/not started.
-- Current status: run-5 CI build completed and **froze on hardware**; stock
-  recovery remains reachable only with stock `vendor_boot`. The configfs/USB
-  overlay fix, `OVERLAY_AUDIT.md`, and `AGENTS.md` are being integrated into
-  the `orangefox` branch in the current commit; no new CI run yet, unbuilt and
-  phone-untested. See
-  [Hardware status](#hardware-status-run-5-freeze-current-blocker) and
-  [USB configfs overlay fix](#usb-configfs-overlay-fix-implemented-in-source-unverified).
+- Current status: CI **run 6** (run id `51987249720`, run number 6) succeeded
+  on commit `2b660a3478` with the configfs/USB overlay fix and built artifact
+  `OrangeFox-RMX3834-fox_12.1-run-6-1.zip`. **Run 6 has not been tested on
+  RMX3834 yet** (run-5 froze on hardware at the static realme logo; stock
+  recovery remains reachable only with stock `vendor_boot`). See
+  [Hardware status](#hardware-status-run-5-freeze-and-run-6-pending-test) and
+  [USB configfs overlay fix](#usb-configfs-overlay-fix-committed-built-unverified-on-hardware).
 
 ## Hard constraints and working style
 
@@ -118,35 +118,45 @@ sequential:
   <https://github.com/erm47/android_device_realme_RMX3834> (old `real-erm`
   URL redirects).
 - Branches: `wip` is the WIP snapshot; `orangefox` is the final validated
-  default branch. Last pushed commit on `orangefox`:
-  `38f1e239b62826ef2ffc5214d867099f7044ed9d` (`README: record successful CI
-  build and artifact`).
-- Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox` (base
-  commit `38f1e23`; run-5 build commit was `d8112cf`). No new CI run yet.
-- Current commit integration: the overlay configfs/USB fix
-  (`recovery/root/init.recovery.common.rc`,
-  `recovery/root/init.recovery.usb.rc`), `recovery/OVERLAY_AUDIT.md`, and
-  `AGENTS.md` are being integrated into the `orangefox` branch in the current
-  commit (no commit hash to record yet); unbuilt and phone-untested.
-- Still uncommitted/not synced: `tools/prepare_recovery.py` (`_merge_stock`
-  accounting fix, `report.stock_skipped_existing += 1`) and
-  `tests/test_ramdisk_tools.py` regression tests, pending ramdisk-tooling
-  worker completion. Build-config audit found **no makefile defect**.
+  default branch. Commits pushed to `orangefox`:
+  - `2b660a3` (full build commit `2b660a3478`): overlay USB configfs fix +
+    `OVERLAY_AUDIT.md` + `AGENTS.md` (CI run-6 build commit);
+  - `31563c2`: `tools/prepare_recovery.py` accounting fix + regression tests.
+- Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox`, clean at
+  `31563c2`. No uncommitted source-tree changes. Run-5 build commit was
+  `d8112cf`.
+- Build-config audit found **no makefile defect**.
 - CI workflows:
   - `.github/workflows/validate.yml`: runs on push to `main`/`orangefox`,
     `pull_request`, and `workflow_dispatch`.
   - `.github/workflows/build-orangefox.yml`: **manual `workflow_dispatch`
     only** (not push/PR). Run-5 succeeded on `ubuntu-latest`, commit
-    `d8112cf`, run id `51742999219`; artifact
-    `OrangeFox-RMX3834-fox_12.1-run-5-1` (artifact id `17834535835`).
+    `d8112cf`, run id `51742999219` (artifact
+    `OrangeFox-RMX3834-fox_12.1-run-5-1`, artifact id `17834535835`).
+  - **Run 6 SUCCESS:** run id `51987249720`, run number 6, on commit
+    `2b660a3478`; artifact `OrangeFox-RMX3834-fox_12.1-run-6-1.zip` downloaded
+    to
+    `/opt/rmx3834/rmx3834-artifacts/run-6/OrangeFox-RMX3834-fox_12.1-run-6-1.zip`
+    (SHA-256
+    `625432462baefedf93986cdbc1b181dd700a0430542e2261fd33846f7b8e2e31`).
 
-## Hardware status: run-5 freeze (current blocker)
+## Hardware status: run-5 freeze and run-6 pending test
 
 **User correction:** stock recovery is reachable **ONLY when stock
 `vendor_boot` is flashed**. After flashing a custom `vendor_boot`, reboot or
 recovery freezes at the static realme logo with **no USB/ADB/fastboot**. The
 freeze is explicitly **NOT AVB**.
 
+- **Run 6** succeeded and built the configfs/USB-fixed image, but has **not
+  been tested on RMX3834 yet**:
+  - built `vendor_boot.img` and `OrangeFox-R12.0-Unofficial-RMX3834.img`:
+    SHA-256 `c0113a160e4cf56ba36261e22541e1f629ec932fe003decf07cdb049e0754614`;
+  - inner OrangeFox ZIP SHA-256
+    `732a59b3b4e8cd5fd41d3cb589862abebdf43d9b7b8e9091921c21444a361e44`;
+  - verified built RECOVERY CPIO (decoded 93,873,664 B, 1,329 entries)
+    contains all 36 overlay files matching source, including
+    `init.recovery.common.rc` (`2f44b37f...`) and `init.recovery.usb.rc`
+    (`b99628ed...`).
 - Run-5 built and froze on hardware. Both these images freeze identically:
   - **plain** image: 4-byte PLATFORM + 38,017,250 B RECOVERY fragment;
   - **merged** image: stock A PLATFORM (36,105,869 B) + the same RECOVERY
@@ -160,21 +170,36 @@ freeze is explicitly **NOT AVB**.
     matching the stock v4 layout;
   - LK `vendor_boot` v4 parser confirmed header offsets: `0x834` dtb_size,
     `0x840` table_size, `0x844` entry_num, `0x848` entry_size, `0x84c`
-    bootconfig_size;
-  - LK type-2 RECOVERY fragment selection/concatenation is still
-    **unconfirmed/pending**; the ramdisk-tooling worker is auditing it.
-- Reverse-engineering scratch: `/tmp/rmx3834/uboot.elf` and
-  `/tmp/rmx3834/uboot.asm`.
+    bootconfig_size.
 
-### USB configfs overlay fix (implemented in source, unverified)
+### LK vendor_boot fragment audit (verified)
+
+Source from the ramdisk-tooling worker: `/tmp/rmx3834/uboot.elf` and
+`/tmp/rmx3834/uboot.asm`.
+
+- RMX3834 LK does **NOT** select/filter/concatenate `vendor_boot` fragment
+  table entries by type.
+- Parser raw `0x9114` reads vendor ramdisk size/offset and table descriptors,
+  ignores `entry_num`/`entry_size` (offsets `0x844`/`0x848`), stores whole
+  vendor ramdisk offset/size at globals `+0x58`/`+0x88`, and handoff `0xd65c`
+  loads the entire vendor ramdisk as one chunk.
+- Implication: fragment table type RECOVERY vs PLATFORM is ignored by LK;
+  stock `boot_a/b` have `ramdisk_size=0`, and `init_boot` supplies the generic
+  ramdisk.
+- Follow-up audit in progress: whether 4-byte PLATFORM + RECOVERY concatenated
+  LZ4 streams are unpackable by the kernel / what the gopartner working image
+  layout is. Do not overclaim boot root cause yet.
+
+### USB configfs overlay fix (committed, built, unverified on hardware)
 
 Run-5 overlay defect: it removed the stock configfs USB gadget setup from
 `init.recovery.common.rc` and left upstream OrangeFox
 `init.recovery.usb.rc` writing the legacy
 `/sys/class/android_usb/android0` interface.
 
-The overlay configfs/USB fix is **being integrated into the `orangefox` branch
-in the current commit; no new CI run yet, unbuilt and phone-untested**:
+The configfs/USB overlay fix, `OVERLAY_AUDIT.md`, and `AGENTS.md` are
+committed in `2b660a3` and built in CI run 6; the fix is **not yet
+phone-tested**:
 
 - `recovery/root/init.recovery.common.rc`: restored stock-style configfs
   gadget setup on init (`g1`, OrangeFox IDs `18D1:D001` / `18D1:4EE0`,
@@ -189,8 +214,8 @@ in the current commit; no new CI run yet, unbuilt and phone-untested**:
 - `recovery/OVERLAY_AUDIT.md` updated; `recovery/root/` inventory is now
   36 files / 2,555,949 B (14 curated + 22 stock binaries).
 
-Hardware verification is still pending; **do not claim fixed on hardware**.
-The next image must be tested on RMX3834 to confirm USB enumeration:
+Hardware verification of run-6 is still pending; **do not claim fixed on
+hardware**. Test the run-6 artifact on RMX3834 and confirm USB enumeration:
 `18d1:d001` ADB/sideload or `18d1:4ee0` fastboot.
 
 - OrangeFox `init.rc` early-init sets `sys.usb.configfs 0`, while its configfs
@@ -237,30 +262,24 @@ The next image must be tested on RMX3834 to confirm USB enumeration:
 
 - Static validator:
   `PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py`
-  Pre-commit result: **52 passed, 0 failed, 1 expected warning** (absent
-  optional `issue_atomic/graphics_drm.cpp`).
+  **PASS: 52 passed, 0 failed, 1 expected warning** (absent optional
+  `issue_atomic/graphics_drm.cpp`).
 - Ramdisk tooling tests:
   `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v`
   **19 tests OK (2 skipped on this host)**; stock-fixture tests skip off the
   maintainer environment.
-- Overlay rc fix, `OVERLAY_AUDIT.md`, and `AGENTS.md` are being integrated in
-  the current commit. `tools/prepare_recovery.py` and
-  `tests/test_ramdisk_tools.py` remain uncommitted/not synced, pending
-  ramdisk-tooling worker completion. Remove `tools/__pycache__` before syncing
-  tools/tests; do not leave unrelated files modified or scratch files behind.
+- Source tree/staging clean at `31563c2`; no uncommitted source-tree changes
+  and no `__pycache__` left. Clean up any new cache/scratch before commits; do
+  not leave unrelated files modified.
 
 ## Next steps
 
-1. After ramdisk-tooling worker completion, remove `tools/__pycache__`; sync
-   `tools/prepare_recovery.py` and `tests/test_ramdisk_tools.py` to
-   `/opt/rmx3834/rmx3834-repo`, validate, and commit/push `orangefox` (keep
-   `/opt/rmx3834` I/O light). The overlay rc files, `OVERLAY_AUDIT.md`, and
-   `AGENTS.md` are being integrated in the current commit.
-2. Trigger a new CI build via manual `workflow_dispatch` and test the artifact
-   on RMX3834. Confirm USB enumeration `18d1:d001` ADB/sideload or `18d1:4ee0`
-   fastboot; do not claim fixed until device-tested.
-3. Ramdisk-tooling worker continues auditing LK type-2 RECOVERY fragment
-   selection/concatenation; result is pending/unconfirmed.
-4. After on-device verification, update the stale
-   `docs/HARDWARE_KEYS_UBOOT.md` module-mismatch claim and `README.md` to
-   reflect verified behavior (keep diagnostics/device-tested status accurate).
+1. Hardware-test the run-6 artifact on RMX3834; confirm USB enumeration
+   `18d1:d001` ADB/sideload or `18d1:4ee0` fastboot. Do not claim fixed on
+   hardware until verified.
+2. Follow-up LK/container/build-layout audit: whether 4-byte PLATFORM +
+   RECOVERY concatenated LZ4 streams are unpackable by the kernel and what the
+   gopartner working image layout is; do not overclaim the boot root cause
+   yet.
+3. After on-device verification, refresh `README.md` and docs, including the
+   stale `docs/HARDWARE_KEYS_UBOOT.md` module-mismatch claim.
