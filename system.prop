@@ -24,6 +24,11 @@ ro.recovery.usb.vid=18D1
 ro.recovery.usb.adb.pid=D001
 ro.recovery.usb.fastboot.pid=4EE0
 
+# Recovery ADB: stock prop.default has ro.adb.secure=1, which the stock merge
+# would append. On this eng build adbd treats that as requiring host-key auth;
+# keep it unauthenticated like a normal recovery build.
+ro.adb.secure=0
+
 # Dynamic partitions and virtual A/B
 ro.boot.dynamic_partitions=true
 ro.build.ab_update=true

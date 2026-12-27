@@ -7,17 +7,33 @@ This document records the provenance and rationale for every file under
 verification actually performed. It is intentionally outside `recovery/root/`
 so it is not merged into the recovery ramdisk.
 
+**Post-run-6 hardware status:** run 6 was tested on RMX3834 and hard-freezes
+at the static Realme logo with no USB/ADB/fastboot, identically to run 5. No
+run-6 serial console, `pstore`/last-kmsg, `logcat` or `dmesg` capture is
+available. The post-run-6 static audit found **no proven overlay defect**;
+no file under `recovery/root/` was changed. The root cause remains unproven;
+sections 9-11 record the hardware outcome, follow-up LK/kernel/component
+audit, ranked hypotheses, and discriminating tests.
+
 ## 1. Scope and constraints observed
 
 - Owned paths only: `recovery/**` and `issue_atomic/**`.
 - No makefiles, README, `prebuilt/`, `tests/`, `tools/`, or `.github/` files
   were modified. No git repository was created.
 - The stock dump was treated as read-only. No files were downloaded.
-- Scratch work for this revision lived under
+- Scratch work for the initial overlay revision lived under
   `/tmp/rmx3834/rmx3834-usb-work/` and was removed after the merge smoke
-  test. The `/opt/rmx3834` external disk was used only for minimal
-  inspection, not for scratch or test temp files.
-- `issue_atomic/` is intentionally left empty; see section 6.
+  test. The `/opt/rmx3834` external disk was used for the run-6 decode and
+  stock comparisons under `/opt/rmx3834/rmx3834-work/run6-audit/` and
+  `/opt/rmx3834/rmx3834-work/audit-run6-resume/`; those scratch directories
+  and `/tmp/rmx3834/rmx3834-test-tmp` were removed before handoff.
+- Only `recovery/OVERLAY_AUDIT.md` was edited by the post-run-6 continuation;
+  `recovery/root/**` and `issue_atomic/` remain untouched (the latter empty).
+  The follow-up LK/kernel/component audit scratch (`/opt/rmx3834/rmx3834-work/
+  followup-audit/{k_slice1.bin,k_slice2.bin,slice.elf}`,
+  `/tmp/rmx3834/rmx3834-followup-slice/`, `/tmp/rmx3834/run6_paths.txt` and
+  generated caches/test temp data) was removed after verification; no scratch
+  or `__pycache__` was left in the device tree.
 
 ## 2. Provenance and stock baseline
 
@@ -38,6 +54,20 @@ copy under `/opt/rmx3834/rmx3834-work/`).
 | Stock raw newc CPIO used for the merge test | — | `63cab3c4c268e9040468d7d448326c45c3c58b46369622593feb6b1817664ce4` |
 | Upstream OrangeFox `origin/fox_12.1:minuitwrp/graphics_drm.cpp` (931 lines) | 30,094 B | `41aba0485d2ac547bc136e756017dcddcd47b5741340d592120dd0d7b5baabd3` |
 | RMX3760 reference `issue_atomic/graphics_drm.cpp` (444 lines) | 15,592 B | `74cc2e2a5e78d38965557bde0fece0ba16b7b6eb648d1b034a708d8a07a01be6` |
+| Run-6 built `vendor_boot.img` | 104,857,600 B | `c0113a160e4cf56ba36261e22541e1f629ec932fe003decf07cdb049e0754614` |
+| Run-6 decoded inner recovery CPIO (`recovery.cpio`) | 93,873,664 B | `57873f4a47fe7d0672608be8354906ca798cc81b9d5aca6744c43d2f505aeb9f` |
+
+Run-6 header version is 4 with 4096-byte pages; fragment entry 0 is a 4-byte
+empty PLATFORM fragment and entry 1 is the 38,019,868 B `recovery` RECOVERY
+fragment. Its 57 B bootconfig is exactly the stock pair above, and its DTB is
+134,558 B. `build.log` records stock newc 1,136 entries: created=264
+(files=232, symlinks=21, dirs=11), skipped_existing=298,
+skipped_protected=540; props target_existed=True appended=587; overlay
+applied=36. The build log warns that without a reference stock vendor_boot
+its whole `vendor_boot.img` keeps the empty PLATFORM fragment and is not safe
+to flash whole. The run-6 recovery CPIO parses to 1,329 entries: 985 regular
+files, 228 symlinks, 116 directories, 0 special files; all 36 overlay source
+files are present byte-identically.
 
 Stock `vendor_boot_a` bootconfig (57 B) contains exactly:
 
@@ -81,6 +111,16 @@ present in the stock recovery ramdisk `system/lib64/` are **not** duplicated:
 | 644 | 321 | `vendor/etc/vintf/manifest/android.hardware.gatekeeper@1.0-service.trusty.xml` | `4326b6362ef46b4cf87aea7d70c1e65d4c1cfd4f6aa94d1759a6fd424464768c` |
 | 644 | 682 | `vendor/etc/vintf/manifest/android.hardware.security.keymint@2.0-unisoc.service.trusty.xml` | `34c88499df702b10a2777e7586b0058c7a4151b533d35d45e4baf7d528217595` |
 | 644 | 190 | `vendor/etc/vintf/manifest/trusty-default.xml` | `5a19caa5e6699be0957b511820e98578ab4cce8b8aad01103ee918ab79e75b58` |
+
+Modes in the table are source modes. In the run-6 built `recovery.cpio` all
+seven `init.recovery.*.rc` entries (including the three overlay-owned rc
+files) are recorded as `0750 root:root`, whereas the remaining 33 overlay
+files retain their source modes. The merge smoke root in section 8 retains
+source `0644` for the rc files; the final image packaging records `0750`,
+which root-run init can read and which matches the stock recovery ramdisk
+mode for `init.recovery.common.rc`. Every one of the 36 overlay file contents
+in run-6 is byte-identical to `recovery/root/`, so this mode difference is not
+an overlay content defect.
 
 ### 3.2 Stock closure binaries (22 files)
 
@@ -455,7 +495,8 @@ Verified from stock artifacts:
 - Stock DTBO index 0 touch node lists `omnivision_tcm`, `chipone-tddi`,
   `himax_mmi`, `focaltech,fts` and `jadard,jdcommon` compatibles.
 
-Device-pending (not tested on a physical RMX3834):
+Runtime-pending (run 6 was tested on hardware but no serial/ADB/pstore/log
+evidence was captured, so these runtime facts remain unverified):
 
 - Actual display path: the candidate brightness sysfs path
   `/sys/devices/platform/soc/soc:ap-ahb/31100000.dsi/31100000.dsi.0/display/panel0/sprd_backlight/brightness`
@@ -500,7 +541,8 @@ Command (from the device tree root):
 PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py
 ```
 
-Result: **PASS** — `Summary: 52 passed, 0 failed, 1 warning(s)` (the warning is
+Result (post-run-6 audit re-run): **PASS** —
+`Summary: 52 passed, 0 failed, 1 warning(s)`; `RESULT: PASS` (the warning is
 the expected absent optional `issue_atomic/graphics_drm.cpp`). Key checks:
 
 - `[PASS] all 22 required files exist`
@@ -526,10 +568,12 @@ RMX3834_TEST_TMPDIR=/tmp/rmx3834/rmx3834-test-tmp \
 python3 tests/test_ramdisk_tools.py
 ```
 
-Result: **19 tests, OK** (5.998 s), including full stock CPIO merge counts
-and LZ4 stock fixture decode. Test temp data was overridden to `/tmp/rmx3834`
-so no scratch or pycache was written under `/opt/rmx3834` or the device
-tree.
+Result (post-run-6 audit re-run): `Ran 19 tests in 5.289s` — **OK
+(skipped=2)**. The two stock-CPIO fixture `PrepareTests` skip because the
+stock fixture is not present/disabled in this environment; the stock LZ4
+prebuilt test and the other tests passed. Test temp data was overridden to
+`/tmp/rmx3834` so no scratch or pycache was written under `/opt/rmx3834`
+or the device tree.
 
 ### `prepare_recovery.py` merge smoke test
 
@@ -573,35 +617,619 @@ Run 2 (same target):
   `/vendor/etc/ueventd.rc`, which resolves to the 15,960 B overlay vendor
   file.
 
+The merge smoke root above preserves the overlay source rc mode (`644`); the
+final run-6 built CPIO records all `init.recovery.*.rc` as `0750 root:root`
+(see section 3.1). Content remains byte-identical. The smoke root exercised
+`prepare_recovery.py` against the raw stock CPIO, not the complete CI
+artifact packaging path.
+
 The temporary smoke root, manifests, test temp dir, `/tmp` CPIO/root
 extractions and symlink were deleted after verification; no scratch files
 remain under `/tmp/rmx3834/rmx3834-usb-work/`, and `/opt/rmx3834` was not
 used for writes.
 
-## 9. Next rebuilt image: evidence to collect
+## 9. Run-6 hardware outcome, ranked hypotheses and next-build tests
 
-No physical RMX3834 run has validated this USB change yet. On the next built
-`vendor_boot`/recovery ramdisk, collect from a boot that reaches recovery or
-from serial/`pstore`/last-kmsg if it still stalls:
+Run 6 was tested on RMX3834 and **still hard-freezes at the static Realme
+logo with no USB/ADB/fastboot**, identically to run 5. Therefore no physical
+boot has validated this USB overlay on hardware, and the configfs-only
+change is not proven sufficient. No serial console, `pstore`/last-kmsg,
+`logcat`, `dmesg` or host USB capture from the failing run-6 boot exists.
 
-- `ls /sys/class/udc` — confirm the actual controller name; stock props use
-  `musb-hdrc.0.auto` (`getprop sys.usb.controller`). If UDC write fails with
-  `-19`/`No such device`, compare this list before changing anything.
-- `getprop sys.usb.configfs` (`1`), `sys.usb.config` (`adb` on debug builds),
-  `sys.usb.ffs.ready` (`1` after adbd/fastbootd opens functionfs) and
-  `sys.usb.state`.
-- Existence and contents of `/config/usb_gadget/g1/UDC` (bound controller),
-  `/config/usb_gadget/g1/idVendor` (`0x18d1`), `idProduct` (`0xd001` ADB /
-  `0x4ee0` fastboot), `configs/b.1/f1` symlink target (`ffs.adb` or
-  `ffs.fastboot`) and `/dev/usb-ffs/adb/ep0` permissions.
-- Init/kmsg logs around `init`: absence of `failed to start g1`, `Unable to
-  write ... UDC`, repeated configfs property-trigger loops, or symlink
-  `File exists` on the first bind. Benign expected noise: duplicate
-  functionfs mounts from OrangeFox `on fs` (already mounted in `on init`,
-  matching stock layout) and OrangeFox's remaining legacy `configfs=0`
-  branches before `on boot`.
-- Host side: USB enumeration as `18d1:d001` for ADB/sideload (`adb devices`
-  shows recovery) and `18d1:4ee0` for fastboot (`fastboot devices`).
-- Only after USB/ADB is reachable: capture DRM/minui logs (`Using drm
+Ranked hypotheses (all remain unproven; static audit found no proven overlay
+defect):
+
+1. **Failure before USB/configfs setup** — kernel/first-stage init failure or
+   early init/userspace stall before the configfs gadget and `adbd`/`fastbootd`
+   startup complete (including module/firmware/SELinux/service startup).
+   This best fits a static logo with no USB at all. Static closure, rc syntax,
+   modules, policy and context checks are clean, but no boot log exists to
+   localize the last completed stage.
+2. **Init starts but the configfs gadget/UDC bind or functionfs readiness
+   fails at runtime** — the static action order is coherent (`on init`
+   creates `g1` and mounts functionfs; `on fs` sets `sys.usb.config adb`;
+   `adbd` sets `sys.usb.ffs.ready`; `on boot` sets `sys.usb.configfs 1`; the
+   property trigger writes `idProduct`/`symbolic f1`/`UDC`), and
+   `sys.usb.controller` is the stock `musb-hdrc.0.auto`. Runtime UDC presence,
+   `UDC` write success and kernel configfs/functionfs behavior remain
+   unverified.
+3. **Image/resource framing outside the overlay** — run 6 has an empty 4-byte
+   PLATFORM fragment plus a RECOVERY fragment. Prior LK/kernel framing audit
+   found the v4 stream parses cleanly and this layout is not a boot blocker
+   by itself; run 5's merged stock-PLATFORM + recovery variant also froze.
+   Empty PLATFORM is therefore not proven fatal and ranks below (1)/(2), but
+   a stock-reference build comparison is still a cheap discriminator.
+4. **Recovery UI/minui/DRM crash after init and USB are alive** — least
+   consistent with total absence of USB/ADB/fastboot, because an independent
+   USB gadget/adbd/fastbootd should enumerate even if the minui display
+   crashes. Do not change DRM or `issue_atomic/` before USB is reachable or
+   logs prove a display failure.
+
+Discriminating tests for the next build/boot (diagnostic only; do not make
+unproven overlay edits):
+
+- **Capture the serial console** (`console=ttyS1,115200n8`) for the complete
+  boot and record the last line. If no output appears at all, focus on
+  LK/kernel/first-stage init; if output reaches Android init, capture the
+  failure point and any `init:` errors (ueventd, module loading, SELinux
+  denials, configfs `g1`, `adbd`/`fastbootd`). If serial is unavailable on the
+  next boot, retrieve `/sys/fs/pstore` / last-kmsg through the working stock
+  recovery path, or compare against a diagnostic kernel build.
+- **Observe USB at the bus level on the host** (`lsusb`, host `dmesg`) while
+  the phone sits at the logo; this distinguishes no USB enumeration from a
+  gadget that enumerates with an unexpected or absent ADB/fastboot interface.
+- **USB sysfs/property evidence if any runtime access is obtained**:
+  `getprop sys.usb.controller` (`musb-hdrc.0.auto`), `sys.usb.configfs`
+  (`1`), `sys.usb.config` (`adb`), `sys.usb.ffs.ready`, `sys.usb.state`;
+  `/sys/class/udc` contains the controller; `/config/usb_gadget/g1/UDC`
+  equals it; `idVendor` is `0x18d1`, `idProduct` is `0xd001` (ADB/sideload) or
+  `0x4ee0` (fastboot); `configs/b.1/f1` symlinks to `ffs.adb`/`ffs.fastboot`;
+  `/dev/usb-ffs/adb/ep0` exists. Check logs for `failed to start g1`,
+  `Unable to write ... UDC`, repeated configfs triggers, or `File exists` on
+  the first bind. Benign expected noise: duplicate functionfs mounts from
+  OrangeFox `on fs` (already mounted in `on init`) and OrangeFox's remaining
+  legacy `configfs=0` branches before `on boot`.
+- **Host tools**: USB enumeration as `18d1:d001` for ADB/sideload (`adb
+  devices` shows recovery) and `18d1:4ee0` for fastboot (`fastboot devices`).
+- **Build comparison for framing/resources**: compare a diagnostic image
+  built with stock PLATFORM preserved (`FOX_REFERENCE_VENDOR_BOOT_IMAGE`
+  pointed at stock `vendor_boot_a`, or the OrangeFox v4 ZIP ramdisk-only
+  path) against the current two-fragment image. If both freeze identically,
+  the empty PLATFORM fragment is not the differentiator; keep the locked
+  safety rule against flashing a whole built image permanently. Run-5 merged
+  (stock A PLATFORM + run-5 recovery) already exercised this comparison and
+  froze identically; see section 11 for the completed follow-up LK/kernel
+  analysis that downgrades framing as a standalone blocker.
+- **Only after USB/ADB is reachable**: capture DRM/minui logs (`Using drm
   graphics.` vs `Using fbdev graphics.`) before changing
   `graphics_drm.cpp` or display properties; `issue_atomic/` remains empty.
+
+## 10. Run-6 static audit findings (no overlay defect proven)
+
+The post-run-6 audit inspected the extracted run-6 recovery ramdisk
+(`1,329` entries; `985` files, `228` symlinks, `116` dirs) and stock/gopartner
+references under `/opt/rmx3834/rmx3834-work/`. No overlay change was made.
+
+### 10.1 init rc chain, USB actions, services and imports
+
+- Run-6 `system/etc/init/hw/init.rc` is 7,231 B, 213 lines, SHA-256
+  `d6eb97edb36a2af18b9243df3cce976745ad0a35c0e8edd1072fb29ca1eb07a8`.
+  It imports `logd`, `ldconfig`, `mksh` (absent, also absent in gopartner; an
+  unreadable import is non-fatal), `usb`, `service`, and
+  `/init.recovery.${ro.hardware}.rc`; `ro.hardware=ums9230_hulk` resolves to
+  the overlay board file. `early-init` copies `ld.config.txt` to
+  `/linkerconfig/ld.config.txt` (0444), starts `ueventd`, and sets
+  `sys.usb.configfs 0`; `late-init` triggers `fs` before `boot`; `on boot`
+  runs `ifup lo`, hostname, and `class_start default`.
+- Overlay rc files are byte-identical to source: `init.recovery.common.rc`
+  5,843 B / 151 lines SHA-256 `2f44b37f...`; `init.recovery.usb.rc` 2,453 B
+  / 48 lines SHA-256 `b99628ed...`; `init.recovery.ums9230_hulk.rc` 549 B /
+  14 lines SHA-256 `002b7738...`. All are `0750 root:root` in the final CPIO
+  (see section 3.1).
+- USB ordering: `on init` in the overlay common rc mounts configfs, creates
+  `g1` (`idVendor 0x18D1`, initial `idProduct 0xD001`, strings) and
+  `ffs.adb`/`ffs.fastboot`, and mounts both functionfs directories. OrangeFox
+  `init.rc` `on fs && ro.debuggable=1` sets `sys.usb.config adb`, which starts
+  `adbd`; `adbd` sets `sys.usb.ffs.ready=1`; overlay common rc `on boot` sets
+  `sys.usb.configfs 1`; OrangeFox's property-only configfs triggers then
+  write `idProduct`, link `configs/b.1/f1` and write `UDC
+  ${sys.usb.controller}` (`musb-hdrc.0.auto` from stock property). The overlay
+  usb file adds only `sideload`, `mtp,adb`
+  and `mass_storage,adb` starts/binds and intentionally does not duplicate the
+  upstream `adb`/`sideload`/`fastboot`/`none` configfs triggers. No syntax
+  errors or duplicate configfs trigger conditions were found. OrangeFox
+  `init.rc` still contains legacy `/sys/class/android_usb/android0` branches
+  guarded by `configfs=0`; they run before `on boot` sets configfs 1 and are
+  expected to fail benignly rather than create the configfs gadget.
+- Other rc findings: 41 rc candidates were scanned; the only unresolved import
+  is `/init.recovery.mksh.rc` (absent in gopartner too). Root
+  `init.recovery.hlthchrg.rc` exists but is not imported (its absent
+  `/charger` binary is therefore unused). `system/etc/init/lpdumpd.rc`
+  references absent `/system/bin/lpdumpd`, but its service is disabled and
+  not class-started. `servicemanager.rc` and `servicemanager.recovery.rc`
+  both define a disabled `servicemanager` service in run-6 and gopartner
+  (stock A has only `.recovery.rc`); run-6 `init` contains the string
+  `ignored duplicate definition of service`, so this is a logged duplicate,
+  not a proven boot blocker. `system/etc/init/lpdumpd.rc` and the import
+  noise are outside the overlay.
+- Service classes: overlay board rc starts `core`, `hal` and `early_hal` on
+  boot; OrangeFox starts `default` on boot; the unclassified `recovery`
+  service is therefore in `default`. Vendor HAL service binaries and their
+  rc/VINTF files are present in the overlay closure (section 5).
+
+### 10.2 `system/etc/ld.config.txt` grammar and semantics
+
+- Run-6 overlay file is 1,915 B SHA-256
+  `7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18`.
+  Bionic `linker_config.cpp` parser behavior was checked directly: top-level
+  `dir.<section> = path` lines are parsed before the first `[section]`;
+  each path is matched with `file_is_under_dir(binary_realpath, path)` to
+  select that section. Duplicate `dir.vendor` lines are both retained
+  (`/vendor/bin` prefix also covers nested `/vendor/bin/hw`); nonexistent
+  directories are skipped; trailing slashes are stripped; `.paths +=` appends
+  colon-separated paths. All keys in `[recovery]` and `[vendor]` are valid,
+  with no duplicate section definitions or invalid property names. The file
+  keeps the stock `[recovery]` search/asan/hwasan paths and adds `[vendor]`
+  vendor/system search and permitted paths for the overlaid vendor binaries.
+  No `ld.config.txt` defect was found.
+- `early-init` copies this file to `/linkerconfig/ld.config.txt` (0444);
+  `init.recovery.ldconfig.rc` exports `LD_CONFIG_FILE=/system/etc/ld.config.txt`
+  on `fs`; run-6 has `/linkerconfig`, `/vendor/bin`, `/vendor/bin/hw` and
+  `/system/bin/hw` directories.
+
+### 10.3 `prop.default` and property resolution
+
+- Run-6 `prop.default` is 35,644 B, 887 lines, 795 key assignments, 784
+  unique keys, SHA-256
+  `91056f038b6673e864f29924c52c79c9d2b6b488f5e2864bb30e12f3f2c31998`.
+  Duplicate keys have identical values, except `persist.sys.usb.config` which
+  appears 5 times (`adb` then `none` four times at lines 176/204/235/265/290,
+  same as gopartner); this is stock-derived and not a proven init error.
+- Raw `ro.product.model` and `ro.product.manufacturer` are absent, but
+  `ro.product.property_source_order=odm,product,vendor,system_ext,system`
+  and all five partition-qualified pairs are present and solve to
+  `RMX3834` / `realme` (`ro.product.{odm,product,vendor,system_ext,system}.{model,manufacturer}`),
+  so init's synthetic product properties resolve to `RMX3834` / `realme`.
+  Stock platform and gopartner likewise lack raw `ro.product.model`; this is
+  not an overlay defect.
+- Key values verified: `ro.hardware=ums9230_hulk`,
+  `ro.boot.hardware=ums9230_hulk`, `ro.secure=0`, `ro.debuggable=1`,
+  `ro.adb.secure=1`, `sys.usb.controller=musb-hdrc.0.auto`; no raw
+  `sys.usb.configfs` default (init sets it dynamically); stock platform has
+  760 keys and run-6 has 24 additional keys with no stock keys missing. No
+  proven property defect.
+
+### 10.4 Binaries, ELF closure, symlinks, modules, SELinux and stock leftovers
+
+- **Overlay contents/modes**: all 36 overlay source files are byte-identical
+  in run-6; only the three overlay `init.recovery.*.rc` files differ in CPIO
+  mode (`0750 root:root` vs source `0644`), as documented in section 3.1.
+  Run-6 `system/bin/recovery` is 2,855,224 B SHA-256 `de7837cc...`;
+  `system/bin/init` is 1,975,480 B SHA-256 `475d4c8b...`; `system/bin/adbd`
+  and `fastbootd` are present executable.
+- **ELF closure**: 438 ELF files / 71 executables were checked across the
+  run-6 root and overlay. The only unresolved `NEEDED` entry is the unused
+  `system/bin/openaes -> libopenaes.so`; no RPATH/RUNPATH issues were found.
+  The only missing ELF interpreter is `FFiles/ps -> /sbin/linker64`
+  (helper payload, not an init/USB startup dependency). `FFiles/ps` is
+  47,432 B SHA-256 `778bff949aee04cb15dcdf1a95e77f71225a07c5ea8948387bf6b208394108a4`
+  and is referenced by a `/FFiles/ps` string in the recovery binary, but no
+  rc/import/service or `NEEDED` entry depends on it.
+- **Symlinks**: run-6 contains 228 symlinks; unresolved targets are limited
+  to runtime/virtual/absent stock paths (for example `bugreports`,
+  `d`, `/vendor/odm/*`, `/odm/odm_dlkm/etc`, `/vendor/vendor_dlkm/etc`);
+  no loops or escapes were found, and `sbin/sh`/`sbin/resetprop` resolve to
+  `/system/bin/sh`/`/system/bin/resetprop`.
+- **Modules**: run-6 has 166 `.ko` files totaling 28,227,256 B;
+  `lib/modules/modules.load.recovery` (2,903 B), `modules.load` (1,283 B),
+  `modules.dep` (15,406 B), `modules.alias` (20,869 B) and `modules.softdep`
+  (55 B) are byte-identical to stock platform (matching SHA-256). Android 13
+  `system/bin/init` contains the module-loading implementation and strings
+  (`modules.load.recovery`, `modules.dep`, `finit_module`), so no
+  module-loader service is missing.
+- **SELinux/contexts**: run-6 `sepolicy` is 610,168 B SHA-256
+  `e2a881d40df551150e06752e47851794b7644b33a922cdb2c3bbe9974d816290`,
+  identical to gopartner. Stock context files are present
+  (`vendor_file_contexts` 11,617 B, `vendor_service_contexts` 6,671 B, plus
+  platform/product/system_ext files); `/init.recovery.*` maps to rootfs.
+  SELinux is not proven as the freeze differentiator; no denials/logs from
+  run 6 are available.
+- **ueventd**: overlay `vendor/etc/ueventd.rc` is 15,960 B SHA-256
+  `2b350dff1c9ed8ec833ab6336806e0959932333278ea1c2258d4b1a0e6685223`,
+  byte-identical to stock `rootfs/vendor_a/etc/ueventd.rc` (including 6 stock
+  CRLF lines at lines 5-8 and 74-75, no imports). Run-6
+  `system/etc/ueventd.rc` is 3,084 B SHA-256
+  `f2223150afaa7dcaf20fe47dfe8a0fbf0d377f5f8065fecf373049e316a6d446`,
+  differing from stock platform's 3,330 B file (stock-only `subsystem vfio`,
+  `/dev/hw_random`, `/dev/vfio/*`, `/dev/hidraw*`; `/dev/kvm` and
+  `/dev/vhost-vsock` are 0600 `virtmanager` here vs 0666 `root` in stock);
+  it matches the gopartner/our variant and is not overlay-owned. Its imports
+  are `/vendor/etc/ueventd.rc` (resolves to overlay) and
+  `/odm/etc/ueventd.rc` (stock absent; documented unresolved import).
+- **Non-overlay leftovers**: run-6 `FFiles/` contains 32 entries / 18 files
+  of OrangeFox helper payloads (`OF_*`, `Tools`, `fox.mkshrc`,
+  `fox_fix_date`, `ps`) and no rc/import/service references; `my_custom`,
+  `my_preload`, `opporeserve`, `product`, `system_ext`, `bootstrap-apex` and
+  `blackbox` are empty directories (run-6 `product`/`system_ext` are real
+  directories, gopartner uses symlinks; both are empty and conflict-free).
+  `sbin/` contains OrangeFox tools with CPIO mode `0644` (`foxstart.sh`,
+  `bash`, `magiskboot`, `zip`, etc.) plus `sh`/`resetprop` symlinks; the
+  recovery binary contains `/sbin/foxstart.sh` and `chmod 0755 /sbin/*`
+  strings. These are not owned by `recovery/root/**` and are not proven
+  startup defects; `system/bin/ueventd` and other stock symlinks resolve
+  normally.
+
+### 10.5 Conclusion
+
+No file under `recovery/root/**` was modified after this audit. All overlay
+changes remain the run-6 content documented in sections 3-5; the static audit
+found no proven overlay defect that explains the hardware freeze. Do not make
+speculative overlay edits. The next meaningful step is runtime evidence
+(serial/pstore/host USB observation and, if reachable, sysfs/property
+capture) plus a stock-PLATFORM reference comparison; only after USB/ADB works
+should DRM/minui be touched.
+
+## 11. Follow-up LK/kernel and run-6 component differential audit
+
+This follow-up audited the actual run-6 artifact, the stock A15 kernel/LK and
+ramdisk references, and the working gopartner RMX3760 reference. No file
+under `recovery/root/**` was changed and `issue_atomic/` remains empty. No
+overlay defect that explains the run-6 freeze was proven; static analysis
+rules out several framing/module/closure hypotheses and isolates the remaining
+unknowns to runtime init/USB behavior.
+
+### 11.1 Corrected provenance and actual run-6 fragment verification
+
+Earlier scratch extraction `/opt/rmx3834/rmx3834-work/lead-inspect/our` and
+`/opt/rmx3834/rmx3834-work/inspect2/our.cpio` (93,871,104 B; older 4,631 B
+`init.recovery.common.rc`, 1,323 B `init.recovery.usb.rc`) is **not run-6**.
+It differs from actual run-6 in eight files (`init.recovery.common.rc`,
+`init.recovery.usb.rc`, `prop.default`, `ramdisk-files.sha256sum`,
+`system/bin/recovery`, `system/etc/fox.cfg`, `twres/languages/en.xml`,
+`twres/ui.xml`). Do not use it for run-6 statistics.
+
+Actual run-6 was decoded independently from
+`/opt/rmx3834/rmx3834-artifacts/run-6/OrangeFox-RMX3834-fox_12.1-run-6-1.zip`
+-> inner `OrangeFox-R12.0-Unofficial-RMX3834.zip` -> `vendor_ramdisk_recovery.cpio`:
+38,019,868 B, starting with legacy LZ4 magic `02214c18`. It contains 12 LZ4
+blocks (max compressed block 4,145,413 B), decompressing to 93,873,664 B
+(`0x5986600`) newc CPIO, SHA-256
+`57873f4a47fe7d0672608be8354906ca798cc81b9d5aca6744c43d2f505aeb9f`, matching
+the section 2 `recovery.cpio`. Full CPIO parsing gives **1,329 non-trailer
+entries = 985 regular + 228 symlinks + 116 directories, 0 special**, trailer
+at `0x59864a4`, and 224 trailing zero bytes. The built `vendor_boot` ramdisk
+is 38,019,872 B: the 4-byte empty PLATFORM LZ4 magic followed by this
+38,019,868 B recovery fragment.
+
+Actual run-6 key entries (CPIO modes; contents byte-identical to overlay
+sources for all 36 files):
+
+| Entry | CPIO mode | Bytes | SHA-256 / link |
+| --- | ---: | ---: | --- |
+| `init` | `120750` | 16 | symlink -> `/system/bin/init` |
+| `system/bin/init` | `100755` | 1,975,480 | `475d4c8b991857702498f1c5cd73d07b5100b1c5009f4a80b00829d49b432935` |
+| `system/bin/recovery` | `100755` | 2,855,224 | `de7837cc23e6b014fb5f2ca9cf39ab5000010f05eb08e5186dffaaca6d7629a7` |
+| `system/etc/init/hw/init.rc` | `100644` | 7,231 | `d6eb97edb36a2af18b9243df3cce976745ad0a35c0e8edd1072fb29ca1eb07a8` |
+| `init.recovery.common.rc` | `100750` | 5,843 | `2f44b37f7212bd7722c3b9f21bf1ba4c17f18ef11112c937d40c07a30579d453` |
+| `init.recovery.usb.rc` | `100750` | 2,453 | `b99628ed3daeb0358ad15dc4c8223066ce204fafc0fa9326f4e780dd7cda60c0` |
+| `init.recovery.ums9230_hulk.rc` | `100750` | 549 | `002b7738a857bf9cb4e65c3d51ae8268f7ed4abc94ce9f9fedf5d80a4567489a` |
+| `init.recovery.service.rc` | `100750` | 162 | `843977f52c06b826b98d03a5e4bd4ac3bfb9245e7f647ded722393457178ef66` |
+| `system/etc/ueventd.rc` | `100644` | 3,084 | `f2223150afaa7dcaf20fe47dfe8a0fbf0d377f5f8065fecf373049e316a6d446` |
+| `vendor/etc/ueventd.rc` | `100644` | 15,960 | `2b350dff1c9ed8ec833ab6336806e0959932333278ea1c2258d4b1a0e6685223` |
+| `system/etc/ld.config.txt` | `100644` | 1,915 | `7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18` |
+| `prop.default` | `100644` | 35,644 | `91056f038b6673e864f29924c52c79c9d2b6b488f5e2864bb30e12f3f2c31998` |
+
+`system/bin/adbd` (2,130,688 B) and `system/bin/fastbootd` (1,244,528 B) are
+present executable; `system/bin/ueventd` is a symlink -> `init`. The three
+overlay rc files are `0750 root:root` in the final CPIO; the other 33 overlay
+files retain source modes. All 36 overlay files match `recovery/root/**`
+byte-for-byte.
+
+### 11.2 Stock / gopartner / run-6 component differential and boot-critical ranking
+
+Entry counts from full CPIO parsing (non-trailer entries):
+
+| Reference | Total | Regular | Symlink | Directory |
+| --- | ---: | ---: | ---: | ---: |
+| Stock A15 platform ramdisk (`stockplat.cpio`) | 1,136 | 857 | 223 | 56 |
+| Gopartner RMX3760 reference (A12 / 4.233) | 4,036 | 3,721 | 207 | 108 |
+| Actual run-6 | 1,329 | 985 | 228 | 116 |
+
+Measured component comparison (unmeasured gopartner counts are marked `--`;
+that reference is Android 12 / kernel 4.233, not a transferable parity target
+for this Android 15 / kernel 5.15.178 tree):
+
+| Area | Stock A15 platform | Gopartner (A12) | Actual run-6 | Finding |
+| --- | --- | --- | --- | --- |
+| `system/bin/init` | 3,030,544 B | -- | 1,975,480 B | init content differs; handoff open (11.3) |
+| `system/etc/init/hw/init.rc` | 6,713 B | -- | 7,231 B | import/recovery-service layout differs; static rc checks clean |
+| `system/bin` direct / `system/bin/hw` | 24 reg + 205 sym / 2 | 66 reg + 185 sym / 0 | 64 reg + 208 sym / 2 | all stock non-resource paths present |
+| `system/lib64` / `system/lib64/hw` | 72 reg / 1 | 181 reg / 34 | 178 reg / 4 | ELF closure clean except unused `openaes`/helper |
+| `lib/modules` | 171 entries / 166 `.ko`, 28,227,256 B | 144 `.ko` | 171 / 166, 28,227,256 B | metadata byte-identical to stock; complete for 5.15.178 |
+| `vendor/bin` + `vendor/bin/hw` | none | `--` / 49 | 1 (`tee_rpc`) + 3 `hw` | minimal stock TEE/gatekeeper/keymint closure |
+| `vendor/etc/init` / `vendor/etc/vintf/manifest` / `vendor/firmware` | 0 / 0 / 0 | 11 / 41 / 21 | 4 / 6 / 0 | no `/vendor/firmware` in stock or run-6; gopartner firmware is A12/4.233 and cannot be copied |
+| `system/etc/init` (+ `hw` dir) | 3 + dir | 11 + dir | 13 + dir | rc audit found no overlay defect |
+| `vendor/lib64` + `vendor/lib64/hw` | none | -- | 17 + 1 `hw` | stock closure libs; no missing `NEEDED` |
+| `res/` -> OrangeFox `twres/` | 525 `res/` files | -- | 4 `res/` + 440 `twres/` | UI resources only; not early init/USB startup |
+
+Relative to stock A15 platform, run-6 has **no missing non-resource path**:
+the 525 missing stock non-directory entries are all under `res/`; run-6 adds
+775 entries (440 `twres/`, 186 `system/`, 45 `vendor/`, 32 `FFiles/`, 20
+`sbin/`, 4 `res/`, 2 `lib/`, plus top-level entries). Boot-criticality
+ranking of what is absent or differs in run-6 (highest first):
+
+1. **`/init` selection / init handoff (`system/bin/init`, `init.rc`)**:
+   highest boot-critical difference; final `/init` is the stock init_boot
+   regular file, not the vendor-ramdisk symlink, while `/system/bin/init` is
+   OrangeFox's 1,975,480 B binary (section 11.3). Static rc closure is clean,
+   but runtime handoff is unverified.
+2. **Kernel modules**: no missing or differing module payload or metadata;
+   166 `.ko` and all five module metadata files are byte-identical to stock
+   platform (section 10.4). This removes missing/mismatched modules as a static
+   defect; runtime module loading itself remains unverified.
+3. **Firmware (`/vendor/firmware`)**: absent in both stock A15 platform and
+   run-6; only gopartner has 21 older A12/4.233 files (including Himax,
+   Chipone and FocalTech touch firmware, `regulatory.db`, `sipa.bin`), which
+   must not be copied. No evidence missing firmware blocks early init/USB;
+   touch/display/WiFi firmware behavior would be a later runtime issue.
+4. **SELinux / ueventd / service closure**: `sepolicy` matches gopartner,
+   overlay `vendor/etc/ueventd.rc` matches stock `rootfs/vendor_a/etc/ueventd.rc`,
+   and `system/etc/ueventd.rc` matches the gopartner/our variant. Only the
+   documented stock-absent imports (`/init.recovery.mksh.rc`,
+   `/odm/etc/ueventd.rc`) remain, and duplicate disabled `servicemanager`
+   definition is logged, not proven fatal (sections 10.1 and 10.4). No static
+   boot blocker.
+5. **Vendor HAL/service closure**: run-6 has only four stock TEE/gatekeeper/
+   keymint vendor services plus their libraries, rc and VINTF manifests;
+   ELF/rc/VINTF closure is clean (sections 5 and 10.4). Gopartner's larger
+   Android 12 vendor set (49 `vendor/bin/hw`, 11 init rc, 41 manifests, 34
+   `system/lib64/hw`) is not a parity requirement and its USB controller
+   property differs from stock and is not copied; runtime service crashes
+   remain possible but unproven.
+6. **USB configfs runtime**: not a missing component; run-6 ordering is
+   consistent (`on init` creates `g1`/functionfs; `on fs` starts `adbd`; `on
+   boot` sets `sys.usb.configfs 1`; OrangeFox triggers bind UDC
+   `musb-hdrc.0.auto`), but actual UDC/functionfs/adbd/fastbootd behavior is
+   unverified on hardware.
+7. **Display/UI/touch and DRM**: resource bundle replacement and unverified
+   DRM/minui are least consistent with total absence of USB (an independent
+   gadget/adbd should enumerate while userspace runs). Keep upstream
+   `graphics_drm.cpp`, keep `issue_atomic/` empty.
+
+### 11.3 Stock `init_boot` layering and `/init` handoff
+
+- Stock platform ramdisk root `init` is symlink `0120750` 16 B ->
+  `/system/bin/init`; stock platform `system/bin/init` is 3,030,544 B (Build
+  ID `908a486a07741a476d0521464b201046`); `stockplat.cpio` has 1,137 entries
+  including trailer (1,136 non-trailer).
+- Stock `init_boot_a` ramdisk is 2,606,251 B SHA-256
+  `78ac4e0a497920a25b7177413fea8dc1511b4b7f1d5eb842e3206311d4cb6e0e`
+  (`init_boot_b` 2,606,253 B) with 21 non-trailer entries. Its root `init` is
+  regular `0100750` 3,473,832 B (Build ID
+  `8fc54a8d95bd40d6434a59596924b0a4`); the archive also contains `dev/`,
+  `dev/null`, `dev/console`, `dev/urandom`, `debug_ramdisk`, `metadata`,
+  `mnt`, `proc`, `second_stage_resources`, `sys`, `system/bin/snapuserd`
+  symlink 17 B -> `snapuserd_ramdisk`, `system/bin/snapuserd_ramdisk`
+  1,354,008 B, `system/etc/init/snapuserd.rc` 537 B and
+  `system/etc/ramdisk/build.prop` 846 B. Stock `boot_a` v4 header has
+  `kernel_size=49,789,440`, `ramdisk_size=0`, kernel at `0x1000`.
+- Run-6 `init.rc` (7,231 B) imports `init.recovery.logd.rc`, `ldconfig`,
+  `mksh` (absent), `usb`, `service` and `${ro.hardware}`; unlike stock
+  platform `init.rc` (6,713 B, imports `/init.recovery.common.rc` and defines
+  `service recovery /system/bin/recovery`), run-6 gets `service recovery` from
+  overlay `init.recovery.service.rc` (162 B). Static analysis found no
+  syntax/import defect in this chain (section 10.1), but compatibility with
+  the stock init_boot `/init` handoff is part of hypothesis 1.
+- The stock kernel CPIO duplicate helper (11.4) removes the vendor-ramdisk
+  `/init` symlink when appended `init_boot` supplies regular `/init` (type
+  bits `0xa000` vs `0x8000`). On a boot using the stock `init_boot` ramdisk
+  (the intended deployment of this recovery `vendor_boot`, which does not
+  provide `init_boot`), final `/init` is therefore the 3,473,832 B regular
+  `init_boot` file, while `/system/bin/init` remains OrangeFox's 1,975,480 B
+  file at its own path. The vendor-ramdisk symlink target is not the file
+  installed at `/init`.
+- This geometry is identical on stock A15 (stock platform also ships the
+  `/init` symlink and stock init_boot ships regular `/init`), so it is normal
+  stock layering, not a run-6-only overlay defect. Static analysis did not
+  establish whether/how the stock init_boot `/init` hands off to
+  `/system/bin/init`; do not claim `/system/bin/init` is the executed `/init`
+  on stock layering. Whether OrangeFox's `system/bin/init` and rc chain work
+  correctly after this handoff is a top unproven runtime hypothesis, testable
+  only by serial/log evidence.
+
+### 11.4 LK v4 loader, bootconfig/initrd semantics and kernel CPIO parser
+
+**LK v4 loading and corrected address mapping.** LK dispatch `0x9d0c` indexes
+the relocated pointer table at raw `0xbe418`; `header_version=4` selects
+parser `0x9114`. The parser reads v4 header fields `0x834` dtb_size, `0x840`
+table_size, `0x844` entry_num, `0x848` entry_size and `0x84c`
+bootconfig_size, but ignores `entry_num`/`entry_size` and preserves the whole
+vendor ramdisk as one chunk for handoff `0xd65c`. `.data` at `0x927020`
+matches the stock kernel `0x2f817f0` Globals used by bootconfig/initrd code.
+The apparent state-base `0x182000` mismatch is resolved: parser `0x9190` at
+runtime `0x9f008f90` and loader `0xd710` at runtime `0x9f00d510` both resolve
+to runtime state `0x9f142000`; the difference was a `.dynsym` link-label
+artifact from stripping the `0x200`-byte DHTB header. `uboot.elf` disassembly
+addresses are raw file offsets minus `0x3d0`.
+
+**LK bootconfig trailer and FDT initrd range.** LK `0xb328` pads bootconfig to
+4 bytes with zero, computes a byte-sum checksum, writes the 20-byte trailer
+(`u32 aligned_size`, `u32 checksum`, 12-byte `#BOOTCONFIG\n`) and returns
+trailer end (`+0x14`). Final call
+`0x39da0(0x9df00000, 0xa0000000, trailer_end, 1)` sets `/chosen`
+`linux,initrd-start` (`0x39e08 -> 0xd09b8`) and `linux,initrd-end`
+(`0x39e50 -> 0xd09f8`). The historical stock `uboot_log` (18,773 lines,
+multiple builds and slots; **not proven to contain run-6**) records the
+current-A15 sequence:
+
+```text
+[00003645] vendor_boot_a ramdisk read OK, size = 36105869, locate to 0xa0000000!
+[00003659] init_boot_a ramdisk read OK, size = 2606251, locate to 0xa226ee8d!
+[00003659] vendor_boot_a bootconfig read OK, size = 57, locate to 0xa24eb338!
+[00003700] add bootconfig tailer:size = 00000538, checksum: 123212 locate to 0xa24eb870!
+[00003703] [start_linux] start linux at PC:0x80080000, dt_addr:0x9df00000
+```
+
+This proves the stock LK places `init_boot_a` immediately after the raw
+vendor ramdisk with no padding (`0xa0000000 + 36,105,869 = 0xa226ee8d`) and
+passes the bootconfig trailer end as `linux,initrd-end`. For run-6, the same
+layout is conditional on the runtime bootconfig length: vendor ramdisk at
+`0xa0000000` (38,019,872 B) ends at `0xa2442320`; stock init_boot ramdisk
+(2,606,251 B) ends at `0xa26be7cb`; bootconfig starts there. If the final
+aligned bootconfig length is the stock-observed `0x538` (same 57 B raw stock
+bootconfig content, but LK adds runtime cmdline properties), the trailer
+starts at `0xa26bed03` and FDT `linux,initrd-end` is `0xa26bed17`. The runtime
+value for run-6 was not captured; this is a conditional calculation, not an
+observed run-6 address.
+
+**Kernel bootconfig trimming.** Stock kernel `0x2a69ac4` reads `initrd_end`
+from `[0x2f817f0]` and `initrd_start` from `[0x2f817e8]`, scans `x8` in
+`{0,-1,-2,-3}` for the 12-byte `#BOOTCONFIG\n` sequence at
+`initrd_end + x8`, reads trailer `aligned_size` at `[x12-0x14]` and checksum
+at `[x12-0x10]`, computes trimmed end as
+`initrd_end + x8 - aligned_size - 0x14`, rejects results below `initrd_start`
+with `bootconfig size %d is greater than initrd size %ld` (message at
+`0x202328d`), and stores the trimmed end. Setup `0x2a690d8` calls it at
+`0x2a6910c` (caller `0x2a68b10`), validates size `< 0x7fff`, verifies the
+checksum, allocates/copies/NUL-terminates, calls `0x2a968c4` (`xbc_init`) and
+resolves `/kernel` and `/init` nodes via `0x2a69bd0`. Relevant stock kernel
+strings: `#BOOTCONFIG\n` at `0x208492a`, `load bootconfig` at `0x1fb1ba4`,
+checksum/init/parse errors at `0x202dbb9`/`0x202dbd7`/`0x204f90a`. Bootconfig
+data and trailer lying inside the `linux,initrd-end` range are therefore
+normal stock A15 behavior, and the kernel trims the initrd before
+decompression/unpacking; this is not a stock boot defect.
+
+**Kernel CPIO parser and duplicate-path semantics.** Stock kernel initramfs
+state table at file offset `0x2ca8910` (relocated thunks at `0x17ce100`):
+state 0 `0x2a6be44`, state 1 `0x2a6bed4`, state 2 `0x2a6bfa4` (magic check
+accepts `070701`/`070702`; rejects with `no cpio magic` at `0x20c2f4d` or
+`incorrect cpio method used: use -H newc option` at `0x20adadd`), state 3
+`0x2a6c190`, state 4 `0x2a6c220` (`do_name`), state 5 `0x2a6c478`, state 6
+`0x2a6c618` (`do_symlink`, symlink `S_IFLNK` 0xa000 with size <=0x1000),
+state 7 `0x2a6c754` (scans NUL padding; logs `broken padding` at `0x1f92ace`).
+`do_name` calls helper `0x2a6c7d4`, dispatches regular `0x2a6c3f0`, directory
+`0x2a6c308` and special `0x2a6c38c`; regular handles `maybe_link` `0x2a6c8ec`
+and opens via `0x569594`. The duplicate helper `0x2a6c7d4(name, mode)` calls
+`0x2a8c714` with flags `0x100` (`lstat` semantics with
+`AT_SYMLINK_NOFOLLOW`); if an entry exists and
+`(old_mode ^ mode) & 0xffff >= 0x1000`, it removes the old entry through
+`0x58c428` plus `0x583438` for directories or `0x583744` for non-directories.
+This is why appended init_boot regular `/init` (0x8000) removes the vendor
+ramdisk `/init` symlink (0xa000); `/system/bin/init` is untouched.
+
+**Stock-state LZ4/CPIO simulator checks.** A temporary simulator modeled the
+stock `unlz4` and CPIO state machine on all reference streams and passed every
+case (all end in reset state 7, full input consumed, no junk/padding errors;
+max compressed block below the `0x808090` bound):
+
+| Case | LZ4 magics (offsets) | Blocks | CPIO regular+dir entries | Trailer | Output / notes |
+| --- | --- | ---: | ---: | --- | --- |
+| Stock A platform | 1 (`0x0`) | 10 | 913 | `0x4844b34` | decompressed `0x4844c00` |
+| Stock B platform | 1 (`0x0`) | 10 | 914 | `0x486826c` | decompressed `0x4868300` |
+| Gopartner | 2 (`0x0`,`0x4`) | 16 | 3,829 | `0x7f82304` | decompressed `0x7f82400` |
+| Run-5 | 2 (`0x0`,`0x4`) | 12 | 1,101 | `0x5985abc` | decompressed `0x5985c00` |
+| Actual run-6 | 2 (`0x0`,`0x4`) | 12 | 1,101 | `0x59864a4` | decompressed `0x5986600`; max compressed block 4,145,413 B |
+| Merged stock-A + run-5 | 2 (`0x0`,`0x226ee8d`) | 22 | 2,014 | second `0xa1ca6bc` | two archives; 80 zeros between trailers; decompressed `0xa1ca800` |
+
+The simulator counts regular+directory records; the actual run-6 CPIO parser
+additionally counts 228 symlinks (1,329 total). These checks disprove the
+repeated-LZ4-magic/framing hypothesis as stated: stock `unlz4` accepts
+repeated `0x184C2102`, all six streams validate, and the stock LK log proves
+immediate vendor-RAMDISK/init_boot-RAMDISK adjacency. Framing, CPIO trailer
+padding, bootconfig trimming and FDT `linux,initrd-end` are normal stock
+semantics, not a run-6 boot blocker by themselves.
+
+### 11.5 Proven static findings, resolved points and remaining unknowns
+
+Proven static findings:
+
+- Actual run-6 recovery fragment is 38,019,868 B / 93,873,664 B decompressed /
+  1,329 entries and matches the recorded CPIO SHA-256; all 36 overlay files
+  match source byte-for-byte (three overlay rc modes `0750` in CPIO). The old
+  `/opt/rmx3834/rmx3834-work/lead-inspect/our` root is stale scratch, not
+  run-6.
+- LK ignores fragment entry types and loads the whole vendor ramdisk; stock
+  LK history and the simulator show repeated LZ4 magic, no padding between
+  vendor/init_boot ramdisks, and normal bootconfig trailer/FDT initrd end;
+  stock kernel trims bootconfig from initrd end and parses concatenated newc
+  archives. No framing/resource defect explains the freeze.
+- Stock kernel CPIO duplicate handling removes the vendor `/init` symlink in
+  favor of appended init_boot regular `/init`; stock and run-6 share this
+  geometry. The executed `/init` on stock layering is the init_boot regular
+  file; do not claim the vendor symlink target is executed as `/init`.
+- Run-6 contains every stock non-resource path (only stock `res/` is replaced
+  by OrangeFox `twres/`), 166 modules and metadata identical to stock, and a
+  complete static ELF/rc/VINTF closure except unused `system/bin/openaes ->
+  libopenaes.so` and helper `FFiles/ps -> /sbin/linker64`.
+- Resolved analysis artifacts: the LK parser state-base `0x182000` mismatch was
+  a `.dynsym` artifact (both resolve to `0x9f142000`); `.data` at `0x927020`
+  matches `0x2f817f0`; parser dispatch/table addresses resolved.
+
+Remaining unknowns (not proven defects; no overlay fix authorized):
+
+- Whether stock init_boot `/init` hands off correctly to OrangeFox's
+  `/system/bin/init` + run-6 rc chain on this device, and the last stage
+  reached before freeze.
+- Whether kernel modules load and early userspace services/SELinux/ueventd
+  reach `g1` creation, `adbd`, `fastbootd` and configfs UDC bind at runtime.
+- Whether the actual USB controller/UDC (`musb-hdrc.0.auto`), functionfs
+  mounts, UDC writes and function bind work on hardware; no run-6 serial/
+  pstore/ADB/host USB capture exists.
+- Runtime firmware/touch/display/DRM behavior (including OrangeFox DRM/minui
+  path) and the run-6 conditional final bootconfig/FDT addresses.
+
+### 11.6 Updated ranked hypotheses and next discriminating tests
+
+Ranked hypotheses (all unproven; no overlay defect proven):
+
+1. **Early init handoff / userspace startup failure before USB configfs is
+   ready (highest)** — stock init_boot `/init` + OrangeFox `/system/bin/init`
+   + run-6 rc/services/ueventd/module loading stalls or fails before configfs
+   gadget/adbd/fastbootd. Fits total absence of USB and clean static closure.
+2. **Runtime configfs gadget/UDC/functionfs or adbd/fastbootd failure after
+   init starts** — script ordering is coherent and stock controller property
+   is `musb-hdrc.0.auto`, but actual UDC/functionfs/adbd enable is unverified.
+3. **Runtime missing/incompatible non-overlay component or HAL/service crash**
+   — no stock non-resource path/module is missing and gopartner Android 12
+   modules/firmware/vendor HAL set is not transferable, but an unlogged runtime
+   service/HAL/firmware failure cannot be excluded without logs.
+4. **Kernel/LK/FDT/bootconfig/CPIO framing** — downgraded to non-blocker by
+   the completed stock-kernel/LK simulation and run-5 merged test; only
+   unobserved runtime bootconfig length/init handoff remains.
+5. **Display/DRM/minui crash after USB is alive (least likely)** — independent
+   USB gadget/adbd should still enumerate if userspace and USB are healthy;
+   leave `issue_atomic/` empty and upstream `graphics_drm.cpp` in place.
+
+Next discriminating tests (diagnostic; no speculative overlay edits):
+
+- **Serial console capture** (`console=ttyS1,115200n8`; stock cmdline/DTB
+  already carries it) from LK through init. Record LK bootconfig
+  `aligned_size`/trailer/FDT addresses and whether stock init_boot `/init`
+  or OrangeFox `/system/bin/init` logs first/last; capture the final init
+  error or hang point. If serial is unavailable, retrieve `/sys/fs/pstore`
+  or last-kmsg through a working stock path.
+- **Host USB bus capture** (`lsusb`, host `dmesg`, `usbmon`) while the phone
+  sits at the Realme logo. Distinguish no enumeration (favors hypothesis 1)
+  from enumeration/gadget error (favors hypothesis 2/3).
+- **If any runtime access is obtained**, capture `getprop sys.usb.controller`
+  (`musb-hdrc.0.auto`), `sys.usb.configfs` (`1`), `sys.usb.config` (`adb`),
+  `sys.usb.ffs.ready`, `sys.usb.state`; `/sys/class/udc`,
+  `/config/usb_gadget/g1/{UDC,idVendor,idProduct,configs/b.1/f1}`;
+  `/dev/usb-ffs/adb/ep0`; init/ueventd/module/SELinux logs. Expected benign
+  noise includes duplicate functionfs mounts and OrangeFox `configfs=0`
+  legacy writes before `on boot`.
+- **Deployment safety unchanged**: do not flash whole built `vendor_boot` as
+  a permanent image; use OrangeFox v4 ZIP ramdisk install or stock
+  `FOX_REFERENCE_VENDOR_BOOT_IMAGE`. Run-5 merged stock-PLATFORM comparison
+  already froze identically, so framing/empty-PLATFORM is not the primary
+  differentiator.
+- **Only after USB/ADB is reachable**, capture DRM/minui logs (`Using drm
+  graphics.` vs `Using fbdev graphics.`) before changing display code;
+  `recovery/root/**` and `issue_atomic/` remain unchanged.
+
+### 11.7 Audit closeout
+
+No file under `recovery/root/**` changed; `issue_atomic/` remained empty.
+The temporary follow-up scratch and caches noted in section 1 were removed
+before handoff. Required validators were re-run after this update; results
+are recorded in section 8.

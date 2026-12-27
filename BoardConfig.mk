@@ -158,7 +158,11 @@ TARGET_RECOVERY_PIXEL_FORMAT := "RGBX_8888"
 # Recursive assignment (=), not :=: envsetup.mk defines
 # TARGET_RECOVERY_ROOT_OUT after including BoardConfig.mk, so it must be
 # expanded when the recipe runs. A := assignment made it empty at parse time.
-BOARD_RECOVERY_IMAGE_PREPARE = $(DEVICE_PATH)/tools/prepare_recovery.sh $(TARGET_RECOVERY_ROOT_OUT)
+# AOSP 12.1 mkbootfs takes modes from fs_config(), whose built-in android_files
+# table has no sbin rule, leaving /sbin regular files at 0644 in the recovery
+# CPIO. Append the binary fs_config_files entry for sbin/* (0755, uid/gid 0)
+# before the ramdisk fragment is packed so those files keep mode 0755.
+BOARD_RECOVERY_IMAGE_PREPARE = $(DEVICE_PATH)/tools/prepare_recovery.sh $(TARGET_RECOVERY_ROOT_OUT) && mkdir -p $(TARGET_OUT)/etc && printf '\030\000\355\001\000\000\000\000\000\000\000\000\000\000\000\000sbin/*\000\000' >> $(TARGET_OUT)/etc/fs_config_files
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/system/etc/recovery.fstab
 TARGET_RECOVERY_FLAGS := $(DEVICE_PATH)/recovery/root/system/etc/twrp.flags
 
