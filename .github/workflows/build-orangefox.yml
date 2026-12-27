@@ -719,6 +719,30 @@ jobs:
           print(message)
           PY
 
+      - name: Verify run-7 diagnostic payload in vendor_boot.img
+        if: always() && steps.build.outcome == 'success'
+        env:
+          OUT_DIR: ${{ github.workspace }}/workspace/out/target/product/RMX3834
+          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACTS_DIR"
+          img="$OUT_DIR/vendor_boot.img"
+          if [ ! -f "$img" ]; then
+            echo "::error::Expected built vendor_boot.img for diagnostic payload verification: $img"
+            exit 1
+          fi
+          verify_tool="$GITHUB_WORKSPACE/tools/verify_diag_image.py"
+          if [ ! -f "$verify_tool" ]; then
+            verify_tool="$GITHUB_WORKSPACE/workspace/device/realme/RMX3834/tools/verify_diag_image.py"
+          fi
+          if [ ! -f "$verify_tool" ]; then
+            echo "::error::tools/verify_diag_image.py not found in the checked-out device tree"
+            exit 1
+          fi
+          python3 "$verify_tool" "$img" \
+            --summary "$ARTIFACTS_DIR/DIAG_PAYLOAD_VERIFIED.txt"
+
       - name: Inspect build outputs (unpack_bootimg / avbtool)
         if: always()
         run: |
@@ -807,6 +831,13 @@ jobs:
                   lines.append(
                       "  header_version=%d page_size=%d vendor_ramdisk_size=%d"
                       % (version, page_size, vramdisk_size)
+                  )
+                  raw_cmdline = head[28:2076]
+                  cmdline = raw_cmdline.split(b"\0", 1)[0].decode("utf-8", "replace")
+                  has_ignore_loglevel = "ignore_loglevel" in cmdline.split()
+                  lines.append("  cmdline=%r" % cmdline)
+                  lines.append(
+                      "  ignore_loglevel=%s" % ("present" if has_ignore_loglevel else "absent")
                   )
                   if version <= 3:
                       lines.append("  legacy vendor_boot header (no v4 fragment table)")

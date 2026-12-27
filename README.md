@@ -596,6 +596,23 @@ Before any flashing:
   private keys are unavailable and bootloader acceptance on RMX3834 is
   unverified.
 
+## Run-7 diagnostic build
+
+Run-7 adds a diagnostic payload to the recovery ramdisk for hardware bring-up:
+
+- `BOARD_KERNEL_CMDLINE` includes `ignore_loglevel` (LK key-dedup merge appends
+  it; the DTB `loglevel=1` remains), enabling verbose console/pstore logging.
+- The early `rmx3834-diag` service (`seclabel u:r:recovery:s0`) runs
+  `recovery/root/system/bin/rmx3834-diag.sh` and snapshots boot state to raw
+  `misc` slot `0x20000`, plus a heartbeat ring at `0x40000`/`0x60000`. Each
+  region is at most 128 KiB and is framed by `RMX3834_DIAG_BEGIN` /
+  `RMX3834_DIAG_END`; stock `misc` data at `0x800`/`0x8000` is untouched.
+- CI verifies the built image with `tools/verify_diag_image.py` and writes
+  `DIAG_PAYLOAD_VERIFIED.txt`.
+
+These whole `vendor_boot.img` images remain **diagnostic-only**. Do not flash
+them whole; no flashing commands are provided.
+
 ## GitHub Actions workflows
 
 Both workflow files are present and have run on GitHub Actions.

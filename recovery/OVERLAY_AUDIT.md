@@ -1233,3 +1233,158 @@ No file under `recovery/root/**` changed; `issue_atomic/` remained empty.
 The temporary follow-up scratch and caches noted in section 1 were removed
 before handoff. Required validators were re-run after this update; results
 are recorded in section 8.
+
+## 12. Run-7 early persistent recovery diagnostics overlay
+
+Run 7 adds persistent early-recovery diagnostics to narrow the otherwise
+unlogged hardware freeze. It does not change USB, adbd, fastbootd, mounts,
+properties or display code, and no run-6 overlay defect was proven. This
+section records the static/local-simulation preparation only; the run-7
+payload is **not built, flashed or hardware-validated** and does not prove
+a root cause or hardware success.
+
+### 12.1 Files changed
+
+- Added `recovery/root/system/bin/rmx3834-diag.sh` (mode `0755`, 325 lines,
+  8,478 B, SHA-256
+  `ba6424b57edda972c0281bc47f3574999ad41cad01ca2bcd3276bad07392ebff`),
+  `#!/system/bin/sh`, mksh-compatible, `PATH=/system/bin:/sbin:/vendor/bin`,
+  using existing rootfs toybox/toolbox applets (`dd`, `head`, `tail`, `cat`,
+  `tr`, `cut`, `grep`, `find`, `ls`, `ps`, `getprop`, `getenforce`,
+  `lsmod`, `sleep`, `date`). No temporary files or `/tmp` directory are
+  required.
+- Extended `recovery/root/init.recovery.common.rc` (162 lines, 6,246 B,
+  SHA-256
+  `ea0c9b8b62ee71a7eb58f2a6df91b91bdb4c7f3332e0fa08ddcca66e81930d40`) with
+  the `rmx3834-diag` service and an `on init` `start rmx3834-diag` line.
+  Every pre-existing line, service, configfs gadget command, USB property,
+  mount and import is preserved. `recovery/root/init.recovery.usb.rc` and
+  `issue_atomic/` (still empty) were not changed.
+- Overlay inventory is now 37 files / 2,564,830 B (36 previous files plus
+  the 8,478 B diagnostic script and 403 B of rc additions).
+
+### 12.2 Raw `misc` storage contract
+
+Raw `misc` is treated as a 1 MiB (`0x100000`) partition. Stock `misc` data
+resides only at `0x800` and `0x8000`; the diagnostic script never writes
+below `0x20000` or at/above `0x80000`, so those stock regions are untouched.
+
+| Slot | Byte offset | Decimal | dd target | Max region | Use |
+| --- | --- | --- | --- | --- | --- |
+| 0 | `0x20000` | 131072 | `bs=4096 seek=32` | 128 KiB | Fixed boot snapshot, written once, never overwritten |
+| 1 | `0x40000` | 262144 | `bs=4096 seek=64` | 128 KiB | Heartbeat ring slot for odd `seq` |
+| 2 | `0x60000` | 393216 | `bs=4096 seek=96` | 128 KiB | Heartbeat ring slot for even `seq` |
+
+Each write streams the snapshot directly into
+`dd of=$MISC bs=4096 seek=$((offset/4096)) conv=notrunc,fsync`; toybox
+supports `conv=notrunc,fsync`. `MISC` is located with retries for up to
+about 15 s in this order:
+`/dev/block/by-name/misc`,
+`/dev/block/platform/*/by-name/misc`,
+`/dev/block/bootdevice/by-name/misc`, then scanning
+`/sys/class/block/*/uevent` for `PARTNAME=misc` and using
+`/dev/block/<name>`.
+
+### 12.3 Snapshot framing, schedule and caps
+
+Every snapshot begins with
+`RMX3834_DIAG_BEGIN kind=<boot|heartbeat> seq=<n> uptime=<sec>` and ends
+with a matching
+`RMX3834_DIAG_END kind=<boot|heartbeat> seq=<n> uptime=<sec>` line
+(`uptime` sampled from `/proc/uptime`; tags include `kind`, `seq` and
+`uptime`). Header lines also record `kind`, `seq`, `uptime`, `date` and
+`boot_id` when readable.
+
+- Boot snapshot: `kind=boot`, `seq=0`, written immediately once `misc` is
+  found, total cap below 120 KiB (actual local simulation 91,269 B).
+- Heartbeats: `kind=heartbeat`, `seq=1..12`, written approximately at
+  cumulative 1, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120 and 180 s after the
+  boot snapshot; `seq 1,3,5,7,9,11` use slot 1 (`0x40000`), `seq
+  2,4,6,8,10,12` use slot 2 (`0x60000`). Total cap below 40 KiB (actual
+  local simulation 37,566 B). The script then exits cleanly.
+
+Sections and hard pipe caps (boot / heartbeat):
+
+- `/proc/cmdline` (1024 / 192 B), `/proc/bootconfig` (2048 / 384 B),
+  `/proc/device-tree/chosen/bootargs` with NULs stripped (1024 / 160 B),
+  `/proc/version` (512 / 96 B), `/proc/sys/kernel/printk` (128 / 32 B),
+  `/proc/loadavg` (128 / 32 B), `getenforce` (128 / 32 B).
+- Selected `getprop`: `sys.usb.{config,configfs,state,controller,ffs.ready}`,
+  `service.adb.root`, `ro.adb.secure`, `ro.debuggable`, `ro.hardware`,
+  `ro.bootmode`, `ro.boot.slot_suffix`, `ro.serialno`,
+  `sys.boot_completed`, `init.svc.*`, all `ro.boot.*` and error lines
+  (6144 / 900 B).
+- `/proc/mounts` (4096 / 300 B), `ps -A` (4096 / 300 B), `lsmod` with
+  `/proc/modules` fallback (6144 / 384 B).
+- `ls -l` of `misc`, `/dev/block/by-name/misc`,
+  `/dev/usb-ffs{,/adb,/fastboot}` (2048 / 448 B for the node group).
+- USB/configfs: `ls -l /sys/class/udc`; for each UDC directory,
+  `state`, `function`, `current_speed` and `soft_connect` with labels;
+  `find /config/usb_gadget/g1 -maxdepth 4 -print` if present; `UDC` and
+  `state` attributes; `ls -l /sys/class/android_usb` (12288 / 1792 B for
+  the USB group).
+- `dmesg` tail capped at 64 KiB in the boot snapshot and 16 KiB in
+  heartbeats, plus a targeted `dmesg` grep tail for
+  `usb|musb|udc|ffs|configfs|selinux|avc|denied|panic|oops|BUG|Call trace|init`
+  (6144 / 512 B).
+- Heartbeat only: tail of `/tmp/recovery.log` capped at 16 KiB when the
+  file is readable; otherwise a not-present note. Not required at service
+  start and no `/tmp` files are created.
+
+### 12.4 Init service wiring
+
+Added to `recovery/root/init.recovery.common.rc`:
+
+```rc
+service rmx3834-diag /system/bin/sh /system/bin/rmx3834-diag.sh
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
+```
+
+and `start rmx3834-diag` in `on init` next to the existing
+`start create_splloader_dual_slot_byname_path`. `u:r:recovery:s0` is an
+existing recovery domain (the new service does not use
+`create_spl_link_recovery`). `oneshot`/`disabled` keeps the 180 s
+heartbeat loop asynchronous to init; existing configfs gadget creation and
+`sys.usb.configfs 1` behavior are unchanged.
+
+### 12.5 Run-7 validation performed
+
+- `bash -n recovery/root/system/bin/rmx3834-diag.sh`: PASS; mode verified
+  `0755`.
+- Local simulation against a fake 1 MiB misc file (0x5A fill, stock test
+  bytes at `0x800`/`0x8000`, redirected `/proc`, `/sys`, `/dev`, `/tmp`,
+  `/config` paths and stubbed commands via private temp root only):
+  - 13 writes performed: boot snapshot 91,269 B, 12 heartbeat snapshots
+    37,566 B each; all below the 120 KiB / 40 KiB caps.
+  - Every snapshot had `RMX3834_DIAG_BEGIN`/`RMX3834_DIAG_END` with matching
+    `kind`, `seq` and `uptime`, all required section labels and selected
+    properties, no NUL bytes, and `dd` arguments `of=<misc> bs=4096
+    seek=32|64|96 conv=notrunc,fsync` with alternating heartbeat slots.
+  - `/tmp/recovery.log` tail present only in heartbeats; sleep sequence was
+    `1,2,2,5,5,5,10,15,15,30,30,60` (180 s total).
+  - Stock bytes at `0x800`/`0x8000` and all bytes outside the three slot
+    regions remained unchanged after the run.
+  - Fallback discovery test via `/sys/class/block/mmcblk0p5/uevent`
+    (`PARTNAME=misc`) selected `/dev/block/mmcblk0p5` and completed all 13
+    writes.
+- Static validator:
+  `PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py`
+  -> `Summary: 61 passed, 0 failed, 1 warning(s)` / `RESULT: PASS`
+  (expected warning remains the optional absent
+  `issue_atomic/graphics_drm.cpp`).
+- Ramdisk tests:
+  `PYTHONDONTWRITEBYTECODE=1 RMX3834_TEST_TMPDIR=/tmp/rmx3834/rmx3834-test-tmp python3 tests/test_ramdisk_tools.py`
+  -> `Ran 19 tests in 4.383s` / `OK (skipped=2)`.
+
+### 12.6 Open limitations
+
+No RMX3834 hardware run, serial/pstore capture, ADB/fastboot access, build
+or flash was performed. The simulation used host shell/dd and redirected
+paths, not the device toybox/mksh runtime or real block device flush
+semantics. The run-6/run-7 freeze cause remains unproven; these diagnostics
+only provide bounded post-freeze evidence in `misc` if the service starts
+before a hang.

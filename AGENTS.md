@@ -24,9 +24,11 @@ device tree. Keep these facts current as hardware/CI verification advances.
   **not a boot blocker by itself**, and the locked no-repack decision stands.
   **Run 6 has not been tested on RMX3834 yet** (run-5 froze on hardware at the
   static realme logo; stock recovery remains reachable only with stock
-  `vendor_boot`). See
-  [Hardware status](#hardware-status-run-5-freeze-and-run-6-pending-test) and
-  [USB configfs overlay fix](#usb-configfs-overlay-fix-committed-built-unverified-on-hardware).
+  `vendor_boot`). Run-7 diagnostic payload wiring is in progress (unbuilt and
+  phone-untested). See
+  [Hardware status](#hardware-status-run-5-freeze-and-run-6-pending-test),
+  [USB configfs overlay fix](#usb-configfs-overlay-fix-committed-built-unverified-on-hardware),
+  and [Run-7 diagnostic build](#run-7-diagnostic-build).
 
 ## Hard constraints and working style
 
@@ -303,6 +305,28 @@ hardware**. Test the run-6 artifact on RMX3834 and confirm USB enumeration:
   and rationale are in `recovery/OVERLAY_AUDIT.md`. The stock merge tooling is
   `tools/prepare_recovery.py` with `extract_ramdisk.py` and `lz4_legacy.py`.
 - Build-config audit found no makefile defect.
+
+## Run-7 diagnostic build
+
+Run-7 adds a diagnostic payload to the recovery ramdisk for hardware bring-up;
+it is currently unbuilt and phone-untested.
+
+- `BoardConfig.mk` adds `ignore_loglevel` to `BOARD_KERNEL_CMDLINE` (LK
+  key-dedup merge appends it; the DTB `loglevel=1` remains), enabling verbose
+  console/pstore logging.
+- An early `rmx3834-diag` recovery service in
+  `recovery/root/init.recovery.common.rc` (`seclabel u:r:recovery:s0`) runs
+  `recovery/root/system/bin/rmx3834-diag.sh`; the configfs gadget setup is
+  preserved.
+- The script snapshots boot state to raw `misc` slot `0x20000` and writes a
+  heartbeat ring at `0x40000`/`0x60000`, each region <=128 KiB, framed by
+  markers `RMX3834_DIAG_BEGIN` / `RMX3834_DIAG_END`. Stock `misc` data at
+  `0x800`/`0x8000` is left untouched.
+- `.github/workflows/build-orangefox.yml` verifies the built `vendor_boot.img`
+  with `tools/verify_diag_image.py` and writes `DIAG_PAYLOAD_VERIFIED.txt`.
+
+Whole built `vendor_boot` images remain **diagnostic-only**; do not flash them
+whole and do not issue flashing commands.
 
 ## Validation and tooling state
 

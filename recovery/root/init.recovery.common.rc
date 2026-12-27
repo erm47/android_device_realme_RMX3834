@@ -16,10 +16,21 @@ service create_splloader_dual_slot_byname_path /system/bin/create_splloader_dual
     oneshot
     seclabel u:r:create_spl_link_recovery:s0
 
+# Run-7 persistent boot/heartbeat diagnostics.  The script locates misc,
+# streams bounded snapshots to slots at 0x20000/0x40000/0x60000, and exits
+# after the scheduled heartbeats.  Oneshot/disabled keeps init asynchronous.
+service rmx3834-diag /system/bin/sh /system/bin/rmx3834-diag.sh
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
+
 on init
     # Apply strict SELinux checking of PROT_EXEC on mmap/mprotect calls.
     write /sys/fs/selinux/checkreqprot 0
     start create_splloader_dual_slot_byname_path
+    start rmx3834-diag
 
     export PATH /sbin:/system/bin:/vendor/bin
     export SECONDARY_STORAGE /storage/sdcard0

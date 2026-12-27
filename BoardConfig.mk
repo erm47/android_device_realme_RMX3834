@@ -111,7 +111,12 @@ BOARD_MKBOOTIMG_ARGS += --ramdisk_offset $(BOARD_RAMDISK_OFFSET)
 BOARD_MKBOOTIMG_ARGS += --tags_offset $(BOARD_TAGS_OFFSET)
 BOARD_MKBOOTIMG_ARGS += --dtb_offset $(BOARD_DTB_OFFSET)
 
-BOARD_KERNEL_CMDLINE := console=ttyS1,115200n8
+# LK merges vendor_boot v4 cmdline tokens into DTB /chosen bootargs and skips
+# any vendor token whose key (text before '=') already exists there. Stock DTB
+# bootargs already set console=ttyS1,921600n8 and loglevel=1, so loglevel=7
+# would be skipped. ignore_loglevel is new, so LK appends it and the kernel
+# logs everything for diagnostics.
+BOARD_KERNEL_CMDLINE := console=ttyS1,115200n8 ignore_loglevel
 BOARD_BOOTCONFIG := androidboot.hardware=ums9230_hulk androidboot.dtbo_idx=0
 BOARD_PREBUILT_DTBIMAGE_DIR := $(DEVICE_PATH)/prebuilt/dtb
 

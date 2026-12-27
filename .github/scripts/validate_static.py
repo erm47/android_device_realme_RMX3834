@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -716,17 +717,31 @@ def check_build_config(
 
     cmdline_entries = values_of(assignments, "BOARD_KERNEL_CMDLINE")
     if not cmdline_entries:
-        report.fail("BOARD_KERNEL_CMDLINE is not set (expected console=ttyS1,115200n8)")
+        report.fail(
+            "BOARD_KERNEL_CMDLINE is not set (expected "
+            "console=ttyS1,115200n8 ignore_loglevel)"
+        )
     else:
         normalized = [
             " ".join(e.clean_value().split()) for e in cmdline_entries
         ]
-        if all(v == "console=ttyS1,115200n8" for v in normalized):
-            report.ok("BOARD_KERNEL_CMDLINE := console=ttyS1,115200n8")
+        expected_tokens = {"console=ttyS1,115200n8", "ignore_loglevel"}
+        token_lists = [v.split() for v in normalized]
+        if all(
+            sorted(tokens) == sorted(expected_tokens)
+            and "loglevel=7" not in tokens
+            for tokens in token_lists
+        ):
+            report.ok(
+                "BOARD_KERNEL_CMDLINE includes locked console=ttyS1,115200n8 "
+                "and ignore_loglevel (no loglevel=7; no manual bootconfig)"
+            )
         else:
             report.fail(
-                "BOARD_KERNEL_CMDLINE must be exactly 'console=ttyS1,115200n8' "
-                "(do not append bootconfig manually); found %s"
+                "BOARD_KERNEL_CMDLINE must be exactly "
+                "'console=ttyS1,115200n8 ignore_loglevel' (run-7 diagnostic "
+                "console/pstore logging via ignore_loglevel; must not rely on "
+                "loglevel=7 and must not append bootconfig manually); found %s"
                 % describe_values(cmdline_entries)
             )
 
@@ -1365,6 +1380,213 @@ def check_init_rc(root: Path, report: Report) -> None:
         )
 
 
+def check_run7_diag_wiring(root: Path, report: Report) -> None:
+    """Validate run-7 diagnostic script, init rc wiring and CI invocation."""
+    overlay = root / "recovery" / "root"
+    diag_script = overlay / "system" / "bin" / "rmx3834-diag.sh"
+    if not diag_script.is_file():
+        report.fail(
+            "run-7 diagnostic script missing: "
+            "recovery/root/system/bin/rmx3834-diag.sh"
+        )
+    else:
+        try:
+            mode = diag_script.stat().st_mode & 0o777
+        except OSError as exc:
+            report.fail(
+                "could not stat recovery/root/system/bin/rmx3834-diag.sh: %s"
+                % exc
+            )
+        else:
+            if mode & 0o111:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh is executable "
+                    "(mode %04o)" % mode
+                )
+            else:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh must have "
+                    "executable mode bits (found %04o)" % mode
+                )
+
+        script_text = read_text_safe(diag_script)
+        if script_text is None:
+            report.fail(
+                "recovery/root/system/bin/rmx3834-diag.sh is unreadable or binary"
+            )
+        else:
+            missing_markers = [
+                marker
+                for marker in ("RMX3834_DIAG_BEGIN", "RMX3834_DIAG_END")
+                if marker not in script_text
+            ]
+            if missing_markers:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh missing marker(s): %s"
+                    % ", ".join(missing_markers)
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh contains "
+                    "RMX3834_DIAG_BEGIN and RMX3834_DIAG_END"
+                )
+
+        try:
+            result = subprocess.run(
+                ["bash", "-n", str(diag_script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=15,
+            )
+        except OSError as exc:
+            report.warn("could not run bash -n on rmx3834-diag.sh: %s" % exc)
+        except subprocess.SubprocessError as exc:
+            report.fail("could not complete bash -n on rmx3834-diag.sh: %s" % exc)
+        else:
+            if result.returncode == 0:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh passes bash -n"
+                )
+            else:
+                detail = (result.stderr or result.stdout).strip()
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh fails bash -n: %s"
+                    % detail.replace("\n", "; ")
+                )
+
+    common = overlay / "init.recovery.common.rc"
+    if not common.is_file():
+        report.fail("recovery/root/init.recovery.common.rc is missing")
+    else:
+        text = read_text_safe(common)
+        if text is None:
+            report.fail("recovery/root/init.recovery.common.rc is unreadable or binary")
+        else:
+            code_lines = []
+            for raw in text.splitlines():
+                code = strip_line_comment(raw, False).rstrip()
+                if code.strip():
+                    code_lines.append(code)
+
+            service_idx = None
+            for idx, line in enumerate(code_lines):
+                if re.match(r"^\s*service\s+rmx3834-diag(?:\s|$)", line):
+                    service_idx = idx
+                    break
+            if service_idx is None:
+                report.fail(
+                    "init.recovery.common.rc is missing 'service rmx3834-diag'"
+                )
+            else:
+                block = []
+                for line in code_lines[service_idx + 1:]:
+                    if line[:1].isspace():
+                        block.append(line.strip())
+                    else:
+                        break
+                has_seclabel = any(
+                    re.match(r"^seclabel\s+u:r:recovery:s0$", option)
+                    for option in block
+                )
+                if has_seclabel:
+                    report.ok(
+                        "init.recovery.common.rc defines service rmx3834-diag "
+                        "with seclabel u:r:recovery:s0"
+                    )
+                else:
+                    report.fail(
+                        "init.recovery.common.rc service rmx3834-diag lacks "
+                        "seclabel u:r:recovery:s0"
+                    )
+
+            if any(
+                re.match(r"^\s*start\s+rmx3834-diag(?:\s|$)", line)
+                for line in code_lines
+            ):
+                report.ok("init.recovery.common.rc starts rmx3834-diag")
+            else:
+                report.fail(
+                    "init.recovery.common.rc is missing 'start rmx3834-diag'"
+                )
+
+            code_text = "\n".join(code_lines)
+            missing_configfs = []
+            if not re.search(r"(?m)^\s*mount\s+configfs(?:\s|$)", code_text):
+                missing_configfs.append("mount configfs")
+            if not re.search(r"\bsys\.usb\.configfs\s+1\b", code_text):
+                missing_configfs.append("sys.usb.configfs 1")
+            if not re.search(r"/functions/ffs\.adb\b", code_text):
+                missing_configfs.append("functions/ffs.adb")
+            if missing_configfs:
+                report.fail(
+                    "init.recovery.common.rc configfs gadget setup missing: %s"
+                    % ", ".join(missing_configfs)
+                )
+            else:
+                report.ok(
+                    "init.recovery.common.rc retains configfs gadget setup "
+                    "(mount configfs, sys.usb.configfs 1, functions/ffs.adb)"
+                )
+
+    usb_rc = overlay / "init.recovery.usb.rc"
+    if not usb_rc.is_file():
+        report.fail("recovery/root/init.recovery.usb.rc is missing")
+    else:
+        text = read_text_safe(usb_rc)
+        if text is None:
+            report.fail("recovery/root/init.recovery.usb.rc is unreadable or binary")
+        else:
+            active = "\n".join(
+                strip_line_comment(raw, False) for raw in text.splitlines()
+            )
+            if "/sys/class/android_usb" in active:
+                report.fail(
+                    "init.recovery.usb.rc must not reference legacy "
+                    "/sys/class/android_usb in active configuration"
+                )
+            else:
+                report.ok(
+                    "init.recovery.usb.rc has no active legacy "
+                    "/sys/class/android_usb references"
+                )
+
+    workflow = root / ".github" / "workflows" / "build-orangefox.yml"
+    text = read_text_safe(workflow)
+    if text is None:
+        report.fail(".github/workflows/build-orangefox.yml is missing or unreadable")
+    else:
+        active = "\n".join(
+            strip_line_comment(raw, False) for raw in text.splitlines()
+        )
+        if "tools/verify_diag_image.py" in active:
+            report.ok("build-orangefox.yml invokes tools/verify_diag_image.py")
+        else:
+            report.fail(
+                "build-orangefox.yml must invoke tools/verify_diag_image.py "
+                "for run-7 diagnostic payload verification"
+            )
+
+    verify_tool = root / "tools" / "verify_diag_image.py"
+    if not verify_tool.is_file():
+        report.fail("run-7 diagnostic verifier missing: tools/verify_diag_image.py")
+    else:
+        verify_text = read_text_safe(verify_tool)
+        if verify_text is None:
+            report.fail("tools/verify_diag_image.py is unreadable or binary")
+        else:
+            try:
+                compile(verify_text, str(verify_tool), "exec")
+            except SyntaxError as exc:
+                report.fail(
+                    "tools/verify_diag_image.py has a Python syntax error: %s" % exc
+                )
+            else:
+                report.ok(
+                    "tools/verify_diag_image.py is present and parses as Python"
+                )
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 
@@ -1399,6 +1621,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_fstab_and_flags(root, report)
     check_xml_json(root, report)
     check_init_rc(root, report)
+    check_run7_diag_wiring(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"
