@@ -17,15 +17,21 @@ device tree. Keep these facts current as hardware/CI verification advances.
   product `twrp_RMX3834` / lunch `twrp_RMX3834-eng`, structured for future
   reuse by a **crDroid Android 17 full-ROM** product. SUSFS kernel and
   full-ROM work are deferred/not started.
-- Current status: CI **run 6** (run id `51987249720`, run number 6) succeeded
-  on commit `2b660a3478` with the configfs/USB overlay fix and built artifact
-  `OrangeFox-RMX3834-fox_12.1-run-6-1.zip`. The follow-up LK/kernel framing
-  audit is **complete**: run-6's PLATFORM(4) + RECOVERY two-fragment layout is
-  **not a boot blocker by itself**, and the locked no-repack decision stands.
-  **Run 6 has not been tested on RMX3834 yet** (run-5 froze on hardware at the
-  static realme logo; stock recovery remains reachable only with stock
-  `vendor_boot`). Run-7 diagnostic payload wiring is in progress (unbuilt and
-  phone-untested). See
+- Current status: **Run-7 build `52072117086` (commit `4afbb04`) completed
+  2026-12-27T07:58:10Z; the build step succeeded and artifact
+  `OrangeFox-RMX3834-fox_12.1-run-7-1` was uploaded.** The CI verify step
+  failed only on the verifier path bug (`sbin/recovery` vs
+  `system/bin/recovery`), not a build/payload failure; the bug is fixed
+  locally and the fixed verifier passes 9/9. Run-7 remains **phone-untested**
+  with hardware logs awaited. CI **run 6** (run id `51987249720`, run number
+  6) succeeded on commit `2b660a3478`; the LK/kernel framing audit is
+  **complete**: run-6's PLATFORM(4) + RECOVERY two-fragment layout is **not a
+  boot blocker by itself**, and the locked no-repack decision stands. **Run 6
+  has not been tested on RMX3834 yet** (run-5 froze on hardware at the static
+  realme logo; stock recovery remains reachable only with stock `vendor_boot`).
+  On 2026-12-27, the user confirmed a repacked stock `vendor_boot` boots
+  recovery on RMX3834 and a local stock repack reproduces stock byte-for-byte,
+  clearing the repack tooling but not proving the freeze root cause. See
   [Hardware status](#hardware-status-run-5-freeze-and-run-6-pending-test),
   [USB configfs overlay fix](#usb-configfs-overlay-fix-committed-built-unverified-on-hardware),
   and [Run-7 diagnostic build](#run-7-diagnostic-build).
@@ -134,9 +140,11 @@ sequential:
     `OVERLAY_AUDIT.md` + `AGENTS.md` (CI run-6 build commit);
   - `31563c2`: `tools/prepare_recovery.py` accounting fix + regression tests;
   - `556ec64`: run-6 artifact verification and LK audit.
-- Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox`, clean at
-  `556ec64`. Working tree tools/tests match HEAD `556ec64` (only this
-  `AGENTS.md` update is uncommitted). Run-5 build commit was `d8112cf`.
+- Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox`. Latest
+  recorded CI build commit is `4afbb04` (run 7); prior recorded state was
+  `556ec64` (run-6 audit). The run-7 verifier path fix is in
+  `tools/verify_diag_image.py` and `tests/test_verify_diag_image.py`. Run-5
+  build commit was `d8112cf`.
 - Build-config audit found **no makefile defect**.
 - CI workflows:
   - `.github/workflows/validate.yml`: runs on push to `main`/`orangefox`,
@@ -151,6 +159,12 @@ sequential:
     `/opt/rmx3834/rmx3834-artifacts/run-6/OrangeFox-RMX3834-fox_12.1-run-6-1.zip`
     (SHA-256
     `625432462baefedf93986cdbc1b181dd700a0430542e2261fd33846f7b8e2e31`).
+  - **Run 7 build:** run id `52072117086`, commit `4afbb04`, completed
+    `2026-12-27T07:58:10Z`; build step succeeded and artifact
+    `OrangeFox-RMX3834-fox_12.1-run-7-1` uploaded (ZIP SHA-256
+    `b9f37c3d5e8dd262f057376abbea38ee8cc5876fadac289695737ba9df3e9167`). CI
+    verify step failed only on the verifier path bug fixed locally (see
+    [Run-7 diagnostic build](#run-7-diagnostic-build)).
 
 ## Hardware status: run-5 freeze and run-6 pending test
 
@@ -158,6 +172,20 @@ sequential:
 `vendor_boot` is flashed**. After flashing a custom `vendor_boot`, reboot or
 recovery freezes at the static realme logo with **no USB/ADB/fastboot**. The
 freeze is explicitly **NOT AVB**.
+
+### Hardware confirmation (2026-12-27)
+
+User-confirmed on hardware: a repacked stock `vendor_boot` boots recovery on
+RMX3834. Locally, `unpack_bootimg` -> `mkbootimg` with the preserved stock
+VBMeta/footer reproduced stock `vendor_boot_b` (SHA-256
+`dda9db71cd20ce3379571a741611806243f3bcba6270ac1f2345a90597880fb6`) and
+stock `vendor_boot_a` (SHA-256
+`b8fc5aa9c2d6fccc610c8ccd777154471a32f4ade3255860b6ab24ac785b13c2`)
+byte-for-byte. The local stock repack is byte-identical to stock and the
+repack tooling is cleared; this does **not** prove the freeze root cause. The
+OrangeFox-built `vendor_boot` remains the remaining suspect: run-7 build
+`52072117086` is now built and locally verified, but remains phone-untested
+pending awaited hardware-test logs.
 
 - **Run 6** succeeded and built the configfs/USB-fixed image, but has **not
   been tested on RMX3834 yet**:
@@ -262,9 +290,9 @@ phone-tested**:
 - `recovery/OVERLAY_AUDIT.md` updated; `recovery/root/` inventory is now
   36 files / 2,555,949 B (14 curated + 22 stock binaries).
 
-Hardware verification of run-6 is still pending; **do not claim fixed on
-hardware**. Test the run-6 artifact on RMX3834 and confirm USB enumeration:
-`18d1:d001` ADB/sideload or `18d1:4ee0` fastboot.
+Hardware verification of the configfs fix (run-7) is still pending; **do not
+claim fixed on hardware**. Test the run-7 artifact on RMX3834 and confirm USB
+enumeration: `18d1:d001` ADB/sideload or `18d1:4ee0` fastboot.
 
 - OrangeFox `init.rc` early-init sets `sys.usb.configfs 0`, while its configfs
   triggers require `sys.usb.configfs=1` plus `sys.usb.ffs.ready=1`.
@@ -309,7 +337,10 @@ hardware**. Test the run-6 artifact on RMX3834 and confirm USB enumeration:
 ## Run-7 diagnostic build
 
 Run-7 adds a diagnostic payload to the recovery ramdisk for hardware bring-up;
-it is currently unbuilt and phone-untested.
+build `52072117086` (commit `4afbb04`) completed `2026-12-27T07:58:10Z` and is
+locally verified, but run-7 remains **phone-untested** with hardware logs
+awaited. See [Run-7 build result](#run-7-build-result-52072117086) and
+[Hardware confirmation](#hardware-confirmation-2026-12-27).
 
 - `BoardConfig.mk` adds `ignore_loglevel` to `BOARD_KERNEL_CMDLINE` (LK
   key-dedup merge appends it; the DTB `loglevel=1` remains), enabling verbose
@@ -322,8 +353,37 @@ it is currently unbuilt and phone-untested.
   heartbeat ring at `0x40000`/`0x60000`, each region <=128 KiB, framed by
   markers `RMX3834_DIAG_BEGIN` / `RMX3834_DIAG_END`. Stock `misc` data at
   `0x800`/`0x8000` is left untouched.
-- `.github/workflows/build-orangefox.yml` verifies the built `vendor_boot.img`
-  with `tools/verify_diag_image.py` and writes `DIAG_PAYLOAD_VERIFIED.txt`.
+- `.github/workflows/build-orangefox.yml` runs `tools/verify_diag_image.py`
+  against the built `vendor_boot.img` and writes `DIAG_PAYLOAD_VERIFIED.txt`;
+  the run-7 verifier path bug and local fix are recorded below.
+
+### Run-7 build result (52072117086)
+
+- Build `52072117086` (commit `4afbb04`) completed `2026-12-27T07:58:10Z`.
+  Build step succeeded and artifact `OrangeFox-RMX3834-fox_12.1-run-7-1` was
+  uploaded (artifact ZIP SHA-256
+  `b9f37c3d5e8dd262f057376abbea38ee8cc5876fadac289695737ba9df3e9167`);
+  extracted artifact ready at
+  `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/`.
+- `vendor_boot.img` and `OrangeFox-R12.0-Unofficial-RMX3834.img` SHA-256
+  `e8de50f1a01ff20b42f35218b46b304680f7bae6c8181932f4e9d098da98b40f`;
+  `OrangeFox-R12.0-Unofficial-RMX3834.zip` SHA-256
+  `ecc87b1eee21c45d3ddba6a5b7fbfa097c4c7e1adf92394c365d02b89fe82837`.
+- Header: vendor_boot v4, page 4096, header_size 2128, cmdline
+  `console=ttyS1,115200n8 ignore_loglevel bootconfig`; fragments PLATFORM(1)
+  4 B + RECOVERY(2) 38,027,363 B named `recovery`. Decompressed CPIO:
+  93,882,880 B; `system/bin/rmx3834-diag.sh` mode 0755, size 8478 B. ZIP
+  inner `vendor_ramdisk_recovery.cpio` SHA-256
+  `fc1b63cfe080b7217755d09448f23b7fb50a5fad1fe2a28a041d615d0db4d42f`
+  matches the RECOVERY fragment.
+- CI job step `Verify run-7 diagnostic payload in vendor_boot.img` failed only
+  because `tools/verify_diag_image.py` wrongly expected `sbin/recovery` instead
+  of `system/bin/recovery` (verifier path bug, not a build/payload failure).
+  Fixed in `tools/verify_diag_image.py` and
+  `tests/test_verify_diag_image.py`; the local fixed verifier passes 9/9 with
+  summary at
+  `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/DIAG_PAYLOAD_VERIFIED.txt`.
+- Run-7 remains phone-untested; hardware-test logs awaited.
 
 Whole built `vendor_boot` images remain **diagnostic-only**; do not flash them
 whole and do not issue flashing commands.
@@ -332,22 +392,23 @@ whole and do not issue flashing commands.
 
 - Static validator:
   `PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py`
-  **PASS: 52 passed, 0 failed, 1 expected warning** (absent optional
+  **PASS: 61 passed, 0 failed, 1 expected warning** (absent optional
   `issue_atomic/graphics_drm.cpp`).
-- Ramdisk tooling tests:
+- Unit tests including the fixed run-7 verifier:
   `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v`
-  **19 tests, 17 OK, 2 skipped on host** (ramdisk-tooling follow-up result);
-  stock-fixture tests skip off the maintainer environment.
-- Staging clone clean at `556ec64` (run-6 artifact verification and LK audit);
-  working tree tools/tests match HEAD `556ec64`; no `__pycache__` left. Clean
-  up any new cache/scratch before commits; do not leave unrelated files
-  modified.
+  **36 tests OK (2 skipped)**; stock-fixture tests skip off the maintainer
+  environment. The local fixed verifier passes 9/9.
+- Run-7 artifact ready at
+  `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/`; build commit is
+  `4afbb04`. Clean up any new cache/scratch before commits; do not leave
+  unrelated files modified.
 
 ## Next steps
 
-1. Hardware-test the run-6 artifact on RMX3834; confirm USB enumeration
-   `18d1:d001` ADB/sideload or `18d1:4ee0` fastboot. Do not claim fixed on
-   hardware until verified.
+1. Hardware-test the run-7 artifact on RMX3834 and collect logs; confirm USB
+   enumeration `18d1:d001` ADB/sideload or `18d1:4ee0` fastboot. Run-7 is
+   diagnostic-only and phone-untested; do not claim fixed on hardware until
+   verified.
 2. Follow-up LK/kernel framing audit is **complete** (evidence above): run-6's
    PLATFORM(4) + RECOVERY layout is not a boot blocker by itself. Do not revisit
    repack unless new evidence proves a blocker.

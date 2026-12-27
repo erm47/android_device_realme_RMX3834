@@ -7,17 +7,15 @@ T612).
 - Repository: <https://github.com/erm47/android_device_realme_RMX3834>
 - Branch/status: `orangefox` is the repository default branch (initial push
   `bda1959`; the CI build ran on commit `d8112cf`); the `wip` snapshot remains.
-- Build/validation status: **CI build and static validation succeeded; no
-  device testing has been done.** `Validate Device Tree` passed on the
-  `orangefox` push and again on commit `d8112cf` (run #6). A manual
-  `workflow_dispatch` of `build-orangefox.yml` succeeded in run
-  [51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
-  on commit `d8112cf` (`ubuntu-latest`), producing artifact
-  `OrangeFox-RMX3834-fox_12.1-run-5-1`. The built `vendor_boot.img` /
-  `OrangeFox-R12.0-Unofficial-RMX3834.img` carry a 4-byte empty PLATFORM
-  fragment and are **not safe to flash whole** (see
-  [Critical flashing warning](#critical-flashing-warning)); AVB uses the AOSP
-  test key and bootloader acceptance is unverified.
+- Build/validation status: **Run-7 build `52072117086` (commit `4afbb04`)
+  completed 2026-12-27T07:58:10Z; the build step succeeded and artifact
+  `OrangeFox-RMX3834-fox_12.1-run-7-1` was uploaded. No OrangeFox-built image
+  has booted on device.** (A repacked stock `vendor_boot` booted recovery on
+  2026-12-27; see [Run-7 diagnostic build](#run-7-diagnostic-build).) The CI
+  verify step failed on a verifier path bug fixed locally (fixed verifier:
+  9/9 pass); run-7 remains phone-untested with hardware logs awaited. Whole
+  built `vendor_boot` images remain diagnostic-only; AVB uses the AOSP test
+  key and bootloader acceptance is unverified.
 
 This tree targets OrangeFox Recovery first and is structured so a future
 crDroid Android 17 full-ROM product can reuse it. Full-ROM work and SUSFS
@@ -607,8 +605,48 @@ Run-7 adds a diagnostic payload to the recovery ramdisk for hardware bring-up:
   `misc` slot `0x20000`, plus a heartbeat ring at `0x40000`/`0x60000`. Each
   region is at most 128 KiB and is framed by `RMX3834_DIAG_BEGIN` /
   `RMX3834_DIAG_END`; stock `misc` data at `0x800`/`0x8000` is untouched.
-- CI verifies the built image with `tools/verify_diag_image.py` and writes
-  `DIAG_PAYLOAD_VERIFIED.txt`.
+- CI runs `tools/verify_diag_image.py` against the built image and writes
+  `DIAG_PAYLOAD_VERIFIED.txt`; see the run-7 build result below.
+
+### Run-7 build result (52072117086)
+
+Run-7 build `52072117086` (commit `4afbb04`) completed
+`2026-12-27T07:58:10Z`. The build step succeeded and artifact
+`OrangeFox-RMX3834-fox_12.1-run-7-1` was uploaded (ZIP SHA-256
+`b9f37c3d5e8dd262f057376abbea38ee8cc5876fadac289695737ba9df3e9167`; extracted
+artifact ready at `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/`).
+
+- `vendor_boot.img` and `OrangeFox-R12.0-Unofficial-RMX3834.img` SHA-256
+  `e8de50f1a01ff20b42f35218b46b304680f7bae6c8181932f4e9d098da98b40f`;
+  `OrangeFox-R12.0-Unofficial-RMX3834.zip` SHA-256
+  `ecc87b1eee21c45d3ddba6a5b7fbfa097c4c7e1adf92394c365d02b89fe82837`.
+- Header: vendor_boot v4, page 4096, header_size 2128, cmdline
+  `console=ttyS1,115200n8 ignore_loglevel bootconfig`; fragments PLATFORM(1)
+  4 B + RECOVERY(2) 38,027,363 B named `recovery`. Decompressed CPIO:
+  93,882,880 B; `system/bin/rmx3834-diag.sh` mode 0755, size 8478 B. The ZIP
+  inner `vendor_ramdisk_recovery.cpio` SHA-256
+  `fc1b63cfe080b7217755d09448f23b7fb50a5fad1fe2a28a041d615d0db4d42f`
+  matches the RECOVERY fragment.
+- CI step `Verify run-7 diagnostic payload in vendor_boot.img` failed only
+  because `tools/verify_diag_image.py` wrongly expected `sbin/recovery`
+  instead of `system/bin/recovery` (a verifier path bug, not a build/payload
+  failure). The bug is fixed in `tools/verify_diag_image.py` and
+  `tests/test_verify_diag_image.py`; the local fixed verifier passes 9/9 with
+  summary at
+  `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/DIAG_PAYLOAD_VERIFIED.txt`.
+- Run-7 remains **phone-untested**; hardware-test logs are awaited.
+
+**Hardware confirmation (2026-12-27):** Repacked stock `vendor_boot` boots
+recovery on RMX3834. Locally, `unpack_bootimg` -> `mkbootimg` with the
+preserved stock VBMeta/footer reproduced stock `vendor_boot_b` and
+`vendor_boot_a` byte-for-byte (SHA-256
+`dda9db71cd20ce3379571a741611806243f3bcba6270ac1f2345a90597880fb6` for b,
+`b8fc5aa9c2d6fccc610c8ccd777154471a32f4ade3255860b6ab24ac785b13c2` for a).
+The local stock repack is byte-identical to stock and the repack tooling is
+cleared; this does **not** prove the freeze root cause. The OrangeFox-built
+`vendor_boot` remains the remaining suspect: run-7 build `52072117086` is
+built and locally verified, but remains phone-untested pending awaited
+hardware-test logs.
 
 These whole `vendor_boot.img` images remain **diagnostic-only**. Do not flash
 them whole; no flashing commands are provided.
@@ -622,7 +660,11 @@ and again on commit `d8112cf` (run #6), completing all steps (unit tests,
 `py_compile`, `bash -n`, `validate_static.py`). The manual-dispatch
 `build-orangefox.yml` workflow succeeded in run
 [51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
-on commit `d8112cf` (`ubuntu-latest`). No device testing has been done.
+on commit `d8112cf` (`ubuntu-latest`). No device testing of that OrangeFox
+build has been done. Run-7 build `52072117086` (commit `4afbb04`) completed
+`2026-12-27T07:58:10Z` with the build step succeeding and its artifact
+uploaded; its verifier step failed only on the verifier path bug fixed
+locally (see [Run-7 diagnostic build](#run-7-diagnostic-build)).
 
 ### `.github/workflows/validate.yml`
 
@@ -829,14 +871,13 @@ on-device evidence.
 
 ## Local verification commands
 
-Run from the device tree root. On the maintainer host the 18 unit tests,
-byte-compile check and shell syntax checks passed. `validate_static.py`
-previously failed only because `README.md` was missing; after adding it, it
-reported **52 passed, 0 failed, 1 warning** (the warning is the intentionally
-optional absent `issue_atomic/graphics_drm.cpp`).
+Run from the device tree root. On the maintainer host the unit tests report
+**36 tests OK (2 skipped)** and `validate_static.py` reports **61 passed,
+0 failed, 1 warning** (the warning is the intentionally optional absent
+`issue_atomic/graphics_drm.cpp`). The fixed run-7 verifier passes 9/9.
 
 ```bash
-# Unit tests (18 tests; stock-fixture tests skip automatically off the
+# Unit tests (36 tests; stock-fixture tests skip automatically off the
 # maintainer workstation)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v
 
@@ -866,7 +907,8 @@ and stock-fixture checks when the fixture is available.
 No local AOSP build was run on the maintainer host. On GitHub Actions,
 `validate.yml` succeeded (run 51718033505 and run #6 on commit `d8112cf`) and
 the manual-dispatch `build-orangefox.yml` succeeded in run 51742999219 on
-commit `d8112cf`; no device testing has been done. Local tools available
+commit `d8112cf`; no device testing of the OrangeFox-built images has been
+done. Local tools available
 during preparation included `python3`, `unpack_bootimg`, `mkbootimg`,
 `avbtool`, `bash`, `jq`, `perl` and `yq`; `make`, `gcc`, `mkbootfs`,
 `mkfs.erofs` and the `lz4` CLI were not on `PATH`. No files were downloaded.

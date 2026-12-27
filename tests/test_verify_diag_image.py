@@ -113,7 +113,7 @@ def make_diag_cpio(
         )
     entries.append(
         cpio_entry(
-            "./sbin/recovery",
+            "./system/bin/recovery",
             stat.S_IFREG | 0o755,
             recovery_data,
         )

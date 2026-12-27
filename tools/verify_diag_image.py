@@ -5,7 +5,7 @@ Checks:
   * VNDRBOOT v4 header geometry, bounds and cmdline token ``ignore_loglevel``;
   * non-empty RECOVERY fragment in the v4 vendor ramdisk table;
   * LZ4 decompression with ``lz4 -dc`` and newc CPIO parsing;
-  * diagnostic script, init rc wiring, configfs USB fix and /sbin/recovery.
+  * diagnostic script, init rc wiring, configfs USB fix and recovery binary.
 
 Usage:
     python3 tools/verify_diag_image.py <vendor_boot.img> [--summary <path>]
@@ -41,7 +41,7 @@ VALID_PAGE_SIZES = (2048, 4096, 8192, 16384)
 DIAG_SCRIPT = "system/bin/rmx3834-diag.sh"
 COMMON_RC = "init.recovery.common.rc"
 USB_RC = "init.recovery.usb.rc"
-SBIN_RECOVERY = "sbin/recovery"
+RECOVERY_BINARY = "system/bin/recovery"
 DIAG_BEGIN = b"RMX3834_DIAG_BEGIN"
 DIAG_END = b"RMX3834_DIAG_END"
 LZ4_TIMEOUT_SECONDS = 120
@@ -419,11 +419,11 @@ def verify_image(path: str) -> VerificationResult:
     _verify_common_rc(common)
     usb = _require_regular(entries, USB_RC, "init rc")
     _verify_usb_rc(usb)
-    recovery = _require_regular(entries, SBIN_RECOVERY, "recovery binary")
+    recovery = _require_regular(entries, RECOVERY_BINARY, "recovery binary")
     recovery_mode = stat.S_IMODE(recovery.mode)
     if (recovery_mode & 0o111) == 0:
         raise VerifyError(
-            "%s is not executable: mode %04o" % (SBIN_RECOVERY, recovery_mode)
+            "%s is not executable: mode %04o" % (RECOVERY_BINARY, recovery_mode)
         )
 
     diag_mode = stat.S_IMODE(script.mode)
@@ -446,7 +446,7 @@ def verify_image(path: str) -> VerificationResult:
         "RMX3834_DIAG_END present" % (DIAG_SCRIPT, diag_mode, len(script.data)),
         "%s retains diag service/start/seclabel and configfs USB setup" % COMMON_RC,
         "%s exists with no active legacy /sys/class/android_usb references" % USB_RC,
-        "%s regular executable (mode %04o)" % (SBIN_RECOVERY, recovery_mode),
+        "%s regular executable (mode %04o)" % (RECOVERY_BINARY, recovery_mode),
     ]
     return VerificationResult(
         cmdline=header.cmdline,
