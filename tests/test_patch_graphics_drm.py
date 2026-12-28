@@ -365,8 +365,8 @@ int main() {
   infos[0] = &shortrange;
   if (plane_prop_takes(20, "zpos", 0, res)) return 9;
 
-  drmModePropertyRes nullname = {5, 0, NULL, 0, {0, 0}};
-  infos[0] = &nullname;
+  drmModePropertyRes emptyname = {5, 0, "", 0, {0, 0}};
+  infos[0] = &emptyname;
   if (plane_prop_takes(20, "zpos", 1, res)) return 10;
 
   infos[0] = &zpos;
@@ -409,7 +409,7 @@ struct drmModeObjectProperties {
 struct drmModePropertyRes {
   uint32_t prop_id;
   uint32_t flags;
-  const char *name;
+  char name[64];
   int count_values;
   uint64_t values[2];
 };
@@ -498,6 +498,10 @@ class PatchGraphicsDrmTests(unittest.TestCase):
         self.assertEqual(
             after_text.count("static bool plane_prop_takes("), 1
         )
+        # libdrm's drmModePropertyRes.name is a char array; testing its
+        # address with !prop->name triggers clang -Wpointer-bool-conversion
+        # under Android's -Werror build.
+        self.assertNotIn("!prop->name", after_text)
         self.assertIn("DRM_MODE_PROP_IMMUTABLE", after_text)
         self.assertIn("DRM_MODE_PROP_RANGE", after_text)
         self.assertIn("has_mode_properties = false;", after_text)
@@ -758,6 +762,7 @@ class PatchGraphicsDrmTests(unittest.TestCase):
                 "-std=c++17",
                 "-Wall",
                 "-Wextra",
+                "-Werror=address",
                 src_path,
                 "-o",
                 exe_path,

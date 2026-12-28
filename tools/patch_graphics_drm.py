@@ -184,7 +184,7 @@ static bool plane_prop_takes(uint32_t obj_id, const char *prop_name,
     prop_count = (int)obj->props->count_props;
     for (j = 0; j < prop_count; ++j) {
       drmModePropertyRes *prop = obj->props_info[j];
-      if (!prop || !prop->name)
+      if (!prop)
         continue;
       if (strcmp(prop->name, prop_name) != 0)
         continue;
