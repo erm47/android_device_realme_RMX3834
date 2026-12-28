@@ -30,12 +30,17 @@ name: Build OrangeFox Recovery (RMX3834)
 # empty PLATFORM fragment.  Do NOT whole-flash the built vendor_boot.img.  See
 # README.md before flashing anything.
 #
-# graphics_drm audit: the OrangeFox fox_12.1 minuitwrp/graphics_drm.cpp is the
-# upstream atomic-DRM implementation and is kept as-is.  The older
-# issue_atomic/graphics_drm.cpp found in RMX3760 reference trees is a legacy
-# non-atomic DRM port with error-path bugs (double drmModeFreeResources, NULL
-# dereferences) and has no RMX3834 validation evidence, so it is intentionally
-# NOT copied over minuitwrp/graphics_drm.cpp by this workflow.
+# graphics_drm: the upstream OrangeFox fox_12.1 minuitwrp/graphics_drm.cpp is
+# patched in CI by tools/patch_graphics_drm.py with the audited RMX3834 run-8
+# fix.  RMX3834 sprd-drm exposes no mode_properties connector property, so the
+# topology defaults to multiple LMs instead of a single LM, and its immutable
+# zpos plane property rejects the unconditional zpos add with -EINVAL.  The
+# patch tracks has_mode_properties, sets number_of_lms = 1 when absent, and
+# skips immutable plane properties.  The older issue_atomic/graphics_drm.cpp
+# found in RMX3760 reference trees is a legacy non-atomic DRM port with
+# error-path bugs (double drmModeFreeResources, NULL dereferences) and has no
+# RMX3834 validation evidence, so it is intentionally NOT copied or applied by
+# this workflow.
 
 on:
   workflow_dispatch:
@@ -476,7 +481,7 @@ jobs:
           sha256sum "$abs_ref"
           echo "path=$abs_ref" >> "$GITHUB_OUTPUT"
 
-      - name: Keep upstream OrangeFox graphics_drm.cpp
+      - name: Apply audited RMX3834 run-8 graphics_drm.cpp patch
         run: |
           set -euo pipefail
           upstream="$GITHUB_WORKSPACE/workspace/bootable/recovery/minuitwrp/graphics_drm.cpp"
@@ -484,11 +489,63 @@ jobs:
             echo "::error::Synced OrangeFox tree is missing minuitwrp/graphics_drm.cpp"
             exit 1
           fi
-          sha256sum "$upstream"
-          echo "Using upstream OrangeFox fox_12.1 minuitwrp/graphics_drm.cpp (atomic DRM); no device-tree override is applied."
+          patch_tool="$GITHUB_WORKSPACE/tools/patch_graphics_drm.py"
+          if [ ! -f "$patch_tool" ]; then
+            patch_tool="$GITHUB_WORKSPACE/workspace/device/realme/RMX3834/tools/patch_graphics_drm.py"
+          fi
+          if [ ! -f "$patch_tool" ]; then
+            echo "::error::tools/patch_graphics_drm.py not found in the checked-out device tree"
+            exit 1
+          fi
+          artifacts_dir="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$artifacts_dir"
+          before=$(sha256sum "$upstream" | awk '{print $1}')
+          echo "graphics_drm.cpp SHA-256 before patch: $before"
+          python3 "$patch_tool" "$upstream"
+          after=$(sha256sum "$upstream" | awk '{print $1}')
+          echo "graphics_drm.cpp SHA-256 after patch:  $after"
+          for marker in \
+            'plane_prop_takes' \
+            'DRM_MODE_PROP_IMMUTABLE' \
+            'has_mode_properties' \
+            'number_of_lms = 1'; do
+            if ! grep -qF "$marker" "$upstream"; then
+              echo "::error::Patched graphics_drm.cpp missing expected marker: $marker"
+              exit 1
+            fi
+          done
+          if python3 - "$upstream" <<'PY'
+          import re
+          import sys
+
+          text = open(sys.argv[1], encoding="utf-8").read()
+          for match in re.finditer(
+              r'atomic_add_prop_to_plane\s*\([^;]*?"zpos"\s*,\s*zpos\s*\)',
+              text,
+              re.S,
+          ):
+              prefix = text[max(0, match.start() - 400):match.start()]
+              if "plane_prop_takes" not in prefix:
+                  sys.exit(0)
+          sys.exit(1)
+          PY
+          then
+            echo "::error::Patched graphics_drm.cpp still contains the old unconditional zpos add pattern"
+            exit 1
+          fi
+          {
+            echo "graphics_drm.cpp patched with tools/patch_graphics_drm.py"
+            echo "upstream: $upstream"
+            echo "patch_tool: $patch_tool"
+            echo "sha256_before: $before"
+            echo "sha256_after: $after"
+            echo "markers:"
+            grep -nE 'plane_prop_takes|DRM_MODE_PROP_IMMUTABLE|has_mode_properties|number_of_lms = 1' "$upstream" | sed 's/^/  /'
+            echo "legacy issue_atomic/graphics_drm.cpp applied: no"
+          } > "$artifacts_dir/GRAPHICS_DRM_PATCHED.txt"
           legacy="$GITHUB_WORKSPACE/workspace/device/realme/RMX3834/issue_atomic/graphics_drm.cpp"
           if [ -f "$legacy" ]; then
-            echo "::warning::issue_atomic/graphics_drm.cpp exists in the device tree but is intentionally NOT copied over minuitwrp/graphics_drm.cpp: it is an older non-atomic DRM implementation with error-path bugs and has not been validated on RMX3834."
+            echo "::warning::issue_atomic/graphics_drm.cpp exists in the device tree but is NOT copied or applied; the audited run-8 patch edits upstream minuitwrp/graphics_drm.cpp instead."
           fi
 
       - name: Prepare build tree stubs and locate tools
@@ -719,7 +776,7 @@ jobs:
           print(message)
           PY
 
-      - name: Verify run-7 diagnostic payload in vendor_boot.img
+      - name: Verify run-8 diagnostic payload in vendor_boot.img
         if: always() && steps.build.outcome == 'success'
         env:
           OUT_DIR: ${{ github.workspace }}/workspace/out/target/product/RMX3834
@@ -933,11 +990,18 @@ jobs:
           Do not whole-flash vendor_boot.img without a verified PLATFORM-preserving
           deployment method and verified stock vendor_boot_a/b backups. AVB is
           test-key or unsigned/hash-only at best; stock private keys are
-          unavailable. Nothing here has been tested on a physical RMX3834.
+          unavailable. The run-8 build and diagnostic payload have not been
+          tested on a physical RMX3834.
 
-          Note: the upstream OrangeFox fox_12.1 minuitwrp/graphics_drm.cpp is used
-          as-is; the legacy issue_atomic/graphics_drm.cpp is intentionally not
-          applied and has not been validated on RMX3834.
+          Note: minuitwrp/graphics_drm.cpp is patched in CI by
+          tools/patch_graphics_drm.py with the audited RMX3834 run-8 DRM fix
+          (sprd-drm has no mode_properties connector property, so number_of_lms
+          is set to 1 when absent, and immutable zpos properties that reject
+          updates with -EINVAL are skipped). The legacy issue_atomic/graphics_drm.cpp
+          is intentionally not applied. Diagnostic misc slots cover 0x20000
+          (boot), 0x40000/0x60000 (heartbeats), 0x80000 (klog), 0xA0000 (adbd)
+          and 0xC0000/0xE0000 (adbd-late); the payload is diagnostic-only and
+          untested on device.
           EOF
           ls -lh "$GITHUB_WORKSPACE/artifacts" || true
 

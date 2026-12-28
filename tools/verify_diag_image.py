@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Verify the run-7 RMX3834 diagnostic payload in a vendor_boot v4 image.
+"""Verify the run-8 RMX3834 diagnostic payload in a vendor_boot v4 image.
 
 Checks:
   * VNDRBOOT v4 header geometry, bounds and cmdline token ``ignore_loglevel``;
   * non-empty RECOVERY fragment in the v4 vendor ramdisk table;
   * LZ4 decompression with ``lz4 -dc`` and newc CPIO parsing;
-  * diagnostic script, init rc wiring, configfs USB fix and recovery binary.
+  * run-8 diagnostic script contract (slot offsets, snapshot kinds, required
+    references and forbidden regex/state read), init rc wiring, configfs USB
+    fix and recovery binary.
 
 Usage:
     python3 tools/verify_diag_image.py <vendor_boot.img> [--summary <path>]
@@ -45,6 +47,27 @@ RECOVERY_BINARY = "system/bin/recovery"
 DIAG_BEGIN = b"RMX3834_DIAG_BEGIN"
 DIAG_END = b"RMX3834_DIAG_END"
 LZ4_TIMEOUT_SECONDS = 120
+
+# Run-8 raw misc slots. Accept either hex or decimal source spellings, bounded
+# as whole numeric tokens so partial matches inside larger numbers do not count.
+RUN8_SCRIPT_OFFSETS = (
+    (0x80000, "0x80000 (524288)"),
+    (0xA0000, "0xA0000 (655360)"),
+    (0xC0000, "0xC0000 (786432)"),
+    (0xE0000, "0xE0000 (917504)"),
+)
+RUN8_SCRIPT_KINDS = ("klog", "adbd", "adbd-late")
+RUN8_SCRIPT_REFERENCES = (
+    "logcat",
+    "init.svc.adbd",
+    "/sys/class/udc",
+    "/config/usb_gadget/g1/UDC",
+)
+RUN8_BUGGY_REGEX = "^[^=]*$"
+RUN8_FORBIDDEN_STATE_PATH = "/config/usb_gadget/g1/state"
+_NUMERIC_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(0[xX][0-9A-Fa-f]+|[0-9]+)(?![A-Za-z0-9_])"
+)
 
 
 class VerifyError(Exception):
@@ -354,6 +377,70 @@ def _verify_usb_rc(entry: cpio.CpioEntry) -> None:
         )
 
 
+def _contains_bounded_token(text: str, token: str) -> bool:
+    boundary = r"A-Za-z0-9_.-"
+    pattern = r"(?<![%s])%s(?![%s])" % (boundary, re.escape(token), boundary)
+    return re.search(pattern, text) is not None
+
+
+def _script_numeric_tokens(text: str) -> set:
+    values = set()
+    for match in _NUMERIC_TOKEN_RE.finditer(text):
+        token = match.group(1)
+        if token[:2].lower() == "0x":
+            values.add(int(token, 16))
+        else:
+            values.add(int(token, 10))
+    return values
+
+
+def _verify_script_contract(text: str) -> None:
+    numeric_values = _script_numeric_tokens(text)
+    missing_offsets = [
+        label
+        for value, label in RUN8_SCRIPT_OFFSETS
+        if value not in numeric_values
+    ]
+    if missing_offsets:
+        raise VerifyError(
+            "%s missing run-8 slot offset(s): %s"
+            % (DIAG_SCRIPT, ", ".join(missing_offsets))
+        )
+
+    missing_kinds = [
+        kind
+        for kind in RUN8_SCRIPT_KINDS
+        if not _contains_bounded_token(text, kind)
+    ]
+    if missing_kinds:
+        raise VerifyError(
+            "%s missing run-8 snapshot kind(s): %s"
+            % (DIAG_SCRIPT, ", ".join("'%s'" % kind for kind in missing_kinds))
+        )
+
+    missing_refs = [
+        ref
+        for ref in RUN8_SCRIPT_REFERENCES
+        if not _contains_bounded_token(text, ref)
+    ]
+    if missing_refs:
+        raise VerifyError(
+            "%s missing run-8 diagnostic reference(s): %s"
+            % (DIAG_SCRIPT, ", ".join(repr(ref) for ref in missing_refs))
+        )
+
+    if RUN8_BUGGY_REGEX in text:
+        raise VerifyError(
+            "%s contains forbidden buggy regex %r"
+            % (DIAG_SCRIPT, RUN8_BUGGY_REGEX)
+        )
+    if RUN8_FORBIDDEN_STATE_PATH in text:
+        raise VerifyError(
+            "%s must not read %s (run-8 uses the g1 UDC and /sys/class/udc)"
+            % (DIAG_SCRIPT, RUN8_FORBIDDEN_STATE_PATH)
+        )
+
+
 def _verify_script(entry: cpio.CpioEntry) -> None:
     if not entry.data:
         raise VerifyError("%s is empty" % DIAG_SCRIPT)
@@ -372,6 +459,11 @@ def _verify_script(entry: cpio.CpioEntry) -> None:
         raise VerifyError(
             "%s missing marker(s): %s" % (DIAG_SCRIPT, ", ".join(missing))
         )
+    try:
+        text = entry.data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerifyError("%s is not valid UTF-8 text: %s" % (DIAG_SCRIPT, exc))
+    _verify_script_contract(text)
 
 
 def verify_image(path: str) -> VerificationResult:
@@ -444,6 +536,10 @@ def verify_image(path: str) -> VerificationResult:
         "newc CPIO parsed (%d entries, TRAILER!!! present)" % len(archive.entries),
         "%s regular, mode %04o, size %d bytes, markers RMX3834_DIAG_BEGIN/"
         "RMX3834_DIAG_END present" % (DIAG_SCRIPT, diag_mode, len(script.data)),
+        "%s run-8 contract valid (offsets 0x80000/0xA0000/0xC0000/0xE0000, "
+        "kinds klog/adbd/adbd-late, references logcat, init.svc.adbd, "
+        "/sys/class/udc and /config/usb_gadget/g1/UDC, no buggy regex or "
+        "g1/state)" % DIAG_SCRIPT,
         "%s retains diag service/start/seclabel and configfs USB setup" % COMMON_RC,
         "%s exists with no active legacy /sys/class/android_usb references" % USB_RC,
         "%s regular executable (mode %04o)" % (RECOVERY_BINARY, recovery_mode),
@@ -463,7 +559,7 @@ def verify_image(path: str) -> VerificationResult:
 
 def format_summary(result: VerificationResult) -> str:
     lines = [
-        "PASS: RMX3834 run-7 diagnostic vendor_boot image verified",
+        "PASS: RMX3834 run-8 diagnostic vendor_boot image verified",
         "cmdline: %s" % result.cmdline,
         "recovery fragment: size=%d bytes (offset=%d, type=%d, name=%s, "
         "decompressed=%d bytes)"
@@ -494,7 +590,7 @@ def _write_summary(path: str, text: str) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="verify_diag_image.py",
-        description="Verify the run-7 RMX3834 diagnostic payload in a vendor_boot v4 image.",
+        description="Verify the run-8 RMX3834 diagnostic payload in a vendor_boot v4 image.",
     )
     parser.add_argument("vendor_boot", help="path to vendor_boot.img")
     parser.add_argument(

@@ -7,15 +7,20 @@ T612).
 - Repository: <https://github.com/erm47/android_device_realme_RMX3834>
 - Branch/status: `orangefox` is the repository default branch (initial push
   `bda1959`; the CI build ran on commit `d8112cf`); the `wip` snapshot remains.
-- Build/validation status: **Run-7 build `52072117086` (commit `4afbb04`)
-  completed 2026-12-27T07:58:10Z; the build step succeeded and artifact
-  `OrangeFox-RMX3834-fox_12.1-run-7-1` was uploaded. No OrangeFox-built image
-  has booted on device.** (A repacked stock `vendor_boot` booted recovery on
-  2026-12-27; see [Run-7 diagnostic build](#run-7-diagnostic-build).) The CI
-  verify step failed on a verifier path bug fixed locally (fixed verifier:
-  9/9 pass); run-7 remains phone-untested with hardware logs awaited. Whole
-  built `vendor_boot` images remain diagnostic-only; AVB uses the AOSP test
-  key and bootloader acceptance is unverified.
+- Build/validation status: **Run-8 is prepared but has not been built or
+  tested on RMX3834 hardware yet.** The next manual `build-orangefox.yml`
+  dispatch applies the audited run-8 `minuitwrp/graphics_drm.cpp` patch
+  (`tools/patch_graphics_drm.py`) in CI and ships the expanded diagnostic
+  payload (misc slots `0x80000`–`0xE0000`); see
+  [Run-8 graphics DRM patch and diagnostics](#run-8-graphics-drm-patch-and-diagnostics).
+  Run-7 build `52072117086` (commit `4afbb04`) completed
+  2026-12-27T07:58:10Z and its artifact `OrangeFox-RMX3834-fox_12.1-run-7-1`
+  was uploaded; run-7 was then tested on hardware and reached userspace, but
+  recovery display failed with DRM `-EINVAL` (`-22`) and `adbd` kept
+  restarting (see [Run-7 hardware findings](#run-7-hardware-findings)).
+  (A repacked stock `vendor_boot` booted recovery on 2026-12-27.) Whole built
+  `vendor_boot` images remain diagnostic-only; AVB uses the AOSP test key and
+  bootloader acceptance is unverified.
 
 This tree targets OrangeFox Recovery first and is structured so a future
 crDroid Android 17 full-ROM product can reuse it. Full-ROM work and SUSFS
@@ -634,7 +639,31 @@ artifact ready at `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/`).
   `tests/test_verify_diag_image.py`; the local fixed verifier passes 9/9 with
   summary at
   `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/DIAG_PAYLOAD_VERIFIED.txt`.
-- Run-7 remains **phone-untested**; hardware-test logs are awaited.
+- Run-7 build succeeded and was later tested on RMX3834 hardware; see the
+  findings below.
+
+### Run-7 hardware findings
+
+Run-7 was booted on physical RMX3834 hardware after the stock-repack
+confirmation. Observed results:
+
+- **Userspace is alive.** The OrangeFox-built run-7 image progresses into
+  recovery userspace rather than freezing before init.
+- **Display/DRM fails with `-22` (`-EINVAL`).** `sprd-drm` exposes no
+  `mode_properties` connector property, so upstream `graphics_drm.cpp` keeps
+  the multi-LM default instead of learning a single-LM topology, and its
+  immutable `zpos` plane property rejects the unconditional zpos write with
+  `-EINVAL`. This is the audited basis for the run-8 DRM patch.
+- **USB configfs gadget is bound, but `adbd` keeps restarting.** The configfs
+  gadget `g1` is bound to `musb-hdrc.1.auto`, and `adbd` restarts repeatedly
+  rather than staying up for ADB/sideload. This corrects the earlier
+  assumption that RMX3834 used `musb-hdrc.0.auto`: the stock
+  `sys.usb.controller` property still says `.0.auto`, but the actual UDC seen
+  on run-7 hardware is `.1.auto`, matching gopartner's controller. The rest of
+  gopartner's board rc is still not copied blindly.
+- **`pstore` is empty.** No persistent kernel last-kmsg/ramoops log was
+  available after the run; run-8 adds independent `misc` klog/adbd slots so
+  early dmesg and adbd state are captured without pstore.
 
 **Hardware confirmation (2026-12-27):** Repacked stock `vendor_boot` boots
 recovery on RMX3834. Locally, `unpack_bootimg` -> `mkbootimg` with the
@@ -643,10 +672,56 @@ preserved stock VBMeta/footer reproduced stock `vendor_boot_b` and
 `dda9db71cd20ce3379571a741611806243f3bcba6270ac1f2345a90597880fb6` for b,
 `b8fc5aa9c2d6fccc610c8ccd777154471a32f4ade3255860b6ab24ac785b13c2` for a).
 The local stock repack is byte-identical to stock and the repack tooling is
-cleared; this does **not** prove the freeze root cause. The OrangeFox-built
-`vendor_boot` remains the remaining suspect: run-7 build `52072117086` is
-built and locally verified, but remains phone-untested pending awaited
-hardware-test logs.
+cleared; this does **not** prove the freeze root cause. Run-7 was subsequently
+tested on hardware and reached userspace, with the remaining failures isolated
+to DRM display (`-EINVAL`) and restarting `adbd`; run-8 targets those findings
+and remains diagnostic-only and untested on device.
+
+## Run-8 graphics DRM patch and diagnostics
+
+Run-8 responds to the run-7 hardware findings. It has **not been built or
+tested on RMX3834 hardware yet**.
+
+### Audited `graphics_drm.cpp` patch
+
+- `tools/patch_graphics_drm.py` patches upstream OrangeFox `fox_12.1`
+  `bootable/recovery/minuitwrp/graphics_drm.cpp` in place in CI; it is not a
+  device-tree override, `issue_atomic/` remains empty, and the legacy RMX3760
+  `issue_atomic/graphics_drm.cpp` is not copied or applied.
+- The patch adds `plane_prop_takes()` using `DRM_MODE_PROP_IMMUTABLE`/range
+  flags, skips the `zpos` atomic write when the property is immutable, tracks
+  `has_mode_properties` and sets `number_of_lms = 1` when `sprd-drm` exposes no
+  `mode_properties` connector property, moves the plane-count check after
+  connector discovery, and logs the selected LM count and first plane id.
+- The workflow step `Apply audited RMX3834 run-8 graphics_drm.cpp patch`
+  resolves `tools/patch_graphics_drm.py` from the checked-out device tree,
+  records SHA-256 before/after, runs `python3 "$patch_tool" "$upstream"`,
+  requires the patched markers (`plane_prop_takes`, `DRM_MODE_PROP_IMMUTABLE`,
+  `has_mode_properties`, `number_of_lms = 1`), rejects the old unconditional
+  zpos-add pattern, and writes `artifacts/GRAPHICS_DRM_PATCHED.txt`. It still
+  warns if a legacy `issue_atomic/graphics_drm.cpp` exists, without copying it.
+- The patch tool supports `--check` and is covered by the static validator;
+  the patched display path remains unverified until run-8 boots on hardware.
+
+### Expanded diagnostic payload
+
+- `recovery/root/system/bin/rmx3834-diag.sh` keeps slots `0x20000` (boot) and
+  `0x40000`/`0x60000` (heartbeat ring), and adds:
+  - `0x80000` — `kind=klog` early full dmesg;
+  - `0xA0000` — `kind=adbd` early adbd snapshot (`logcat -d`, adbd process,
+    full/targeted getprop, USB/UDC state);
+  - `0xC0000` — `kind=adbd-late seq=0` (~20 s adbd snapshot);
+  - `0xE0000` — `kind=adbd-late seq=1` (~90 s adbd snapshot).
+- Each slot is bounded to 131072 bytes (128 KiB) and written block-aligned via
+  `dd conv=notrunc,fsync`; stock `misc` data at `0x800`/`0x8000` is untouched.
+- Diagnostics fixes: full `getprop` plus a targeted regex without the stale
+  `^[^=]*$` pattern, adbd process capture, `logcat -d`, targeted dmesg, and
+  `/sys/class/udc` state without the nonexistent
+  `/config/usb_gadget/g1/state` path.
+- CI step `Verify run-8 diagnostic payload in vendor_boot.img` runs
+  `tools/verify_diag_image.py` against the built image and writes
+  `DIAG_PAYLOAD_VERIFIED.txt`. The payload is diagnostic-only and untested on
+  device.
 
 These whole `vendor_boot.img` images remain **diagnostic-only**. Do not flash
 them whole; no flashing commands are provided.
@@ -660,11 +735,14 @@ and again on commit `d8112cf` (run #6), completing all steps (unit tests,
 `py_compile`, `bash -n`, `validate_static.py`). The manual-dispatch
 `build-orangefox.yml` workflow succeeded in run
 [51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
-on commit `d8112cf` (`ubuntu-latest`). No device testing of that OrangeFox
-build has been done. Run-7 build `52072117086` (commit `4afbb04`) completed
+on commit `d8112cf` (`ubuntu-latest`); that run-5 build was not separately
+tested on hardware. Run-7 build `52072117086` (commit `4afbb04`) completed
 `2026-12-27T07:58:10Z` with the build step succeeding and its artifact
 uploaded; its verifier step failed only on the verifier path bug fixed
-locally (see [Run-7 diagnostic build](#run-7-diagnostic-build)).
+locally, and the run-7 artifact was later tested on hardware (see
+[Run-7 diagnostic build](#run-7-diagnostic-build)). Run-8 changes (audited
+graphics DRM patch and expanded diagnostics) are prepared in the workflow and
+device tree but have not been built or tested on device yet.
 
 ### `.github/workflows/validate.yml`
 
@@ -750,8 +828,13 @@ GitHub-hosted label or a self-hosted runner when available).
      (artifact or HTTPS URL), validate it is a regular non-empty file of
      4 KiB–256 MiB with `VNDRBOOT` magic and header version 4, log its
      SHA-256, and export `FOX_REFERENCE_VENDOR_BOOT_IMAGE` only when present.
-   - Keep upstream OrangeFox `minuitwrp/graphics_drm.cpp`; warn only if
-     `issue_atomic/graphics_drm.cpp` exists (never copy it).
+   - Apply the audited RMX3834 run-8 `minuitwrp/graphics_drm.cpp` patch with
+     `tools/patch_graphics_drm.py`: resolve the tool from the workspace or
+     checked-out device tree, log SHA-256 before/after, require
+     `plane_prop_takes`, `DRM_MODE_PROP_IMMUTABLE`, `has_mode_properties` and
+     `number_of_lms = 1`, reject the old unconditional zpos-add pattern, write
+     `artifacts/GRAPHICS_DRM_PATCHED.txt`, and warn only if legacy
+     `issue_atomic/graphics_drm.cpp` exists (never copy or apply it).
    - Prepare build stubs and locate `magiskboot`: create empty
      `vendor/twrp/build/envsetup.sh` if missing; create a non-empty stub
      `frameworks/base/services/core/xsd/vts/Android.mk` if missing/empty
@@ -786,6 +869,9 @@ GitHub-hosted label or a self-hosted runner when available).
        `REFERENCE_MERGE_VERIFIED.txt`.
      - Stock PLATFORM-only references leave PLATFORM at 4 bytes and therefore
        fail closed with `DO_NOT_FLASH_WHOLE.txt`.
+   - Verify the run-8 diagnostic payload in the built `vendor_boot.img` with
+     `tools/verify_diag_image.py` (workspace or checked-out tree fallback) and
+     write `DIAG_PAYLOAD_VERIFIED.txt`.
    - Inspect built `vendor_boot.img` and `OrangeFox*.img` with `unpack_bootimg`
      and `avbtool info_image` when available; list ZIP contents if present.
    - Write `vendor_boot_header_summary.txt` with parsed header/fragment info
@@ -849,11 +935,17 @@ artifact.
 ### Graphics DRM decision
 
 `issue_atomic/` is intentionally empty and **no `issue_atomic/graphics_drm.cpp`
-is present or supported**. The workflow keeps upstream OrangeFox
-`fox_12.1` `bootable/recovery/minuitwrp/graphics_drm.cpp` as-is (atomic DRM;
-30,094 bytes, SHA-256
-`41aba0485d2ac547bc136e756017dcddcd47b5741340d592120dd0d7b5baabd3`)
-and only logs a warning if a legacy `issue_atomic/graphics_drm.cpp` appears.
+is present or supported**. Since the run-7 hardware findings, the workflow no
+longer keeps upstream `bootable/recovery/minuitwrp/graphics_drm.cpp` unpatched:
+it applies the audited run-8 fix with `tools/patch_graphics_drm.py` against
+the synced upstream file (see
+[Run-8 graphics DRM patch and diagnostics](#run-8-graphics-drm-patch-and-diagnostics)).
+The patch targets the RMX3834 `sprd-drm` findings: no `mode_properties`
+connector property (set `number_of_lms = 1` when absent), immutable `zpos`
+rejected with `-EINVAL` (skip immutable plane properties via
+`plane_prop_takes()`), plus a later plane-count check and first-plane logging.
+`issue_atomic/graphics_drm.cpp` is still rejected and not copied; the workflow
+only warns if one exists.
 
 The RMX3760 reference file is an older non-atomic DRM implementation (444
 lines, 15,592 bytes, SHA-256
@@ -864,21 +956,20 @@ with audited error-path defects (NULL dereference in
 buffer in `drm_exit`, surface mismatch in `drm_blank`) and no RMX3834
 validation. It is not resurrected. See
 [`recovery/OVERLAY_AUDIT.md`](recovery/OVERLAY_AUDIT.md) section 6 for the
-full audit. On first hardware boot, check whether the log reports
-`Using drm graphics.` or falls back to `Using fbdev graphics.`; if DRM needs
-fixing on `sprd-drm`, develop a targeted fix against the upstream file with
-on-device evidence.
+original audit. Hardware confirmation of the run-8 DRM patch is still
+pending.
 
 ## Local verification commands
 
-Run from the device tree root. On the maintainer host the unit tests report
-**36 tests OK (2 skipped)** and `validate_static.py` reports **61 passed,
-0 failed, 1 warning** (the warning is the intentionally optional absent
-`issue_atomic/graphics_drm.cpp`). The fixed run-7 verifier passes 9/9.
+Run from the device tree root. On the maintainer host (without the `lz4` CLI
+or `g++`) the unit tests report **55 tests OK (22 skipped)** and
+`validate_static.py` reports **78 passed, 0 failed, 1 warning** (the warning
+is the intentionally optional absent `issue_atomic/graphics_drm.cpp`). The
+recorded run-7 local verifier fix passed 9/9.
 
 ```bash
-# Unit tests (36 tests; stock-fixture tests skip automatically off the
-# maintainer workstation)
+# Unit tests (55 tests; LZ4-image, compiler-stub and stock-fixture tests
+# skip automatically where unavailable/off the maintainer workstation)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v
 
 # Byte-compile all Python files
@@ -902,27 +993,39 @@ caps, malformed frames), safe CPIO extraction (path traversal, absolute paths,
 symlink escapes, pre-existing destination symlinks, duplicates, CRC/raw
 formats, modes/mtimes/hardlinks), property merging, protected-file and
 repeated-run idempotency behavior of `prepare_recovery.py`, the shell wrapper,
-and stock-fixture checks when the fixture is available.
+the run-8 `graphics_drm.cpp` patcher and its atomic/refusal behavior, the
+run-8 diagnostic verifier contract, and stock-fixture checks when the fixture
+is available.
 
 No local AOSP build was run on the maintainer host. On GitHub Actions,
 `validate.yml` succeeded (run 51718033505 and run #6 on commit `d8112cf`) and
 the manual-dispatch `build-orangefox.yml` succeeded in run 51742999219 on
-commit `d8112cf`; no device testing of the OrangeFox-built images has been
-done. Local tools available
-during preparation included `python3`, `unpack_bootimg`, `mkbootimg`,
-`avbtool`, `bash`, `jq`, `perl` and `yq`; `make`, `gcc`, `mkbootfs`,
-`mkfs.erofs` and the `lz4` CLI were not on `PATH`. No files were downloaded.
+commit `d8112cf`. Run-7 was later tested on physical RMX3834 hardware (see
+[Run-7 hardware findings](#run-7-hardware-findings)); the run-8 build and its
+DRM patch/diagnostic payload have not been built or tested on device. Local
+tools available during preparation included `python3`, `unpack_bootimg`,
+`mkbootimg`, `avbtool`, `bash`, `jq`, `perl` and `yq`; `make`, `gcc`,
+`mkbootfs`, `mkfs.erofs` and the `lz4` CLI were not on `PATH`. No files were
+downloaded.
 
 ## Device-pending verification
 
-The completed CI build has **not** been booted or tested on physical RMX3834
-hardware. The following remain unverified and must be checked on first
-boot/debug before treating images as working:
+Run-7 was booted on physical RMX3834 hardware and reached userspace, but
+display DRM failed with `-EINVAL` (`-22`) and `adbd` kept restarting (see
+[Run-7 hardware findings](#run-7-hardware-findings)). The run-8 build with the
+audited DRM patch and expanded diagnostic payload has **not** been built or
+tested on hardware yet. The following remain unverified and must be checked on
+first boot/debug before treating images as working:
 
 - **Display geometry/density:** expected 720x1600 panel, `portrait_hdpi`
   theme, stock density 320 (`TARGET_SCREEN_DENSITY := 320`); `OF_SCREEN_W/H`,
   status bar, indent, clock, notch/navbar values are consistent with stock
   panel/DTBO data but unconfirmed on hardware.
+- **Display/DRM:** run-7 hardware logs showed the DRM atomic path failing with
+  `-22` (`-EINVAL`) because `sprd-drm` has no `mode_properties` connector
+  property and rejects immutable `zpos` writes. Run-8 applies the audited
+  `graphics_drm.cpp` patch; actual recovery display output, brightness, touch
+  and fallback behavior remain unverified on hardware.
 - **Brightness:** candidate path
   `/sys/class/backlight/sprd_backlight/brightness`, max 4095, default 1024.
   Stock DTBO index 0 has `oled-backlight` nodes with `sprd,max-level = <0xfff>`
@@ -935,12 +1038,14 @@ boot/debug before treating images as working:
   `chipone-tddi`, `himax_mmi`, `focaltech,fts` and `jadard,jdcommon`; actual
   touch controller, `/dev/input/event*` enumeration/permissions and
   `TW_INPUT_BLACKLIST := "hbtp_vm"` behavior need hardware verification.
-- **USB/OTG:** stock USB properties and controller are in `system.prop`
-  (`musb-hdrc.0.auto`, VID `18D1`, adb PID `D001`, fastboot PID `4EE0`). The
-  stock Unisoc configfs gadget setup in `init.recovery.common.rc` was removed
-  because OrangeFox owns USB setup with `sys.usb.configfs 0` and
-  `init.recovery.usb.rc`; actual adb/sideload/fastbootd/OTG behavior is
-  unverified.
+- **USB/OTG:** stock USB properties in `system.prop` list controller
+  `musb-hdrc.0.auto`, VID `18D1`, adb PID `D001`, fastboot PID `4EE0`, but
+  run-7 hardware showed the configfs gadget `g1` bound to
+  `musb-hdrc.1.auto` while `adbd` kept restarting (correcting the earlier
+  controller assumption; gopartner's `.1.auto` matches the actual UDC). The
+  configfs gadget setup in `init.recovery.common.rc` is active; actual
+  adb/sideload/fastbootd/OTG stability and enumeration remain unverified and
+  are targeted by the run-8 adbd/klog diagnostic slots.
 - **KeyMint 2.0 / Gatekeeper / Trusty / `tee_rpc`:** the 4 services, libraries,
   rc files and VINTF manifests are overlaid and boot classes are started, but
   HAL startup is unverified. Stock uses AIDL KeyMint 2.0

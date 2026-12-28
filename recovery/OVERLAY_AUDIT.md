@@ -1388,3 +1388,185 @@ paths, not the device toybox/mksh runtime or real block device flush
 semantics. The run-6/run-7 freeze cause remains unproven; these diagnostics
 only provide bounded post-freeze evidence in `misc` if the service starts
 before a hang.
+
+## 13. Run-8 diagnostics fixes and expanded misc slot contract
+
+Run-8 replaces the run-7 diagnostic script after run-7 findings showed the
+payload needed stronger signal capture and dedicated early-evidence slots.
+No USB, adbd, fastbootd, mount, property, display or other overlay behavior
+is changed; the init service invocation and configfs gadget setup are
+preserved. Run-8 is **not built, flashed or hardware-validated**; no root
+cause or hardware success is claimed.
+
+### 13.1 Run-7 findings addressed
+
+- Run-7 `show_props` used an overbroad non-assignment fallback pattern that
+  matched every bracketed `[key]: [value]` getprop line and filled its cap
+  before `sys.*` / `init.svc.*` entries were reached.
+- Run-7 boot `ps -A` was capped at 4,096 bytes and cut off after only the
+  first few PIDs.
+- Run-7 captured no `logcat` buffers at all.
+- Run-7 targeted dmesg grep + tail missed early adbd start/exit lines and
+  was flooded by own-command `getprop` audit lines, `musb` idle messages and
+  `keystore2` init chatter.
+- Run-7 boot snapshot commands were slow: snapshot start ~5.79 s and dmesg
+  capture ~9.27 s, partly from the broad configfs directory walk.
+- Run-7 read a nonexistent gadget-root `state` attribute instead of the
+  per-UDC `/sys/class/udc/*/state` files.
+- Run-7 used three slots, so later heartbeats overwrote earlier evidence.
+
+### 13.2 Run-8 files changed
+
+- Rewrote `recovery/root/system/bin/rmx3834-diag.sh` (mode `0755`, 453
+  lines, 12,799 B, SHA-256
+  `330245f72cc053decd00bed72a293c0df0992a08768de053cece373a4c9bd652`);
+  shebang remains `#!/system/bin/sh`, POSIX/mksh-compatible, no temp files.
+- Updated only the descriptive comment in
+  `recovery/root/init.recovery.common.rc` (163 lines, 6,310 B, SHA-256
+  `790d1af10f525235cf084c637a8e826b29b8ceebd9ca4adb849f9f6de2c2ab57`);
+  `service rmx3834-diag` (`u:r:recovery:s0`, `root`, `root system`,
+  `disabled`, `oneshot`) and `start rmx3834-diag` in `on init` are
+  unchanged, and all configfs gadget commands are preserved.
+- Overlay inventory remains 37 files / 2,569,215 B.
+
+### 13.3 Run-8 misc slot layout and write order
+
+Raw `misc` is 1 MiB (`0x100000`). Stock data at `0x800` and `0x8000` is
+never touched and no write targets anything below `0x20000`. All seven
+slots are 128 KiB (`0x20000`), 4 KiB aligned, written by streaming each
+snapshot through `head -c 131072` into
+`dd of=$MISC bs=4096 seek=offset/4096 conv=notrunc,fsync`.
+
+| Slot | Offset (hex / dec) | `seek` | Kind / seq | Purpose |
+| --- | --- | --- | --- | --- |
+| 0 | `0x20000` / 131072 | 32 | `boot` seq 0 | Fixed boot snapshot, written once |
+| 1 | `0x40000` / 262144 | 64 | `heartbeat` odd seq 1,3,5,7,9,11 | Heartbeat ring |
+| 2 | `0x60000` / 393216 | 96 | `heartbeat` even seq 2,4,6,8,10,12 | Heartbeat ring |
+| 3 | `0x80000` / 524288 | 128 | `klog` seq 0 | Earliest dmesg, written first |
+| 4 | `0xA0000` / 655360 | 160 | `adbd` seq 0 | Early persistent adbd snapshot |
+| 5 | `0xC0000` / 786432 | 192 | `adbd-late` seq 0 | Second adbd snapshot after hb6 (~20 s) |
+| 6 | `0xE0000` / 917504 | 224 | `adbd-late` seq 1 | Third adbd snapshot after hb10 (~90 s) |
+
+Order after `wait_misc` succeeds (with the same ordered device discovery,
+~15 s retry, as run-7): write slot 3 `klog` 0, then slot 4 `adbd` 0, then
+slot 0 `boot` 0, then heartbeats with sleeps `1,2,2,5,5,5,10,15,15,30,30,60`
+(after each sleep: hb1 at ~1 s through hb12 at ~180 s). Slot 5
+`adbd-late` 0 is written immediately after hb6, and slot 6 `adbd-late` 1
+immediately after hb10. Dedicated slots preserve early klog/adbd and boot
+evidence while heartbeats cycle slots 1/2.
+
+### 13.4 Snapshot framing, content and caps
+
+Every snapshot starts with
+`RMX3834_DIAG_BEGIN kind=<kind> seq=<seq> uptime=<u>` and ends with
+`RMX3834_DIAG_END kind=<kind> seq=<seq> uptime=<u>`, plus header fields
+`kind`, `seq`, `uptime`, `date` and `boot_id`. All snapshots are hard-piped
+through `head -c 131072` before `dd`, and per-section emit caps sum below
+131072 so the end marker always fits.
+
+- **`klog` (slot 3):** header + label + `dmesg 2>&1 | head -c 120000`
+  (oldest 120,000 bytes) + end marker, total hard cap 120,400 B section
+  limit (~120.8 KiB worst case including framing, <131072).
+- **`adbd` / `adbd-late` (slots 4/5/6):**
+  - Targeted dmesg grep runs **first** in the snapshot, covering `adbd`,
+    `ffs`, `functionfs`, `musb`, `gadget`, `udc`, `configfs`,
+    `/dev/usb-ffs`, `init: ` service lines, AVC denials related to
+    `adbd|usb|ffs|functionfs|configfs`, and fault markers, followed by
+    `tail -c 16384`. It excludes `sm_work: idle state`,
+    `waiting musb udc start`, `keystore2`, and own-command comms
+    `getprop/find/cat/ls/ps/dmesg/logcat/sh`, preserving init service
+    `adbd` start/exit lines.
+  - `logcat`: guarded by `command -v logcat`; runs
+    `timeout 5 logcat -d -v threadtime 2>&1 | head -c 32768` and
+    `timeout 5 logcat -d -b crash -v threadtime 2>&1 | head -c 8192`.
+  - Getprops: full unfiltered `getprop | head -c 32768`, plus targeted
+    cap 8192 using `^\[(sys\.usb\.|service\.adb\.|ro\.adb\.|ro\.debuggable|ro\.bootmode|persist\.sys\.usb\.|init\.svc|ro\.boot\.slot_suffix|ro\.hardware|ro\.serialno|ro\.build\.fingerprint)` matching
+    `[key]: [value]` output.
+  - adbd process block: reads `init.svc.adbd` and
+    `init.svc_debug_pid.adbd`, extracts a numeric pid, and if
+    `/proc/$pid` exists prints status (2048 B), comm (128 B), wchan
+    (64 B), NUL-to-space cmdline (256 B), and `ls -l /proc/$pid/fd`
+    (4096 B); otherwise it clearly prints missing/dead pid.
+  - `ps -A` cap 8192.
+  - Fast USB block: `ls -l /sys/class/udc`; for each UDC prints
+    `state`, `function`, `current_speed`; prints
+    `/config/usb_gadget/g1/UDC`; `ls -l` of
+    `/config/usb_gadget/g1`, `functions`, and `configs/b.1` (showing the
+    `f1` symlink); `ls -l /dev/usb-ffs{,/adb,/fastboot}`; and legacy
+    `/sys/class/android_usb/android0/state` only if present. It does not
+    read the nonexistent gadget-root state or run a broad configfs find.
+  - Emit caps total 119,584 B (dmesg 16,512; logcat 41,100; full getprop
+    32,900; targeted getprop 8,300; adbd proc 7,200; ps 8,240; USB
+    5,632) plus ~0.4 KiB framing, safely <131,072 so END fits. The
+    explicitly required individual caps alone sum to 112,640 B, so a
+    strict 110,000 B worst-case sum is not possible while honoring all
+    of them; normal simulation measured ~94 KiB and an all-caps stress
+    simulation 118,464 B, both with END present and under 131,072.
+- **`boot` (slot 0):** keeps proc, props, mounts, ps, modules, nodes, USB,
+  dmesg tail and targeted grep; targeted getprop uses the fixed regex with
+  cap 8192; ps cap 8192; fast USB block without gadget-root state/find;
+  quiet targeted dmesg grep cap 6144; dmesg tail cap 65536; mounts 4096.
+  Emit caps total 117,292 B; worst-case with framing is ~117.7 KiB
+  (<118,000 B and <131,072).
+- **`heartbeat` (slots 1/2):** proc 1536, fixed targeted getprop 1024,
+  mounts 448, `ps -A` 1024, modules 512, nodes 448, fast USB 2560,
+  filtered dmesg tail 16464, filtered targeted dmesg grep 1088,
+  `/tmp/recovery.log` tail 16480; emit caps total 41,712 B plus framing
+  (<42.2 KiB, <131,072).
+
+### 13.5 Run-8 verification performed
+
+- `bash -n` and `bash --posix -n`: PASS; non-executable stale literals
+  checked absent (`NO_BAD_FALLBACK`, `NO_G1_STATE`), and no broad configfs
+  `find` command exists in the script.
+- Private regular-file simulation under `/tmp/rmx3834/rmx3834-run8-sim`
+  (fake 1 MiB misc with stock sentinels at `0x800`/`0x8000`, redirected
+  paths, stubbed outputs, real host `dd` writing only to the temp file):
+  - 17 writes, all with `bs=4096`, exact `conv=notrunc,fsync` and seeks
+    `32/64/96/128/160/192/224`; order was klog, adbd, boot, hb1..hb6,
+    adbd-late0, hb7..hb10, adbd-late1, hb11..hb12; sleeps matched
+    `1,2,2,5,5,5,10,15,15,30,30,60`; zero `find` calls.
+  - Every snapshot <=131072 B with matching BEGIN/END kind/seq/uptime;
+    normal sizes: klog 76,491 B, boot 95,187 B, adbd ~94,276 B, late
+    adbd ~94,291 B, heartbeats 38,745 B. Stock sentinels and all bytes
+    below `0x20000` were byte-identical after the run.
+  - Targeted dmesg ordering/filtering verified: early adbd init start/exit
+    and AVC lines retained; own `getprop`/`cat`/`ls` comms, musb idle
+    smoke, keystore2 noise excluded; adbd proc pid 4242 status/wchan/
+    cmdline/fd present; full getprop includes noisy entries while targeted
+    getprop excludes them; ps includes PIDs beyond the first few;
+    logcat timeout calls were exactly `timeout 5 logcat -d -v threadtime`
+    and `timeout 5 logcat -d -b crash -v threadtime` (6 total) with
+    main/crash buffers bounded; USB block shows per-UDC state/function/
+    current_speed, `UDC`, `f1` symlink, `/dev/usb-ffs` and legacy state,
+    with no gadget-root state label.
+  - All-caps stress simulation (hundreds of config/getprop/ps/proc/fd/
+    dmesg entries): klog 120,243 B, boot 111,526 B, adbd 118,464 B,
+    heartbeat 40,947 B; all END markers present; max write 120,243 B
+    (<131072); stock and below-`0x20000` bytes unchanged.
+  - Fallback `PARTNAME=misc` discovery via
+    `/sys/class/block/mmcblk0p5/uevent` selected
+    `/dev/block/mmcblk0p5` and completed all 17 writes.
+  - Missing-`logcat` guard test: no timeout/invocation occurred and each
+    adbd snapshot printed `logcat unavailable` twice; END markers intact.
+- Static validator:
+  `PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py`
+  -> `76 passed, 1 failed, 1 warning`. All run-8 script/rc checks passed;
+  the sole failure is outside owned files:
+  `tools/verify_diag_image.py` still contains stale run-7 wording
+  (validator check at `tools` scope; not modified here).
+- Ramdisk tests:
+  `PYTHONDONTWRITEBYTECODE=1 RMX3834_TEST_TMPDIR=/tmp/rmx3834/rmx3834-test-tmp python3 tests/test_ramdisk_tools.py`
+  -> `Ran 19 tests in 4.323s` / `OK (skipped=2)`.
+
+### 13.6 Open limitations and deviations
+
+No hardware, build, flash or real block-device write was performed; the
+local simulation used host shell/coreutils and stubbed outputs, not the
+device toybox/mksh runtime or flash durability. As noted in 13.4, the
+adbd worst-case cap sum is ~120 KiB rather than a strict 110,000 B because
+the mandated section caps alone total 112,640 B; actual measured outputs
+were ~94 KiB normal and 118,464 B under synthetic all-caps stress, all
+below the 131,072 B hard bound with END intact. The static validator's
+one failure is the out-of-scope `tools/verify_diag_image.py` stale wording.
+Run-7/run-8 hardware behavior and the freeze root cause remain unproven.

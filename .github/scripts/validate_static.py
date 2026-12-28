@@ -739,7 +739,7 @@ def check_build_config(
         else:
             report.fail(
                 "BOARD_KERNEL_CMDLINE must be exactly "
-                "'console=ttyS1,115200n8 ignore_loglevel' (run-7 diagnostic "
+                "'console=ttyS1,115200n8 ignore_loglevel' (run-8 diagnostic "
                 "console/pstore logging via ignore_loglevel; must not rely on "
                 "loglevel=7 and must not append bootconfig manually); found %s"
                 % describe_values(cmdline_entries)
@@ -1380,13 +1380,22 @@ def check_init_rc(root: Path, report: Report) -> None:
         )
 
 
-def check_run7_diag_wiring(root: Path, report: Report) -> None:
-    """Validate run-7 diagnostic script, init rc wiring and CI invocation."""
+def _has_slot_offset(text: str, hex_digits: str, decimal: str) -> bool:
+    hex_digits = hex_digits.lstrip("0") or "0"
+    patterns = (
+        r"(?<![0-9A-Za-z_])0[xX]0*%s(?![0-9A-Za-z_])" % hex_digits,
+        r"(?<![0-9A-Za-z_])%s(?![0-9A-Za-z_])" % decimal,
+    )
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
+
+
+def check_run8_diag_wiring(root: Path, report: Report) -> None:
+    """Validate run-8 diagnostic script, init rc wiring and CI invocation."""
     overlay = root / "recovery" / "root"
     diag_script = overlay / "system" / "bin" / "rmx3834-diag.sh"
     if not diag_script.is_file():
         report.fail(
-            "run-7 diagnostic script missing: "
+            "run-8 diagnostic script missing: "
             "recovery/root/system/bin/rmx3834-diag.sh"
         )
     else:
@@ -1429,6 +1438,92 @@ def check_run7_diag_wiring(root: Path, report: Report) -> None:
                 report.ok(
                     "recovery/root/system/bin/rmx3834-diag.sh contains "
                     "RMX3834_DIAG_BEGIN and RMX3834_DIAG_END"
+                )
+
+            code_text = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in script_text.splitlines()
+            )
+            slot_checks = (
+                ("0x20000", "20000", "131072"),
+                ("0x40000", "40000", "262144"),
+                ("0x60000", "60000", "393216"),
+                ("0x80000", "80000", "524288"),
+                ("0xA0000", "a0000", "655360"),
+                ("0xC0000", "c0000", "786432"),
+                ("0xE0000", "e0000", "917504"),
+            )
+            missing_slots = [
+                label
+                for label, hex_digits, decimal in slot_checks
+                if not _has_slot_offset(code_text, hex_digits, decimal)
+            ]
+            if missing_slots:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh missing run-8 "
+                    "misc slot offset constant(s) (hex or decimal): %s"
+                    % ", ".join(missing_slots)
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh defines misc slot "
+                    "offsets 0x20000/0x40000/0x60000/0x80000/0xA0000/0xC0000/0xE0000 "
+                    "(hex or decimal constants)"
+                )
+
+            required_tokens = (
+                (
+                    "kind klog",
+                    r"(?<![A-Za-z0-9_.-])klog(?![A-Za-z0-9_-])",
+                ),
+                (
+                    "kind adbd",
+                    r"(?<![A-Za-z0-9_.-])adbd(?![A-Za-z0-9_-])",
+                ),
+                (
+                    "kind adbd-late",
+                    r"(?<![A-Za-z0-9_.-])adbd-late(?![A-Za-z0-9_-])",
+                ),
+                ("logcat", r"\blogcat\b"),
+                ("init.svc.adbd", r"init\.svc\.adbd"),
+                ("/sys/class/udc", r"/sys/class/udc"),
+            )
+            missing_tokens = [
+                label
+                for label, pattern in required_tokens
+                if re.search(pattern, code_text) is None
+            ]
+            if missing_tokens:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh missing run-8 "
+                    "diagnostic token(s): %s" % ", ".join(missing_tokens)
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh includes kinds "
+                    "klog/adbd/adbd-late, logcat, init.svc.adbd and /sys/class/udc"
+                )
+
+            if "^[^=]*$" in code_text:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh still contains "
+                    "the stale getprop regex ^[^=]*$"
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh does not contain "
+                    "the stale getprop regex ^[^=]*$"
+                )
+
+            if "/config/usb_gadget/g1/state" in code_text:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh still reads "
+                    "nonexistent /config/usb_gadget/g1/state"
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh does not reference "
+                    "/config/usb_gadget/g1/state"
                 )
 
         try:
@@ -1564,12 +1659,23 @@ def check_run7_diag_wiring(root: Path, report: Report) -> None:
         else:
             report.fail(
                 "build-orangefox.yml must invoke tools/verify_diag_image.py "
-                "for run-7 diagnostic payload verification"
+                "for run-8 diagnostic payload verification"
+            )
+        if "run-7" in text.lower():
+            report.fail("build-orangefox.yml still contains stale run-7 wording")
+        else:
+            report.ok("build-orangefox.yml has no stale run-7 wording")
+        if "Verify run-8 diagnostic payload in vendor_boot.img" in text:
+            report.ok("build-orangefox.yml names the run-8 diagnostic verification step")
+        else:
+            report.fail(
+                "build-orangefox.yml step must be named "
+                "'Verify run-8 diagnostic payload in vendor_boot.img'"
             )
 
     verify_tool = root / "tools" / "verify_diag_image.py"
     if not verify_tool.is_file():
-        report.fail("run-7 diagnostic verifier missing: tools/verify_diag_image.py")
+        report.fail("run-8 diagnostic verifier missing: tools/verify_diag_image.py")
     else:
         verify_text = read_text_safe(verify_tool)
         if verify_text is None:
@@ -1585,6 +1691,149 @@ def check_run7_diag_wiring(root: Path, report: Report) -> None:
                 report.ok(
                     "tools/verify_diag_image.py is present and parses as Python"
                 )
+            if (
+                "Verify the run-7" in verify_text
+                or "RMX3834 run-7 diagnostic" in verify_text
+            ):
+                report.fail("tools/verify_diag_image.py still contains stale run-7 wording")
+            else:
+                report.ok("tools/verify_diag_image.py has no stale run-7 wording")
+            if "run-8" in verify_text.lower():
+                report.ok("tools/verify_diag_image.py uses run-8 diagnostic wording")
+            else:
+                report.fail("tools/verify_diag_image.py must use run-8 diagnostic wording")
+
+
+def check_graphics_drm_patch(root: Path, report: Report) -> None:
+    """Validate the audited run-8 graphics_drm.cpp patch tool and CI wiring."""
+    patch_tool = root / "tools" / "patch_graphics_drm.py"
+    if not patch_tool.is_file():
+        report.fail("graphics DRM patch tool missing: tools/patch_graphics_drm.py")
+    else:
+        patch_text = read_text_safe(patch_tool)
+        if patch_text is None:
+            report.fail("tools/patch_graphics_drm.py is unreadable or binary")
+        else:
+            try:
+                compile(patch_text, str(patch_tool), "exec")
+            except SyntaxError as exc:
+                report.fail(
+                    "tools/patch_graphics_drm.py has a Python syntax error: %s" % exc
+                )
+            else:
+                report.ok(
+                    "tools/patch_graphics_drm.py is present and parses as Python"
+                )
+
+    workflow = root / ".github" / "workflows" / "build-orangefox.yml"
+    text = read_text_safe(workflow)
+    if text is None:
+        report.fail(".github/workflows/build-orangefox.yml is missing or unreadable")
+        return
+    active = "\n".join(
+        strip_line_comment(raw, False) for raw in text.splitlines()
+    )
+    if (
+        "tools/patch_graphics_drm.py" in active
+        and 'python3 "$patch_tool" "$upstream"' in active
+    ):
+        report.ok(
+            "build-orangefox.yml resolves and invokes "
+            "tools/patch_graphics_drm.py on graphics_drm.cpp"
+        )
+    else:
+        report.fail(
+            "build-orangefox.yml must resolve tools/patch_graphics_drm.py "
+            "(workspace or checked-out device tree) and run "
+            'python3 "$patch_tool" "$upstream"'
+        )
+
+    markers = (
+        "plane_prop_takes",
+        "DRM_MODE_PROP_IMMUTABLE",
+        "has_mode_properties",
+        "number_of_lms = 1",
+    )
+    missing_markers = [marker for marker in markers if marker not in active]
+    if missing_markers:
+        report.fail(
+            "build-orangefox.yml does not verify patched graphics_drm.cpp "
+            "marker(s): %s" % ", ".join(missing_markers)
+        )
+    else:
+        report.ok(
+            "build-orangefox.yml verifies patched graphics_drm.cpp markers "
+            "plane_prop_takes, DRM_MODE_PROP_IMMUTABLE, has_mode_properties "
+            "and number_of_lms = 1"
+        )
+
+    if (
+        "old unconditional zpos add" in active
+        and 'if "plane_prop_takes" not in prefix:' in active
+        and "sys.exit(0)" in active
+        and "sys.exit(1)" in active
+    ):
+        report.ok("build-orangefox.yml rejects the old unconditional zpos add pattern")
+    else:
+        report.fail(
+            "build-orangefox.yml must reject the old unconditional zpos add pattern"
+        )
+
+    if "GRAPHICS_DRM_PATCHED.txt" in active:
+        report.ok("build-orangefox.yml writes artifacts/GRAPHICS_DRM_PATCHED.txt")
+    else:
+        report.fail(
+            "build-orangefox.yml must write artifacts/GRAPHICS_DRM_PATCHED.txt "
+            "with before/after hashes and marker lines"
+        )
+
+    if "Keep upstream OrangeFox graphics_drm.cpp" in text:
+        report.fail(
+            "build-orangefox.yml still contains stale step "
+            "'Keep upstream OrangeFox graphics_drm.cpp'"
+        )
+    else:
+        report.ok(
+            "build-orangefox.yml stale 'Keep upstream OrangeFox "
+            "graphics_drm.cpp' step is gone"
+        )
+
+    if re.search(r"upstream.{0,200}?used\s+as-is", text, re.IGNORECASE | re.DOTALL):
+        report.fail(
+            "build-orangefox.yml still says upstream graphics_drm.cpp is used as-is"
+        )
+    else:
+        report.ok(
+            "build-orangefox.yml stale 'upstream ... used as-is' note is gone"
+        )
+
+    legacy_copy_lines = [
+        line
+        for line in active.splitlines()
+        if "issue_atomic" in line
+        and re.search(r"\b(?:cp|mv|install|rsync|ln)\b", line)
+    ]
+    if legacy_copy_lines:
+        report.fail(
+            "build-orangefox.yml must not invoke a legacy "
+            "issue_atomic/graphics_drm.cpp copy: %s"
+            % legacy_copy_lines[0].strip()
+        )
+    else:
+        report.ok(
+            "build-orangefox.yml does not invoke a legacy "
+            "issue_atomic/graphics_drm.cpp copy"
+        )
+
+    if re.search(r"::warning::[^\n]*issue_atomic/graphics_drm\.cpp", active):
+        report.ok(
+            "build-orangefox.yml warns if legacy issue_atomic/graphics_drm.cpp exists"
+        )
+    else:
+        report.fail(
+            "build-orangefox.yml must warn if legacy "
+            "issue_atomic/graphics_drm.cpp exists without copying it"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1621,7 +1870,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_fstab_and_flags(root, report)
     check_xml_json(root, report)
     check_init_rc(root, report)
-    check_run7_diag_wiring(root, report)
+    check_run8_diag_wiring(root, report)
+    check_graphics_drm_patch(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

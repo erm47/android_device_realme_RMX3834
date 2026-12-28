@@ -29,12 +29,56 @@ LZ4 = shutil.which("lz4")
 HAVE_LZ4 = LZ4 is not None
 
 DEFAULT_CMDLINE = "console=ttyS1,115200n8 ignore_loglevel bootconfig bootconfig"
-DIAG_SCRIPT_DATA = (
-    b"#!/system/bin/sh\n"
-    b"# RMX3834_DIAG_BEGIN\n"
-    b"echo diagnostic\n"
-    b"# RMX3834_DIAG_END\n"
+RUN8_KINDS = ("klog", "adbd", "adbd-late")
+RUN8_REFERENCES = (
+    "logcat",
+    "init.svc.adbd",
+    "/sys/class/udc",
+    "/config/usb_gadget/g1/UDC",
 )
+
+
+def run8_script_text(
+    *,
+    offsets=("0x80000", "0xA0000", "0xC0000", "0xE0000"),
+    include_kinds=RUN8_KINDS,
+    include_refs=RUN8_REFERENCES,
+    extra: str = "",
+) -> str:
+    lines = ["#!/system/bin/sh", "# RMX3834_DIAG_BEGIN"]
+    offset_names = (
+        "OFFSET_KLOG",
+        "OFFSET_ADBD",
+        "OFFSET_ADBD_LATE0",
+        "OFFSET_ADBD_LATE1",
+    )
+    for name, value in zip(offset_names, offsets):
+        if value is not None:
+            lines.append("%s=%s" % (name, value))
+    kind_lines = {
+        "klog": 'write_snapshot klog 0 "$OFFSET_KLOG"',
+        "adbd": 'write_snapshot adbd 0 "$OFFSET_ADBD"',
+        "adbd-late": 'write_snapshot adbd-late 0 "$OFFSET_ADBD_LATE0"',
+    }
+    for kind in RUN8_KINDS:
+        if kind in include_kinds:
+            lines.append(kind_lines[kind])
+    ref_lines = {
+        "logcat": "command -v logcat >/dev/null 2>&1",
+        "init.svc.adbd": "getprop init.svc.adbd",
+        "/sys/class/udc": "ls -l /sys/class/udc",
+        "/config/usb_gadget/g1/UDC": "cat /config/usb_gadget/g1/UDC",
+    }
+    for ref in RUN8_REFERENCES:
+        if ref in include_refs:
+            lines.append(ref_lines[ref])
+    if extra:
+        lines.append(extra)
+    lines.extend(["# RMX3834_DIAG_END", ""])
+    return "\n".join(lines)
+
+
+DIAG_SCRIPT_DATA = run8_script_text().encode("utf-8")
 COMMON_RC_TEXT = """# synthetic recovery rc
 on init
     mount configfs none /config
@@ -342,7 +386,12 @@ class VerifyDiagImageTests(unittest.TestCase):
         summary_path = os.path.join(self.tmp, "nested", "out", "summary.txt")
         result = self.run_verify(path, summary_path=summary_path)
         self.assertEqual(result.returncode, 0, msg=result.stdout + result.stderr)
-        self.assertTrue(result.stdout.startswith("PASS:"))
+        self.assertTrue(
+            result.stdout.startswith(
+                "PASS: RMX3834 run-8 diagnostic vendor_boot image verified\n"
+            ),
+            msg=result.stdout,
+        )
         self.assertEqual(result.stderr, "")
         self.assertIn("cmdline: " + DEFAULT_CMDLINE, result.stdout)
         self.assertIn(
@@ -354,7 +403,7 @@ class VerifyDiagImageTests(unittest.TestCase):
             "diag script: mode=0755 size=%d bytes" % len(DIAG_SCRIPT_DATA),
             result.stdout,
         )
-        self.assertIn("checks passed: 9/9", result.stdout)
+        self.assertIn("checks passed: 10/10", result.stdout)
         self.assertTrue(os.path.isfile(summary_path))
         with open(summary_path, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), result.stdout)
@@ -436,6 +485,137 @@ class VerifyDiagImageTests(unittest.TestCase):
         )
         path = self.write_image(self.build_diag_image(usb_rc_text=bad_usb))
         self.assert_fails_with(path, "/sys/class/android_usb")
+
+    @unittest.skipUnless(HAVE_LZ4, "lz4 binary unavailable")
+    def test_run8_hex_and_decimal_slot_offsets_accepted(self):
+        variants = {
+            "hex_upper": ("0x80000", "0xA0000", "0xC0000", "0xE0000"),
+            "hex_lower_padded": ("0x00080000", "0xa0000", "0x000c0000", "0xe0000"),
+            "decimal": ("524288", "655360", "786432", "917504"),
+            "mixed": ("0x80000", "655360", "0xC0000", "917504"),
+        }
+        for name, offsets in variants.items():
+            with self.subTest(format=name):
+                script = run8_script_text(offsets=offsets).encode("utf-8")
+                path = self.write_image(self.build_diag_image(script_data=script))
+                result = self.run_verify(path)
+                self.assertEqual(
+                    result.returncode, 0, msg=result.stdout + result.stderr
+                )
+
+    @unittest.skipUnless(HAVE_LZ4, "lz4 binary unavailable")
+    def test_missing_each_run8_slot_offset_fails(self):
+        labels = (
+            "0x80000 (524288)",
+            "0xA0000 (655360)",
+            "0xC0000 (786432)",
+            "0xE0000 (917504)",
+        )
+        for index, label in enumerate(labels):
+            offsets = ["0x80000", "0xA0000", "0xC0000", "0xE0000"]
+            offsets[index] = None
+            with self.subTest(missing=label):
+                script = run8_script_text(offsets=tuple(offsets)).encode("utf-8")
+                path = self.write_image(self.build_diag_image(script_data=script))
+                self.assert_fails_with(path, label)
+                result = self.run_verify(path)
+                self.assertIn("missing run-8 slot offset", result.stderr)
+
+    @unittest.skipUnless(HAVE_LZ4, "lz4 binary unavailable")
+    def test_slot_offsets_are_whole_numeric_tokens(self):
+        # Near misses must not satisfy a required slot offset.
+        for bad_value, expected in (
+            ("0xE0001", "0xE0000 (917504)"),
+            ("9175040", "0xE0000 (917504)"),
+            ("0x180000", "0x80000 (524288)"),
+        ):
+            with self.subTest(bad_value=bad_value):
+                offsets = ["0x80000", "0xA0000", "0xC0000", "0xE0000"]
+                if bad_value.startswith("0x1"):
+                    offsets[0] = bad_value
+                else:
+                    offsets[3] = bad_value
+                script = run8_script_text(offsets=tuple(offsets)).encode("utf-8")
+                path = self.write_image(self.build_diag_image(script_data=script))
+                self.assert_fails_with(path, expected)
+
+    @unittest.skipUnless(HAVE_LZ4, "lz4 binary unavailable")
+    def test_missing_each_run8_snapshot_kind_fails_distinctly(self):
+        for missing_kind in RUN8_KINDS:
+            kinds = tuple(kind for kind in RUN8_KINDS if kind != missing_kind)
+            with self.subTest(missing_kind=missing_kind):
+                script = run8_script_text(include_kinds=kinds).encode("utf-8")
+                path = self.write_image(self.build_diag_image(script_data=script))
+                self.assert_fails_with(path, "'%s'" % missing_kind)
+                result = self.run_verify(path)
+                self.assertIn("missing run-8 snapshot kind", result.stderr)
+
+        # 'adbd-late' must not satisfy the separate 'adbd' kind, and
+        # 'init.svc.adbd' must not count as the standalone 'adbd' kind.
+        script = run8_script_text(
+            include_kinds=("klog", "adbd-late"),
+            include_refs=("init.svc.adbd",),
+        ).encode("utf-8")
+        path = self.write_image(self.build_diag_image(script_data=script))
+        self.assert_fails_with(path, "'adbd'")
+
+    @unittest.skipUnless(HAVE_LZ4, "lz4 binary unavailable")
+    def test_missing_each_run8_reference_fails(self):
+        for missing_ref in RUN8_REFERENCES:
+            refs = tuple(ref for ref in RUN8_REFERENCES if ref != missing_ref)
+            with self.subTest(missing_ref=missing_ref):
+                script = run8_script_text(include_refs=refs).encode("utf-8")
+                path = self.write_image(self.build_diag_image(script_data=script))
+                self.assert_fails_with(path, "missing run-8 diagnostic reference")
+                result = self.run_verify(path)
+                self.assertIn(repr(missing_ref), result.stderr)
+
+        # Bounded matching: 'notlogcat'/'logcat_extra' must not count as logcat.
+        script = run8_script_text(
+            include_refs=tuple(r for r in RUN8_REFERENCES if r != "logcat"),
+            extra="echo notlogcat; logcat_extra=1; echo my-logcat",
+        ).encode("utf-8")
+        path = self.write_image(self.build_diag_image(script_data=script))
+        self.assert_fails_with(path, "missing run-8 diagnostic reference")
+        result = self.run_verify(path)
+        self.assertIn("'logcat'", result.stderr)
+
+    @unittest.skipUnless(HAVE_LZ4, "lz4 binary unavailable")
+    def test_forbidden_run7_regex_fails(self):
+        script = run8_script_text(
+            extra="printf '%s\\n' \"$x\" | grep -q '^[^=]*$'",
+        ).encode("utf-8")
+        path = self.write_image(self.build_diag_image(script_data=script))
+        self.assert_fails_with(path, "^[^=]*$")
+        result = self.run_verify(path)
+        self.assertIn("forbidden buggy regex", result.stderr)
+
+    @unittest.skipUnless(HAVE_LZ4, "lz4 binary unavailable")
+    def test_forbidden_g1_state_read_fails(self):
+        script = run8_script_text(
+            extra="cat /config/usb_gadget/g1/state",
+        ).encode("utf-8")
+        path = self.write_image(self.build_diag_image(script_data=script))
+        self.assert_fails_with(path, "/config/usb_gadget/g1/state")
+        result = self.run_verify(path)
+        self.assertIn("must not read", result.stderr)
+
+    @unittest.skipUnless(HAVE_LZ4, "lz4 binary unavailable")
+    def test_old_run7_slot_layout_fails(self):
+        old_script = (
+            "#!/system/bin/sh\n"
+            "# RMX3834_DIAG_BEGIN\n"
+            "OFFSET_BOOT=131072\n"
+            "OFFSET_HB1=262144\n"
+            "OFFSET_HB2=393216\n"
+            "write_snapshot boot 0 \"$OFFSET_BOOT\"\n"
+            "write_snapshot heartbeat 1 \"$OFFSET_HB1\"\n"
+            "getprop init.svc.adbd\n"
+            "cat /config/usb_gadget/g1/UDC\n"
+            "# RMX3834_DIAG_END\n"
+        ).encode("utf-8")
+        path = self.write_image(self.build_diag_image(script_data=old_script))
+        self.assert_fails_with(path, "missing run-8 slot offset")
 
 
 class PrepareOverlayModeTests(unittest.TestCase):

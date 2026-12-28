@@ -16,9 +16,10 @@ service create_splloader_dual_slot_byname_path /system/bin/create_splloader_dual
     oneshot
     seclabel u:r:create_spl_link_recovery:s0
 
-# Run-7 persistent boot/heartbeat diagnostics.  The script locates misc,
-# streams bounded snapshots to slots at 0x20000/0x40000/0x60000, and exits
-# after the scheduled heartbeats.  Oneshot/disabled keeps init asynchronous.
+# Run-8 persistent diagnostics.  The script locates misc and streams bounded
+# snapshots into seven 128 KiB slots at 0x20000..0xE0000 (boot, heartbeat
+# ring, early klog/adbd and late adbd snapshots), then exits after the
+# scheduled heartbeats.  Oneshot/disabled keeps init asynchronous.
 service rmx3834-diag /system/bin/sh /system/bin/rmx3834-diag.sh
     user root
     group root system
