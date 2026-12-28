@@ -337,8 +337,10 @@ int main() {
   drmModePlane plane1 = {20};
   drmModeObjectProperties objprops = {1};
   drmModePropertyRes *infos[1] = {NULL};
+  uint64_t range02[2] = {0, 2};
+  uint64_t range00[2] = {0, 0};
 
-  drmModePropertyRes zpos = {1, DRM_MODE_PROP_RANGE, "zpos", 2, {0, 2}};
+  drmModePropertyRes zpos = {1, DRM_MODE_PROP_RANGE, "zpos", 2, range02};
   infos[0] = &zpos;
   res[1].plane = &plane1;
   res[1].props = &objprops;
@@ -352,22 +354,26 @@ int main() {
   if (plane_prop_takes(20, "nope", 1, res)) return 6;
 
   drmModePropertyRes immutable = {
-      2, DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE, "zpos", 2, {0, 2}};
+      2, DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE, "zpos", 2, range02};
   infos[0] = &immutable;
   if (plane_prop_takes(20, "zpos", 1, res)) return 7;
 
-  drmModePropertyRes nonrange = {3, 0, "zpos", 0, {0, 0}};
+  drmModePropertyRes nonrange = {3, 0, "zpos", 0, range00};
   infos[0] = &nonrange;
   if (!plane_prop_takes(20, "zpos", 1, res)) return 8;
 
   drmModePropertyRes shortrange = {
-      4, DRM_MODE_PROP_RANGE, "zpos", 1, {0, 0}};
+      4, DRM_MODE_PROP_RANGE, "zpos", 1, range00};
   infos[0] = &shortrange;
   if (plane_prop_takes(20, "zpos", 0, res)) return 9;
 
-  drmModePropertyRes emptyname = {5, 0, "", 0, {0, 0}};
+  drmModePropertyRes emptyname = {5, 0, "", 0, range00};
   infos[0] = &emptyname;
   if (plane_prop_takes(20, "zpos", 1, res)) return 10;
+
+  drmModePropertyRes nullvalues = {6, DRM_MODE_PROP_RANGE, "zpos", 2, NULL};
+  infos[0] = &nullvalues;
+  if (plane_prop_takes(20, "zpos", 1, res)) return 16;
 
   infos[0] = &zpos;
   res[1].props = NULL;
@@ -411,7 +417,7 @@ struct drmModePropertyRes {
   uint32_t flags;
   char name[64];
   int count_values;
-  uint64_t values[2];
+  uint64_t *values;
 };
 
 struct Plane {
