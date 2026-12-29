@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Tests for ci/validate_static.py (stdlib unittest only).
 
-Covers the run-11 fail-closed checks: VINTF manifests and conflicts,
-SELinux/init labels/restorecon/ordering/rc overrides/policy overlays,
-ueventd syntax, DRM audit/guard coverage/build wiring, and the CLI root
-error path.  Every test copies the relevant repository files into a
-temporary fixture and mutates only that copy.
+Covers the run-11 and run-12 fail-closed checks: VINTF manifests and
+conflicts, SELinux/init labels/restorecon/ordering/rc overrides/policy
+overlays, ueventd syntax, DRM audit/guard coverage/build wiring, run-12
+linker config/service env/SELinux/boot AIDL/audit/replacement guards, and
+the CLI root error path.  Every test copies the relevant repository files
+into a temporary fixture and mutates only that copy.
 """
 
 from __future__ import annotations
@@ -781,6 +782,207 @@ class ValidateStaticRun11DrmGuardTests(Run11ValidatorTestCase):
             ),
         )
         self.assertMutationFails(cases, "")
+
+
+class ValidateStaticRun12OverlayTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/init.recovery.ldconfig.rc",
+        "recovery/root/vendor/etc/init/"
+        "android.hardware.security.keymint@2.0-unisoc.service.trusty.rc",
+        "recovery/root/vendor/etc/init/"
+        "android.hardware.gatekeeper@1.0-service.trusty.rc",
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot-service.default_recovery.rc",
+        "recovery/root/system/etc/init/"
+        "vendor.sprd.hardware.boot-service.default_recovery.rc",
+        "recovery/OVERLAY_AUDIT.md",
+        "ci/build_orangefox.sh",
+    )
+    CHECK = "check_run12_overlay"
+
+    def test_run12_overlay_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_run12_rejects_linker_config_errors(self) -> None:
+        linker_rc = "recovery/root/init.recovery.ldconfig.rc"
+        cases = (
+            (
+                "missing-linker-rc",
+                lambda root: (root / linker_rc).unlink(),
+                "missing recovery/root/init.recovery.ldconfig.rc",
+            ),
+            (
+                "rootfs-linker-path",
+                lambda root: replace_text(
+                    root / linker_rc,
+                    "/linkerconfig/ld.config.txt",
+                    "/system/etc/ld.config.txt",
+                ),
+                "expected only",
+            ),
+            (
+                "wrong-export-variable",
+                lambda root: replace_text(
+                    root / linker_rc, "LD_CONFIG_FILE", "LD_CONFIG_FILE_OLD"
+                ),
+                "expected only",
+            ),
+            (
+                "conflicting-export-in-other-rc",
+                lambda root: write_file(
+                    root / "recovery/root/vendor/etc/init/extra.rc",
+                    "on fs\n"
+                    "    export LD_CONFIG_FILE /system/etc/ld.config.txt\n",
+                ),
+                "also exports LD_CONFIG_FILE",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run12_rejects_keymint_gatekeeper_env_and_seclabel_errors(self) -> None:
+        keymint = (
+            "recovery/root/vendor/etc/init/"
+            "android.hardware.security.keymint@2.0-unisoc.service.trusty.rc"
+        )
+        gatekeeper = (
+            "recovery/root/vendor/etc/init/"
+            "android.hardware.gatekeeper@1.0-service.trusty.rc"
+        )
+        vendor_first = "/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+        cases = (
+            (
+                "missing-keymint-rc",
+                lambda root: (root / keymint).unlink(),
+                "missing " + keymint,
+            ),
+            (
+                "keymint-system-first-env",
+                lambda root: replace_text(
+                    root / keymint, vendor_first, "/system/lib64:/vendor/lib64/hw"
+                ),
+                "LD_LIBRARY_PATH options",
+            ),
+            (
+                "gatekeeper-missing-seclabel",
+                lambda root: remove_lines(root / gatekeeper, "seclabel"),
+                "seclabel options",
+            ),
+            (
+                "gatekeeper-wrong-seclabel",
+                lambda root: replace_text(
+                    root / gatekeeper,
+                    "seclabel u:r:recovery:s0",
+                    "seclabel u:r:hal_gatekeeper_default:s0",
+                ),
+                "seclabel options",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run12_rejects_enabled_boot_aidl_services(self) -> None:
+        boot = (
+            "recovery/root/system/etc/init/"
+            "android.hardware.boot-service.default_recovery.rc"
+        )
+        sprd_boot = (
+            "recovery/root/system/etc/init/"
+            "vendor.sprd.hardware.boot-service.default_recovery.rc"
+        )
+        cases = (
+            (
+                "boot-service-enabled",
+                lambda root: replace_text(
+                    root / boot, "    disabled\n", "    # disabled\n"
+                ),
+                "service vendor.boot-default is not disabled",
+            ),
+            (
+                "sprd-boot-service-enabled",
+                lambda root: replace_text(
+                    root / sprd_boot, "    disabled\n", "    # disabled\n"
+                ),
+                "service vendor.sprd.boot-aidl-V1-recovery is not disabled",
+            ),
+            (
+                "boot-service-missing-rc",
+                lambda root: (root / boot).unlink(),
+                "missing " + boot,
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run12_rejects_missing_or_incomplete_audit_section_15(self) -> None:
+        audit = "recovery/OVERLAY_AUDIT.md"
+        cases = (
+            (
+                "missing-audit",
+                lambda root: (root / audit).unlink(),
+                "run-12 audit missing",
+            ),
+            (
+                "missing-section-15",
+                lambda root: replace_text(
+                    root / audit, "## 15. Run-12", "## 16. Run-12"
+                ),
+                "run-12 audit section 15 missing",
+            ),
+            (
+                "section-15-without-err110",
+                lambda root: replace_text(
+                    root / audit, "err=110", "err=999"
+                ),
+                "run-12 audit section 15 is incomplete",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run12_rejects_sepolicy_and_libcxx_replacement(self) -> None:
+        cases = (
+            (
+                "overlay-libcxx",
+                lambda root: write_file(
+                    root / "recovery/root/system/lib64/libc++.so", "fake\n"
+                ),
+                "forbidden libc++ replacement artifact",
+            ),
+            (
+                "overlay-sepolicy",
+                lambda root: write_file(
+                    root / "recovery/root/sepolicy", "fake\n"
+                ),
+                "forbidden stock sepolicy replacement/merge artifact: sepolicy",
+            ),
+            (
+                "build-script-libcxx-copy",
+                lambda root: write_file(
+                    root / "ci/build_orangefox.sh",
+                    "#!/usr/bin/env bash\n"
+                    "cp /system/lib64/libc++.so recovery/root/system/lib64/libc++.so\n",
+                ),
+                "manipulates SELinux/libc++ replacement",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticRun12GitlabCiTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (".gitlab-ci.yml",)
+    CHECK = "check_gitlab_ci_config"
+
+    def test_gitlab_ci_run_number_12_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_gitlab_ci_rejects_run_number_11(self) -> None:
+        self.assertCheckFails(
+            self.mutated_root(
+                lambda root: replace_text(
+                    root / ".gitlab-ci.yml",
+                    'RUN_NUMBER: "12"',
+                    'RUN_NUMBER: "11"',
+                )
+            ),
+            'must define RUN_NUMBER default "12"',
+        )
 
 
 class ValidateStaticMainTests(unittest.TestCase):

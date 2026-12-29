@@ -547,10 +547,10 @@ def check_gitlab_ci_config(root: Path, report: Report) -> None:
         report.ok(".gitlab-ci.yml invokes ci/build_orangefox.sh for the manual build")
     else:
         report.fail(".gitlab-ci.yml must invoke ci/build_orangefox.sh")
-    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?11["\']?\s*$', text):
-        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "11"')
+    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?12["\']?\s*$', text):
+        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "12"')
     else:
-        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "11"')
+        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "12"')
     if re.search(r"(?m)^\s*when:\s*manual\s*$", active):
         report.ok(".gitlab-ci.yml keeps the OrangeFox build job manual-only")
     else:
@@ -3003,6 +3003,306 @@ def check_run11_drm_guard(root: Path, report: Report) -> None:
                 )
 
 
+def check_run12_overlay(root: Path, report: Report) -> None:
+    """Validate run-12 linker config, service env/SELinux and boot AIDL fixes."""
+    overlay = root / "recovery" / "root"
+
+    expected_ld_config = "export LD_CONFIG_FILE /linkerconfig/ld.config.txt"
+    ldconfig_rc = overlay / "init.recovery.ldconfig.rc"
+    ldconfig_errors: List[str] = []
+    if not ldconfig_rc.is_file():
+        ldconfig_errors.append(
+            "missing recovery/root/init.recovery.ldconfig.rc"
+        )
+    else:
+        lines = _active_code_lines(ldconfig_rc)
+        if lines is None:
+            ldconfig_errors.append(
+                "recovery/root/init.recovery.ldconfig.rc is unreadable or binary"
+            )
+        else:
+            exports: List[str] = []
+            for _number, code in lines:
+                tokens = code.split()
+                if (
+                    len(tokens) >= 2
+                    and tokens[0] == "export"
+                    and tokens[1] == "LD_CONFIG_FILE"
+                ):
+                    exports.append(" ".join(tokens))
+            if exports != [expected_ld_config]:
+                ldconfig_errors.append(
+                    "recovery/root/init.recovery.ldconfig.rc LD_CONFIG_FILE "
+                    "exports %r, expected only %r"
+                    % (exports, expected_ld_config)
+                )
+            if not any(code == "on fs" for _number, code in lines):
+                ldconfig_errors.append(
+                    "recovery/root/init.recovery.ldconfig.rc lacks 'on fs'"
+                )
+    if overlay.is_dir():
+        for rc_path in sorted(overlay.rglob("*.rc")):
+            if rc_path == ldconfig_rc:
+                continue
+            lines = _active_code_lines(rc_path)
+            if lines is None:
+                continue
+            for number, code in lines:
+                tokens = code.split()
+                if (
+                    len(tokens) >= 2
+                    and tokens[0] == "export"
+                    and tokens[1] == "LD_CONFIG_FILE"
+                ):
+                    ldconfig_errors.append(
+                        "%s:%d also exports LD_CONFIG_FILE: %s"
+                        % (rc_path.relative_to(root).as_posix(), number, code)
+                    )
+    if ldconfig_errors:
+        report.fail(
+            "run-12 linker config guard failed: %s"
+            % "; ".join(ldconfig_errors)
+        )
+    else:
+        report.ok(
+            "run-12 init.recovery.ldconfig.rc exports LD_CONFIG_FILE="
+            "/linkerconfig/ld.config.txt in on fs"
+        )
+
+    expected_services = (
+        (
+            "vendor/etc/init/"
+            "android.hardware.security.keymint@2.0-unisoc.service.trusty.rc",
+            "vendor.keymint-unisoc-2.0",
+        ),
+        (
+            "vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc",
+            "vendor.gatekeeper-1-0",
+        ),
+    )
+    expected_setenv = (
+        "setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/system/lib64"
+    )
+    env_errors: List[str] = []
+    for rel, service_name in expected_services:
+        rc_path = overlay / rel
+        if not rc_path.is_file():
+            env_errors.append("missing recovery/root/%s" % rel)
+            continue
+        rc_text = read_text_safe(rc_path)
+        if rc_text is None:
+            env_errors.append(
+                "recovery/root/%s is unreadable or binary" % rel
+            )
+            continue
+        services = _service_blocks(rc_text)
+        blocks = services.get(service_name, [])
+        if len(blocks) != 1:
+            env_errors.append(
+                "recovery/root/%s: expected exactly one service %s, found %d"
+                % (rel, service_name, len(blocks))
+            )
+            continue
+        options = _section_command_texts(blocks[0])
+        seclabels = [option for option in options if option.startswith("seclabel ")]
+        if seclabels != ["seclabel u:r:recovery:s0"]:
+            env_errors.append(
+                "recovery/root/%s: seclabel options %r, expected only "
+                "'seclabel u:r:recovery:s0'" % (rel, seclabels)
+            )
+        ld_env = [option for option in options if "LD_LIBRARY_PATH" in option]
+        if ld_env != [expected_setenv]:
+            env_errors.append(
+                "recovery/root/%s: LD_LIBRARY_PATH options %r, expected only %r"
+                % (rel, ld_env, expected_setenv)
+            )
+    if env_errors:
+        report.fail(
+            "run-12 keymint/gatekeeper service env/SELinux guard failed: %s"
+            % "; ".join(env_errors)
+        )
+    else:
+        report.ok(
+            "run-12 keymint and gatekeeper services set recovery seclabel and "
+            "vendor-first setenv LD_LIBRARY_PATH"
+        )
+
+    boot_services = (
+        (
+            "system/etc/init/"
+            "android.hardware.boot-service.default_recovery.rc",
+            "vendor.boot-default",
+        ),
+        (
+            "system/etc/init/"
+            "vendor.sprd.hardware.boot-service.default_recovery.rc",
+            "vendor.sprd.boot-aidl-V1-recovery",
+        ),
+    )
+    boot_errors: List[str] = []
+    for rel, service_name in boot_services:
+        rc_path = overlay / rel
+        if not rc_path.is_file():
+            boot_errors.append("missing recovery/root/%s" % rel)
+            continue
+        rc_text = read_text_safe(rc_path)
+        if rc_text is None:
+            boot_errors.append(
+                "recovery/root/%s is unreadable or binary" % rel
+            )
+            continue
+        services = _service_blocks(rc_text)
+        blocks = services.get(service_name, [])
+        if len(blocks) != 1:
+            boot_errors.append(
+                "recovery/root/%s: expected exactly one service %s, found %d"
+                % (rel, service_name, len(blocks))
+            )
+            continue
+        options = _section_command_texts(blocks[0])
+        if "disabled" not in options:
+            boot_errors.append(
+                "recovery/root/%s: service %s is not disabled"
+                % (rel, service_name)
+            )
+    if boot_errors:
+        report.fail(
+            "run-12 boot AIDL disabled guard failed: %s" % "; ".join(boot_errors)
+        )
+    else:
+        report.ok(
+            "run-12 both boot AIDL services are disabled "
+            "(vendor.boot-default, vendor.sprd.boot-aidl-V1-recovery)"
+        )
+
+    audit = root / "recovery" / "OVERLAY_AUDIT.md"
+    if not audit.is_file():
+        report.fail("run-12 audit missing: recovery/OVERLAY_AUDIT.md")
+    else:
+        audit_text = read_text_safe(audit)
+        if audit_text is None:
+            report.fail("recovery/OVERLAY_AUDIT.md is unreadable or binary")
+        else:
+            match = re.search(r"(?m)^##\s+15\.\s+.*$", audit_text)
+            if match is None:
+                report.fail(
+                    "run-12 audit section 15 missing from recovery/OVERLAY_AUDIT.md"
+                )
+            else:
+                rest = audit_text[match.end():]
+                next_heading = re.search(r"(?m)^##\s+", rest)
+                section_text = (
+                    rest[:next_heading.start()] if next_heading else rest
+                )
+                required_terms = (
+                    "LD_CONFIG_FILE",
+                    "LD_LIBRARY_PATH",
+                    "err=110",
+                    "disabled",
+                    "libc++",
+                )
+                missing_terms = [
+                    term for term in required_terms if term not in section_text
+                ]
+                if not section_text.strip() or missing_terms:
+                    report.fail(
+                        "run-12 audit section 15 is incomplete; missing: %s"
+                        % (
+                            ", ".join(missing_terms)
+                            if missing_terms
+                            else "content"
+                        )
+                    )
+                else:
+                    report.ok(
+                        "run-12 audit section 15 documents linker config, "
+                        "service env/SELinux, disabled boot AIDL and gatekeeper "
+                        "err=110 limitation"
+                    )
+
+    replacement_errors: List[str] = []
+    allowed_selinux_files = {"vendor_file_contexts", "vendor_service_contexts"}
+    forbidden_policy_names = {
+        "file_contexts",
+        "plat_file_contexts",
+        "plat_service_contexts",
+        "plat_property_contexts",
+        "property_contexts",
+        "service_contexts",
+        "seapp_contexts",
+        "selinux_version",
+        "mac_permissions.xml",
+        "sepolicy",
+    }
+    if overlay.is_dir():
+        for path in sorted(overlay.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(overlay).as_posix()
+            parts = rel.split("/")
+            lower_name = path.name.lower()
+            if "selinux" in [part.lower() for part in parts[:-1]]:
+                if rel not in allowed_selinux_files:
+                    replacement_errors.append(
+                        "forbidden SELinux config overlay path: %s" % rel
+                    )
+                    continue
+            if rel in allowed_selinux_files:
+                continue
+            if (
+                lower_name in forbidden_policy_names
+                or lower_name.endswith(".cil")
+                or lower_name.startswith("sepolicy")
+                or lower_name.endswith("_sepolicy")
+            ):
+                replacement_errors.append(
+                    "forbidden stock sepolicy replacement/merge artifact: %s"
+                    % rel
+                )
+            if lower_name.startswith("libc++") or lower_name.startswith("libcxx"):
+                replacement_errors.append(
+                    "forbidden libc++ replacement artifact: %s" % rel
+                )
+    build_script = root / "ci" / "build_orangefox.sh"
+    if build_script.is_file():
+        script_lines = _active_code_lines(build_script)
+        if script_lines is not None:
+            for number, code in script_lines:
+                policy_config_ref = re.search(
+                    r"(?i)(?:\bsepolicy\b|/etc/selinux\b|plat_file_contexts|"
+                    r"file_contexts|service_contexts|property_contexts|"
+                    r"seapp_contexts|\b[A-Za-z0-9_.-]+\.cil\b)",
+                    code,
+                )
+                libcxx_ref = re.search(r"(?i)libc\+\+|libcxx", code)
+                manipulation = re.search(
+                    r"(?:\b(?:cp|mv|install|rsync|ln|sed|tee|cat|tar|unzip|dd)\b|"
+                    r">|python3?\b)",
+                    code,
+                )
+                selinux_file_op = (
+                    re.search(r"(?i)\bselinux\b", code) and manipulation
+                )
+                if (
+                    ((policy_config_ref or libcxx_ref) and manipulation)
+                    or selinux_file_op
+                ):
+                    replacement_errors.append(
+                        "ci/build_orangefox.sh:%d manipulates SELinux/libc++ "
+                        "replacement: %s" % (number, code)
+                    )
+    if replacement_errors:
+        report.fail(
+            "run-12 sepolicy/libc++ replacement guard failed: %s"
+            % "; ".join(replacement_errors)
+        )
+    else:
+        report.ok(
+            "run-12 rejects sepolicy and libc++ replacement artifacts in "
+            "overlay and build script"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 
@@ -3044,6 +3344,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run11_selinux_init(root, report)
     check_run11_ueventd(root, report)
     check_run11_drm_guard(root, report)
+    check_run12_overlay(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

@@ -4,7 +4,7 @@
 # Runs only from the manual `build-orangefox` GitLab CI job (never automatic
 # on push or merge request).  It reproduces the former GitHub Actions build
 # job with GitLab CI variables:
-#   RUN_NUMBER                     internal build number (default 11)
+#   RUN_NUMBER                     internal build number (default 12)
 #   RUN_ATTEMPT                    internal attempt suffix (default 1)
 #   REFERENCE_VENDOR_BOOT_URL      optional HTTPS stock vendor_boot URL
 #   OF_DEFAULT_KEYMASTER_VERSION   optional KeyMint version, empty by default
@@ -18,7 +18,9 @@
 # diagnostic payload verification are all fail-closed and must not be bypassed.
 # The build applies the audited run-8 DRM transforms plus the run-11
 # update_plane_fb() blank-state guard, verifies the expanded diagnostic payload
-# and ships the run-11 VINTF/SELinux/init/ueventd overlay from the device tree.
+# and ships the run-11 VINTF/SELinux/init/ueventd overlay plus the run-12
+# linker-config/service-env/SELinux/boot-AIDL overlay fixes from the device
+# tree.
 # The default GitLab.com shared runner may not have enough disk or RAM or the
 # long job timeout needed for a full AOSP/OrangeFox build; the capacity check
 # fails before syncing when that is the case.  See README.md.
@@ -32,7 +34,7 @@ ARTIFACTS_DIR="${RMX3834_CI_ARTIFACTS_DIR:-$REPO_ROOT/artifacts}"
 DEVICE_DEST="$WORK_ROOT/workspace/device/realme/RMX3834"
 OUT_DIR="$WORK_ROOT/workspace/out/target/product/RMX3834"
 
-RUN_NUMBER="${RUN_NUMBER:-11}"
+RUN_NUMBER="${RUN_NUMBER:-12}"
 RUN_ATTEMPT="${RUN_ATTEMPT:-1}"
 REFERENCE_VENDOR_BOOT_URL="${REFERENCE_VENDOR_BOOT_URL:-}"
 OF_DEFAULT_KEYMASTER_VERSION="${OF_DEFAULT_KEYMASTER_VERSION:-}"
@@ -62,7 +64,7 @@ fail() {
 
 validate_inputs() {
   if ! [[ "$RUN_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
-    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 11)"
+    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 12)"
   fi
   if ! [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]; then
     fail "RUN_ATTEMPT must be a positive integer (1-10 digits, default 1)"
@@ -665,9 +667,25 @@ deployment method and verified stock vendor_boot_a/b backups. AVB is
 test-key or unsigned/hash-only at best; stock private keys are
 unavailable. Run-10 hardware testing on RMX3834 confirmed the run-8 DRM
 startup fixes but hit the blanked fastboot atomic-commit ret=-22 failure
-and normal-recovery VINTF/SELinux/init/ueventd failures; the run-11
-guard/overlay build and diagnostic payload have not yet been tested on
-a physical RMX3834.
+(the existing fastboot-path log was built Mon Dec 28 10:09:15 2026 and
+also showed janky touch/theme/vibrator) and normal-recovery
+VINTF/SELinux/init/ueventd failures. Run-11 (pushed commits bd4dbce,
+7ea9263, 34c65fd; GitLab pipeline 3258401560, build job 19376042905,
+commit 34c65fd) built successfully on saas-linux-xlarge-amd64 and was
+hardware-tested on normal recovery (live logs under
+/opt/rmx3834/rmx3834-artifacts/run-11/live; recovery.log header built
+Tue Dec 29 04:51:35 2026, pid 290): it reached the OrangeFox splash/UI
+with DRM rendering, then stalled at decryption with "Using additional
+fstab for decryption /etc/additional.fstab". Logcat shows the keymint
+loader failure (__buffer_bound_check plus rootfs /system/etc/ld.config.txt
+getattr denial), gatekeeper Trusty err=110, and the boot AIDL
+__libcpp_verbose_abort crash-loop. Run-11's fastboot blank-state-guard path
+has no hardware confirmation yet (the existing fastboot log is from the
+run-10 build). Run-12 addresses the linker config, vendor-first
+keymint/gatekeeper environment, recovery seclabel and disabled boot AIDL
+services, but run-12 has not been built or hardware-tested; the gatekeeper
+Trusty TA err=110 timeout remains unresolved and may block
+keystore2/decryption.
 
 Note: minuitwrp/graphics_drm.cpp is patched in CI by
 tools/patch_graphics_drm.py with the audited RMX3834 run-8 DRM fix
@@ -677,10 +695,14 @@ updates with -EINVAL are skipped) plus the run-11 update_plane_fb()
 blank-state guard (if (current_blank_state) return) for blanked fastboot
 redraws. The legacy issue_atomic/graphics_drm.cpp is intentionally not
 applied. The device tree also carries the run-11 VINTF, SELinux/init
-targeted restorecon and ueventd overlay fixes. Diagnostic misc slots cover
+targeted restorecon and ueventd overlay fixes, plus the run-12 linker
+config, vendor-first keymint/gatekeeper environment/SELinux and disabled
+boot AIDL service fixes. Diagnostic misc slots cover
 0x20000 (boot), 0x40000/0x60000 (heartbeats), 0x80000 (klog), 0xA0000
-(adbd) and 0xC0000/0xE0000 (adbd-late); the payload is diagnostic-only
-and the run-11 build is untested on device.
+(adbd) and 0xC0000/0xE0000 (adbd-late); the payload is diagnostic-only,
+run-11 was hardware-tested on normal recovery (reached UI/DRM rendering
+then stalled at decryption; see caution above), and run-12 has not yet
+been built or tested on device.
 EOF
   local reference_requested="not requested"
   if [ "$HAS_REFERENCE" = "true" ]; then
@@ -735,6 +757,42 @@ EOF
   if [ "$run11_all_present" -eq 1 ]; then
     run11_overlay="present (validated by ci/validate_static.py)"
   fi
+  local run12_overlay="incomplete (run validate job)"
+  local run12_required=(
+    "recovery/root/init.recovery.ldconfig.rc"
+    "recovery/root/vendor/etc/init/android.hardware.security.keymint@2.0-unisoc.service.trusty.rc"
+    "recovery/root/vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc"
+    "recovery/root/system/etc/init/android.hardware.boot-service.default_recovery.rc"
+    "recovery/root/system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc"
+    "recovery/OVERLAY_AUDIT.md"
+  )
+  local run12_all_present=1
+  local run12_file
+  for run12_file in "${run12_required[@]}"; do
+    if [ ! -f "$REPO_ROOT/$run12_file" ]; then
+      run12_all_present=0
+      break
+    fi
+  done
+  if [ "$run12_all_present" -eq 1 ]; then
+    local run12_linker_rc="$REPO_ROOT/recovery/root/init.recovery.ldconfig.rc"
+    local run12_keymint_rc="$REPO_ROOT/recovery/root/vendor/etc/init/android.hardware.security.keymint@2.0-unisoc.service.trusty.rc"
+    local run12_gatekeeper_rc="$REPO_ROOT/recovery/root/vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc"
+    local run12_boot_rc="$REPO_ROOT/recovery/root/system/etc/init/android.hardware.boot-service.default_recovery.rc"
+    local run12_sprd_boot_rc="$REPO_ROOT/recovery/root/system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc"
+    local run12_audit="$REPO_ROOT/recovery/OVERLAY_AUDIT.md"
+    if grep -Eq '^[[:space:]]*export[[:space:]]+LD_CONFIG_FILE[[:space:]]+/linkerconfig/ld\.config\.txt[[:space:]]*$' "$run12_linker_rc" \
+      && grep -Eq '^[[:space:]]*setenv[[:space:]]+LD_LIBRARY_PATH[[:space:]]+/vendor/lib64:/vendor/lib64/hw:/system/lib64[[:space:]]*$' "$run12_keymint_rc" \
+      && grep -Eq '^[[:space:]]*seclabel[[:space:]]+u:r:recovery:s0[[:space:]]*$' "$run12_keymint_rc" \
+      && grep -Eq '^[[:space:]]*setenv[[:space:]]+LD_LIBRARY_PATH[[:space:]]+/vendor/lib64:/vendor/lib64/hw:/system/lib64[[:space:]]*$' "$run12_gatekeeper_rc" \
+      && grep -Eq '^[[:space:]]*seclabel[[:space:]]+u:r:recovery:s0[[:space:]]*$' "$run12_gatekeeper_rc" \
+      && grep -Eq '^[[:space:]]*disabled[[:space:]]*$' "$run12_boot_rc" \
+      && grep -Eq '^[[:space:]]*disabled[[:space:]]*$' "$run12_sprd_boot_rc" \
+      && grep -Eq '^##[[:space:]]+15\.' "$run12_audit" \
+      && grep -qF 'err=110' "$run12_audit"; then
+      run12_overlay="present (validated by ci/validate_static.py)"
+    fi
+  fi
   local artifact_listing
   artifact_listing=$(cd "$ARTIFACTS_DIR" && ls -1 | grep -v '^BUILD_SUMMARY\.txt$' | sed 's/^/  /' || true)
   {
@@ -749,6 +807,7 @@ EOF
     echo "graphics_drm_patch: ${graphics_patch}"
     echo "drm_blank_state_guard: ${drm_blank_guard}"
     echo "run11_vintf_selinux_ueventd_overlay: ${run11_overlay}"
+    echo "run12_linkerconfig_env_selinux_boot_overlay: ${run12_overlay}"
     echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
     echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
     echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"

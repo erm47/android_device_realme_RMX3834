@@ -17,13 +17,40 @@ device tree. Keep these facts current as hardware/CI verification advances.
   product `twrp_RMX3834` / lunch `twrp_RMX3834-eng`, structured for future
   reuse by a **crDroid Android 17 full-ROM** product. SUSFS kernel and
   full-ROM work are deferred/not started.
-- Current status: **Run-11 is prepared but has not been built or tested on
-  RMX3834 hardware yet.** Run-11 adds the `recovery/root/**` VINTF,
-  SELinux/init/restorecon, ueventd and boot AIDL rc repairs plus the audited
-  `update_plane_fb()` blank-state guard in `tools/patch_graphics_drm.py`
-  (keeping the run-8 patch transforms and expanded diagnostic payload:
-  `0x80000` klog, `0xA0000` adbd, `0xC0000`/`0xE0000` adbd-late added to
-  `0x20000`/`0x40000`/`0x60000`). **Historical GitHub Actions run-7 build
+- Current status: **Run-12 is prepared locally and statically
+  validated, but has not been built or tested on RMX3834 hardware yet.**
+  Run-12 adds `recovery/root/init.recovery.ldconfig.rc`
+  (`LD_CONFIG_FILE /linkerconfig/ld.config.txt`), vendor-first
+  `LD_LIBRARY_PATH` plus `seclabel u:r:recovery:s0` on the keymint and
+  gatekeeper rc files, and `disabled` on both boot AIDL services (missing
+  `__libcpp_verbose_abort` ABI); no sepolicy or `/system/lib64/libc++.so`
+  replacement is made. The gatekeeper Trusty TA timeout (`err=110`) remains
+  unresolved and may still block `keystore2`/decryption; run-12 remains
+  unverified on hardware.
+  Run-11 commits `bd4dbce`, `7ea9263` and `34c65fd` were pushed to GitLab
+  `origin/orangefox`; GitLab pipeline `3258401560` / build job `19376042905`
+  succeeded on `saas-linux-xlarge-amd64`, and artifact
+  `OrangeFox-RMX3834-fox_12.1-run-11-1-artifacts.zip` was downloaded and
+  verified under `/opt/rmx3834/rmx3834-artifacts/run-11/` (build summary:
+  commit `34c65fd`, `run_number: 11`, job `19376042905`, pipeline
+  `3258401560`). Run-11 was hardware-tested on normal recovery (live logs
+  under `/opt/rmx3834/rmx3834-artifacts/run-11/live/`; `recovery.log` header
+  built Tue Dec 29 04:51:35 2026, pid 290): it reached the OrangeFox
+  splash/UI with DRM rendering, then stalled at decryption with `Using
+  additional fstab for decryption /etc/additional.fstab`. Logcat shows the
+  failures run-12 targets: the keymint loader failure (`__buffer_bound_check`
+  plus rootfs `/system/etc/ld.config.txt` `getattr` denial), gatekeeper
+  Trusty `err=110`, and the boot AIDL `__libcpp_verbose_abort` crash-loop.
+  Run-11's fastboot blank-state-guard path has no hardware confirmation yet:
+  the existing fastboot-path log (built Mon Dec 28 10:09:15 2026, with
+  `update_plane_fb -22` and janky touch/theme/vibrator) is from the run-10
+  build, and run-10 tested the run-8 DRM startup fixes. Run-11 contributes
+  the `recovery/root/**` VINTF, SELinux/init/restorecon, ueventd and boot
+  AIDL rc repairs plus the audited `update_plane_fb()` blank-state guard in
+  `tools/patch_graphics_drm.py` (keeping the run-8 patch transforms and
+  expanded diagnostic payload: `0x80000` klog, `0xA0000` adbd,
+  `0xC0000`/`0xE0000` adbd-late added to `0x20000`/`0x40000`/`0x60000`).
+  **Historical GitHub Actions run-7 build
   `52072117086` (commit `4afbb04`) completed 2026-12-27T07:58:10Z; the build
   step succeeded and artifact `OrangeFox-RMX3834-fox_12.1-run-7-1` was
   uploaded.** Run-7 was later tested on RMX3834 hardware: userspace is alive,
@@ -40,12 +67,13 @@ device tree. Keep these facts current as hardware/CI verification advances.
   confirmed a repacked stock `vendor_boot` boots recovery on RMX3834 and a
   local stock repack reproduces stock byte-for-byte, clearing the repack
   tooling but not proving the freeze root cause. See
-  [Hardware status](#hardware-status-run-5-freeze-run-7-findings-and-run-8-pending-test),
+  [Hardware status](#hardware-status-run-5-freeze-run-7-findings-run-11-normal-recovery-results-and-run-12-pending),
   [USB configfs overlay fix](#usb-configfs-overlay-fix-committed-built-run-7-hardware-observed),
   [Run-7 diagnostic build](#run-7-diagnostic-build),
   [Run-8 graphics DRM patch and diagnostics](#run-8-graphics-drm-patch-and-diagnostics),
+  [Run-11 VINTF, SELinux/init, ueventd and DRM guard](#run-11-vintf-selinuxinit-ueventd-and-drm-guard),
   and
-  [Run-11 VINTF, SELinux/init, ueventd and DRM guard](#run-11-vintf-selinuxinit-ueventd-and-drm-guard).
+  [Run-12 linker config, service environment/SELinux and boot AIDL repair](#run-12-linker-config-service-environmentselinux-and-boot-aidl-repair).
 
 ## Hard constraints and working style
 
@@ -152,15 +180,34 @@ sequential:
     `OVERLAY_AUDIT.md` + `AGENTS.md` (CI run-6 build commit);
   - `31563c2`: `tools/prepare_recovery.py` accounting fix + regression tests;
   - `556ec64`: run-6 artifact verification and LK audit.
+  - `bd4dbce`, `7ea9263`, `34c65fd`: run-11 (decryption SELinux/VINTF fixes,
+    DRM blank guard, GitLab CI, hosted xlarge runner, build-stage nounset fix)
+    pushed to GitLab `origin/orangefox`.
 - Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox`. Latest
-  recorded CI build commit is `4afbb04` (run 7); prior recorded state was
-  `556ec64` (run-6 audit). Run-11 changes (audited
-  `tools/patch_graphics_drm.py` blank-state guard, expanded `rmx3834-diag.sh`
-  slots, updated verifier/tests, VINTF/SELinux/init/ueventd overlay, GitLab
-  CI files, fail-closed validator and docs) are prepared locally and are
-  **not built or committed yet**; run-10 hardware testing confirmed the run-8
-  DRM startup fixes while exposing the failures run-11 addresses. Run-5 build
-  commit was `d8112cf`.
+  recorded CI build is run-11 on commit
+  `34c65fd8c67c21da5df36f352765ad2a65d5c949` (`bd4dbce`, `7ea9263`, `34c65fd`
+  pushed to GitLab `origin/orangefox`): pipeline `3258401560` / build job
+  `19376042905` succeeded on `saas-linux-xlarge-amd64`; artifact
+  `OrangeFox-RMX3834-fox_12.1-run-11-1-artifacts.zip` was downloaded and
+  verified under `/opt/rmx3834/rmx3834-artifacts/run-11/` (build summary:
+  commit `34c65fd`, `run_number: 11`, job `19376042905`, pipeline
+  `3258401560`). Historical run-7 build commit was `4afbb04`; prior recorded
+  state was `556ec64` (run-6 audit); run-5 build commit was `d8112cf`.
+  Run-11 was hardware-tested on normal recovery (live logs under
+  `.../run-11/live/`; `recovery.log` header built Tue Dec 29 04:51:35 2026,
+  pid 290): it reached OrangeFox splash/UI with DRM rendering, then stalled
+  at decryption with `Using additional fstab for decryption
+  /etc/additional.fstab`; logcat shows the keymint loader failure
+  (`__buffer_bound_check` plus rootfs `/system/etc/ld.config.txt` `getattr`
+  denial), gatekeeper Trusty `err=110`, and the boot AIDL
+  `__libcpp_verbose_abort` crash-loop. Run-11's fastboot blank-state-guard
+  path is still unconfirmed: the existing fastboot-path log (built Mon Dec 28
+  10:09:15 2026, with `update_plane_fb -22` and janky touch/theme/vibrator)
+  is from the run-10 build, which tested the run-8 DRM startup fixes. Run-12
+  changes (linker-config, keymint/gatekeeper env/SELinux and disabled boot
+  AIDL overlay fixes plus run-12 validator/tests/build-summary checks and
+  docs) are prepared locally and are **not built and not tested on
+  hardware**.
 - Build-config audit found **no makefile defect**.
 - CI (GitLab, [`.gitlab-ci.yml`](.gitlab-ci.yml)):
   - `validate` job (stage `validate`, `python:3.11-slim`, timeout 30 min,
@@ -177,7 +224,7 @@ sequential:
     `bash ci/build_orangefox.sh`. Artifacts upload `when: always` from
     `artifacts/` as
     `OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT}` with 14-day
-    expiry. `RUN_NUMBER` defaults to `11` and `RUN_ATTEMPT` to `1`; override
+    expiry. `RUN_NUMBER` defaults to `12` and `RUN_ATTEMPT` to `1`; override
     via pipeline variables for the next run. `REFERENCE_VENDOR_BOOT_URL` and
     `OF_DEFAULT_KEYMASTER_VERSION` are optional pipeline variables; the former
     GitHub artifact route (`REFERENCE_VENDOR_BOOT_ARTIFACT` /
@@ -217,14 +264,28 @@ sequential:
     verify step failed only on the verifier path bug fixed locally; run-7 was
     later tested on hardware (see
     [Run-7 hardware findings](#run-7-hardware-findings)).
-  - **Run 11 prepared, not built:** the GitLab CI `build-orangefox` job
-    / `ci/build_orangefox.sh` applies the audited `graphics_drm.cpp` patch
-    (including the run-11 blank-state guard), verifies the expanded diagnostic
-    payload, and ships the run-11 VINTF/SELinux/init/ueventd overlay. Run-10
-    hardware tested the run-8 DRM startup fixes; run-11 has not been
-    dispatched or tested on device.
+  - **GitLab CI run 11 built/tested; run 12 pending:** run-11 commits
+    `bd4dbce`, `7ea9263` and `34c65fd` built in GitLab pipeline `3258401560`
+    / job `19376042905` on `saas-linux-xlarge-amd64`; artifact
+    `OrangeFox-RMX3834-fox_12.1-run-11-1-artifacts.zip` was verified under
+    `/opt/rmx3834/rmx3834-artifacts/run-11/`. Run-11 was hardware-tested on
+    normal recovery (live logs in `.../run-11/live/`; `recovery.log` header
+    built Tue Dec 29 04:51:35 2026, pid 290): it reached the OrangeFox
+    splash/UI with DRM rendering, then stalled at decryption with `Using
+    additional fstab for decryption /etc/additional.fstab`; logcat shows the
+    keymint loader failure (`__buffer_bound_check` + rootfs
+    `/system/etc/ld.config.txt` `getattr` denial), gatekeeper Trusty
+    `err=110` and the boot AIDL `__libcpp_verbose_abort` crash-loop. Run-10
+    tested the run-8 DRM startup fixes and exposed the fastboot-path `-22`
+    failure; run-11's fastboot blank-state-guard path remains unconfirmed
+    (the existing fastboot-path log built Mon Dec 28 10:09:15 2026 with
+    `update_plane_fb -22` and janky touch/theme/vibrator is from the run-10
+    build). Run-12 (linker-config/service-env/SELinux/disabled-boot-AIDL
+    overlay fixes) is prepared locally, statically validated, and
+    not yet built or tested on hardware. Gatekeeper Trusty TA `err=110`
+    remains unresolved and may block `keystore2`/decryption.
 
-## Hardware status: run-5 freeze, run-7 findings and run-8 pending test
+## Hardware status: run-5 freeze, run-7 findings, run-11 normal-recovery results and run-12 pending
 
 **User correction:** stock recovery is reachable **ONLY when stock
 `vendor_boot` is flashed**. After flashing a custom `vendor_boot`, reboot or
@@ -245,8 +306,23 @@ Run-7 build `52072117086` was subsequently tested on hardware and reached
 userspace, but display DRM failed with `-22` (`-EINVAL`) and `adbd` kept
 restarting; run-8 targeted those findings and run-10 hardware testing
 confirmed the run-8 DRM startup fixes while exposing the blanked-fastboot
-`-22` and normal-recovery VINTF/SELinux/init/ueventd failures. Run-11 addresses
-those and remains untested on device.
+`-22` and normal-recovery VINTF/SELinux/init/ueventd failures. Run-11 was
+built on GitLab CI (pipeline `3258401560` / job `19376042905`, commit
+`34c65fd`) and hardware-tested on normal recovery (live logs under
+`/opt/rmx3834/rmx3834-artifacts/run-11/live/`; header built Tue Dec 29
+04:51:35 2026, pid 290): it reached the OrangeFox splash/UI with DRM
+rendering, then stalled at decryption with `Using additional fstab for
+decryption /etc/additional.fstab`, with logcat showing the keymint loader
+failure (`__buffer_bound_check` + rootfs `/system/etc/ld.config.txt` `getattr`
+denial), gatekeeper Trusty `err=110` and the boot AIDL
+`__libcpp_verbose_abort` crash-loop. Run-11's fastboot blank-state-guard path
+remains unconfirmed (the existing fastboot log built Mon Dec 28 10:09:15 2026
+is from the run-10 build). Run-12 adds the linker-config, vendor-first
+keymint/gatekeeper env, recovery seclabel and disabled boot AIDL fixes (see
+[Run-12](#run-12-linker-config-service-environmentselinux-and-boot-aidl-repair))
+but is prepared locally and has not been built or tested on
+hardware. Gatekeeper Trusty TA `err=110` remains unresolved and may still
+block keystore2/decryption.
 
 ### Run-7 hardware findings
 
@@ -420,12 +496,12 @@ hardware.
   legacy file has audited error-path defects and no RMX3834 validation;
   static validator warns only because optional
   `issue_atomic/graphics_drm.cpp` is absent.
-- Overlay provenance: `recovery/root/` has 44 files / 2,590,149 B (22 curated
+- Overlay provenance: `recovery/root/` has 45 files / 2,591,263 B (23 curated
   config/rc/VINTF/SELinux/ueventd/fstab/flags/diagnostic files + 22 stock
   closure binaries); per-file hashes and rationale are in
-  `recovery/OVERLAY_AUDIT.md` (run-11 changes in section 14). The stock merge
-  tooling is `tools/prepare_recovery.py` with `extract_ramdisk.py` and
-  `lz4_legacy.py`.
+  `recovery/OVERLAY_AUDIT.md` (run-11 changes in section 14, run-12 changes
+  in section 15). The stock merge tooling is `tools/prepare_recovery.py` with
+  `extract_ramdisk.py` and `lz4_legacy.py`.
 - Build-config audit found no makefile defect.
 
 ## Run-7 diagnostic build
@@ -533,9 +609,28 @@ normal-recovery VINTF/SELinux/init/ueventd failures addressed by run-11.
 
 Run-11 responds to the run-10 normal-recovery failures in
 `recovery/OVERLAY_AUDIT.md` section 14 and the fastboot blanked DRM failure in
-`recovery/DRM_UI_AUDIT.md`. It is **prepared but not yet built or tested on
-RMX3834 hardware**.
+`recovery/DRM_UI_AUDIT.md`. Run-11 was built on GitLab CI and tested on
+RMX3834 normal-recovery hardware; run-12 builds on these overlay checks and
+fixes the failures observed in that run-11 test.
 
+- **Build/hardware results:** commits `bd4dbce`, `7ea9263`, `34c65fd` were
+  pushed to GitLab `origin/orangefox`; pipeline `3258401560` / build job
+  `19376042905` succeeded on `saas-linux-xlarge-amd64` at commit `34c65fd`,
+  and artifact `OrangeFox-RMX3834-fox_12.1-run-11-1-artifacts.zip` was
+  downloaded/verified under `/opt/rmx3834/rmx3834-artifacts/run-11/`
+  (build summary: commit `34c65fd`, `run_number: 11`, job `19376042905`,
+  pipeline `3258401560`). Normal-recovery hardware test live logs are under
+  `/opt/rmx3834/rmx3834-artifacts/run-11/live/`; `recovery.log` header says
+  built Tue Dec 29 04:51:35 2026, pid 290. Run-11 reached the OrangeFox
+  splash/UI with DRM rendering, then stalled at decryption with `Using
+  additional fstab for decryption /etc/additional.fstab`; logcat shows the
+  keymint loader failure (`__buffer_bound_check` + rootfs
+  `/system/etc/ld.config.txt` `getattr` denial), gatekeeper Trusty `err=110`
+  and boot AIDL `__libcpp_verbose_abort` crash-loop. These are the failures
+  run-12 targets. Run-11's fastboot blank-state-guard path has no hardware
+  confirmation: the existing fastboot-path log (built Mon Dec 28 10:09:15
+  2026, with `update_plane_fb -22` and janky touch/theme/vibrator) is from
+  the run-10 build, which tested the run-8 DRM startup fixes.
 - **VINTF:** `vendor/etc/vintf/manifest.xml` (`version="1.0"`,
   `type="device"`) declares AIDL `android.hardware.boot.IBootControl/default`
   and `vendor.sprd.hardware.boot.IUniBootControl/default`; legacy
@@ -566,14 +661,24 @@ RMX3834 hardware**.
   in patched `graphics_drm.cpp` and records `drm_blank_state_guard` and
   `run11_vintf_selinux_ueventd_overlay` in build summary/artifact markers.
 
-Hardware validation required (none done yet):
+Hardware validation status:
 
-- Normal recovery (`adb reboot recovery`): reach OrangeFox UI and decrypt
-  `/data` with `keystore2`/KeyMint 2.0/Gatekeeper/Trusty working; verify
-  VINTF/service registration and no relevant SELinux denials.
-- Fastboot path: UI renders normally without repeated `update_plane_fb` /
-  `Atomic commit failed ret=-22` while blanked; check recovery log/misc slots.
-- ueventd: no `Operator_Bin` or `/sys/class/modem/*` parse errors.
+- Normal recovery (`adb reboot recovery`): run-11 reached the OrangeFox UI
+  with DRM rendering, then stalled at decryption (`Using additional fstab for
+  decryption /etc/additional.fstab`); keymint loader failure (`__buffer_bound_check`
+  + rootfs `/system/etc/ld.config.txt` `getattr` denial), gatekeeper Trusty
+  `err=110` and boot AIDL `__libcpp_verbose_abort` crash-loop were observed.
+  `/data` decryption and a working `keystore2`/KeyMint 2.0/Gatekeeper/Trusty
+  stack were not achieved; run-12 targets these failures but is unverified on
+  hardware.
+- Fastboot path: still needs hardware confirmation on a run-11 or run-12
+  build; the existing fastboot-path log built Mon Dec 28 10:09:15 2026 with
+  `update_plane_fb -22` and janky touch/theme/vibrator is from the run-10
+  build (run-10 tested the run-8 DRM startup fixes). UI must render without
+  repeated `update_plane_fb` / `Atomic commit failed ret=-22` during blanked
+  redraws.
+- ueventd: no `Operator_Bin` or `/sys/class/modem/*` parse errors still need
+  confirmation.
 
 Known limits:
 
@@ -582,12 +687,18 @@ Known limits:
 - Vibrator requires an OrangeFox `events.cpp`/FF-input fix (no timed_output
   sysfs node).
 - Torch path is unproven (OCP8137 exposes no LED-class sysfs); do not guess.
-- Touch jank: touch driver initializes cleanly; reassess after the DRM guard.
-- No run-11 hardware evidence exists yet; do not claim fixes verified.
+- Touch jank: the run-10 fastboot-path log (built Mon Dec 28 10:09:15 2026)
+  showed janky touch/theme/vibrator; the touch driver initializes cleanly and
+  the cause is unproven; reassess after a hardware test of the run-11
+  blank-state guard's fastboot path.
+- Run-11 normal-recovery hardware evidence shows UI/DRM rendering works but
+  decryption is blocked by the keymint loader/ld.config failure, gatekeeper
+  Trusty `err=110` and boot AIDL crash-loop; do not claim decryption,
+  gatekeeper, boot AIDL or the fastboot blank-state guard fixed.
 
 GitLab CI usage/capacity: the automatic `validate` job is untagged (small free
 GitLab.com hosted runner) and runs unit tests, `py_compile`, `bash -n` and the
-107-check validator; `build-orangefox` is manual-only (`RUN_NUMBER=11`,
+112-check validator; `build-orangefox` is manual-only (`RUN_NUMBER=12`,
 `RUN_ATTEMPT=1`, artifacts 14 days) and tagged `saas-linux-xlarge-amd64`
 (GitLab.com hosted xlarge: 16 vCPU, 64 GB RAM, 200 GB storage). That tag
 requires GitLab Premium/Ultimate or a trial; on the free plan the build job
@@ -596,17 +707,69 @@ enforced before sync) but is below the 300 GB recommended full build
 environment; RAM is above 32 GB. For a self-managed runner, adjust `tags:` and
 provide ~300 GB disk, sufficient RAM, 6h timeout and one build at a time.
 
+## Run-12 linker config, service environment/SELinux and boot AIDL repair
+
+Run-12 responds to the run-11 normal-recovery failures in
+`recovery/OVERLAY_AUDIT.md` section 15. Run-11 was built (GitLab pipeline
+`3258401560` / job `19376042905`, commit `34c65fd`) and hardware-tested on
+normal recovery: it reached the OrangeFox splash/UI with DRM rendering, then
+stalled at decryption with the keymint loader failure
+(`__buffer_bound_check` plus rootfs `/system/etc/ld.config.txt` `getattr`
+denial), gatekeeper Trusty `err=110`, and boot AIDL `__libcpp_verbose_abort`
+crash-loop. Run-12 is **prepared locally and statically validated,
+but has not been built or tested on RMX3834 hardware yet**; the gatekeeper
+Trusty TA timeout `err=110` remains unresolved and may still block
+`keystore2`/decryption.
+
+- **Linker config:** `recovery/root/init.recovery.ldconfig.rc` exports
+  `LD_CONFIG_FILE /linkerconfig/ld.config.txt` in `on fs` (run-11 logcat
+  observed the `hal_keymint_default` `avc: denied { getattr }` on rootfs
+  `/system/etc/ld.config.txt`; `/linkerconfig/ld.config.txt` is
+  `linkerconfig_file`). The `/system/etc/ld.config.txt` content/hash is
+  unchanged; `[recovery]` stays system-only and `[vendor]` stays vendor-first.
+- **Keymint/gatekeeper environment and SELinux:** both rc files set
+  `seclabel u:r:recovery:s0` and
+  `setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/system/lib64`.
+  `tee_rpc.rc` (`u:r:tee:s0`) and `trusty-default.rc` were audited and left
+  unchanged.
+- **Boot AIDL services disabled:** both boot AIDL rc overrides add `disabled`
+  (keeping service/class/user/group/seclabel/interface lines) to stop the
+  ~5 s crash-loop from missing `__libcpp_verbose_abort` in the built
+  `/system/lib64/libc++.so`; boot control is not required by
+  recovery/decryption.
+- **No sepolicy/libc++ replacement:** no policy or `/system/lib64/libc++.so`
+  replacement is made; the validator rejects new sepolicy/CIL/libc++
+  artifacts in the overlay or build script.
+- **Validator/CI/tests:** `ci/validate_static.py` requires the linker export,
+  keymint/gatekeeper seclabel plus vendor-first setenv, both boot AIDL
+  services disabled, audit section 15, and no sepolicy/libc++ replacement
+  (112 checks total); `tests/test_validate_static.py` adds run-12 mutation
+  fixtures and the `RUN_NUMBER=12` check; `ci/build_orangefox.sh` requires the
+  run-12 overlay files/contract and records
+  `run12_linkerconfig_env_selinux_boot_overlay` in `BUILD_SUMMARY.txt`;
+  `.gitlab-ci.yml` defaults `RUN_NUMBER` to `"12"`.
+
+Manual candidate keymint diagnostics with the new environment logged the four
+service instances, but that was not init-managed proof and did not prove
+end-to-end decryption. Hardware validation is still required: init-managed
+keymint/gatekeeper startup under the new env/seclabel, absence of loader/
+SELinux denials, gatekeeper Trusty TA connectivity (`err=110` currently
+unresolved), and status of keystore2/`/data` decryption. Run-12 is unverified
+on hardware; do not claim fixed until observed.
+
 ## Validation and tooling state
 
 - Static validator:
   `PYTHONDONTWRITEBYTECODE=1 python3 ci/validate_static.py`
-  **PASS: 107 passed, 0 failed, 1 expected warning** (absent optional
+  **PASS: 112 passed, 0 failed, 1 expected warning** (absent optional
   `issue_atomic/graphics_drm.cpp`), including the run-11 VINTF,
-  SELinux/init/restorecon, ueventd and DRM-guard checks.
+  SELinux/init/restorecon, ueventd and DRM-guard checks plus the run-12
+  linker-config, keymint/gatekeeper env/SELinux, disabled boot AIDL, audit
+  section 15 and sepolicy/libc++ replacement guards.
 - Unit tests including the run-8 diagnostic verifier, graphics DRM patcher
-  and run-11 static-validator mutation checks:
+  and run-11/run-12 static-validator mutation checks:
   `RMX3834_SKIP_STOCK_TESTS=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v`
-  **74 tests OK (25 skipped)** on the maintainer host without the `lz4` CLI or
+  **82 tests OK (25 skipped)** on the maintainer host without the `lz4` CLI or
   `g++`; LZ4-image, compiler-stub and stock-fixture tests skip automatically
   where unavailable/off the maintainer environment. The recorded run-7 local
   verifier fix passed 9/9.
@@ -617,23 +780,32 @@ provide ~300 GB disk, sufficient RAM, 6h timeout and one build at a time.
   dirs, and fails closed on the 45 GiB capacity check.
 - Run-7 artifact ready at
   `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/`; build commit is
-  `4afbb04`. Clean up any new cache/scratch before commits; do not leave
-  unrelated files modified.
+  `4afbb04`. Run-11 artifact ready at
+  `/opt/rmx3834/rmx3834-artifacts/run-11/` (zip verified; extracted under
+  `extracted/`; live normal-recovery logs under `live/`); build commit is
+  `34c65fd` (GitLab pipeline `3258401560` / job `19376042905`). Clean up any
+  new cache/scratch before commits; do not leave unrelated files modified.
 
 ## Next steps
 
-1. Commit and start the manual GitLab CI `build-orangefox` job for run-11 on
+1. Commit and start the manual GitLab CI `build-orangefox` job for run-12 on
    the `saas-linux-xlarge-amd64` runner (requires GitLab Premium/Ultimate or a
    trial; or adjust tags for a self-managed runner, or run
    `bash ci/build_orangefox.sh` on a runner meeting the disk/RAM
    requirements), then hardware-test the resulting artifact on RMX3834:
    validate normal recovery reaches UI/decrypts `/data` with
-   keystore/keymint working, fastboot path renders UI without
-   `update_plane_fb -22`, and extract `misc` slots `0x80000` (klog),
+   keystore/keymint/gatekeeper working (note the unresolved gatekeeper Trusty
+   TA `err=110` timeout may still block this), fastboot path renders UI
+   without `update_plane_fb -22`, and extract `misc` slots `0x80000` (klog),
    `0xA0000` / `0xC0000` / `0xE0000` (adbd/adbd-late) plus
    `0x20000`/`0x40000`/`0x60000`; check DRM display and stable USB enumeration
-   (`18d1:d001` ADB/sideload or `18d1:4ee0` fastboot). Run-11 is not yet
-   built/tested on device; do not claim fixed on hardware until verified.
+   (`18d1:d001` ADB/sideload or `18d1:4ee0` fastboot). Run-11 was built and
+   normal-recovery-tested (reached OrangeFox splash/UI with DRM rendering,
+   then stalled at decryption on the keymint loader/ld.config failure,
+   gatekeeper Trusty `err=110` and boot AIDL crash-loop); its fastboot
+   blank-state-guard path remains unconfirmed (the existing fastboot-path log
+   is from the run-10 build). Run-12 is not yet built or tested on device; do
+   not claim fixed on hardware until verified.
 2. Follow-up LK/kernel framing audit is **complete** (evidence above): run-6's
    PLATFORM(4) + RECOVERY layout is not a boot blocker by itself. Do not revisit
    repack unless new evidence proves a blocker.

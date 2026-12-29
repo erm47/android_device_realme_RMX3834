@@ -1,7 +1,13 @@
+# Run-12: disabled to stop the ~5 s init crash-loop.  The stock binary
+# requires __libcpp_verbose_abort from a newer libc++ than the built
+# /system/lib64/libc++.so provides, and no vendor libc++ exists.  Boot
+# control is not required by recovery or decryption; re-enable only with a
+# compatible libc++.
 service vendor.sprd.boot-aidl-V1-recovery /system/bin/hw/vendor.sprd.hardware.boot-service.default_recovery
     class early_hal
     user root
     group root
     seclabel u:r:recovery:s0
+    disabled
     interface aidl vendor.sprd.hardware.boot.IUniBootControl/default
 

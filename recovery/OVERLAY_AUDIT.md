@@ -1790,3 +1790,212 @@ No build, flashing or device test was performed. Run-11 hardware behavior
 VINTF matching and the DRM fix preservation) remains unverified on the
 device; the three static-validator failures are solely the intentionally
 removed `.github` files and outside owned scope.
+
+## 15. Run-12 linker config, service environment/SELinux and boot AIDL repair
+
+Run 12 targets normal recovery boot (`adb reboot recovery`) on RMX3834
+OrangeFox by fixing the `LD_CONFIG_FILE` target, vendor-first library
+resolution for the keymint/gatekeeper recoveries, recovery-domain SELinux
+labels, and the boot AIDL crash-loop. Only `recovery/root/**` and this
+audit file are edited; there are no commits, pushes, downloads, flashes,
+reboots or persistent device changes. OrangeFox recovery/adbd/su and the
+existing DRM fix are untouched. Target diagnostics were restricted to
+serial `YOUR_DEVICE_SERIAL` (read-only or temporary `/tmp`); the unrelated
+`<private-lan-ip>:5555` transport was never accessed.
+
+### 15.1 Root causes and decisions
+
+1. **`LD_CONFIG_FILE` pointed at the rootfs copy.**
+   The generated baseline `init.recovery.ldconfig.rc` is:
+   `on fs` / `export LD_CONFIG_FILE /system/etc/ld.config.txt`.
+   On the target, `/system/etc/ld.config.txt` is labeled `rootfs` and
+   `/linkerconfig/ld.config.txt` is labeled `linkerconfig_file`; both are
+   1915 B and share SHA-256
+   `7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18`.
+   Run-11 logs show `hal_keymint_default` (103 events),
+   `hal_gatekeeper_default` (17 events) and one `u:r:tee:s0` event denied
+   `getattr` on `/system/etc/ld.config.txt` with `permissive=0`.
+   OrangeFox `init.rc` copies the overlay `ld.config.txt` to
+   `/linkerconfig/ld.config.txt` with label `linkerconfig_file`, so the
+   new overlay `init.recovery.ldconfig.rc` exports that path instead.
+   `[recovery]` keeps its system-only path; `[vendor]` keeps vendor-first
+   order `/vendor/${LIB}`, `/vendor/${LIB}/hw`, `/system/${LIB}`.
+   `/system/etc/ld.config.txt` itself is byte-unchanged. Its stale header
+   comment still names the old export path; the comment is not edited to
+   avoid touching the file content/hash and has no runtime effect.
+
+2. **Global `LD_LIBRARY_PATH` was system-first.**
+   Run-11 shell and service environments (for example PIDs 291, 295 and
+   adbd) had `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64/hw` and
+   `LD_CONFIG_FILE=/system/etc/ld.config.txt`. Under that order keymint
+   resolved system copies of `libkeymaster_messages.so` and `libkeymint.so`
+   and failed with missing symbol
+   `_ZN9keymaster20__buffer_bound_checkEPKhS1_m` (exported by vendor
+   `libkeymaster_messages.so` and `libkeymaster_portable.so`); gatekeeper
+   resolved system `android.hardware.gatekeeper@1.0.so` and
+   `libgatekeeper.so`, both differing from the vendor copies. The keymint
+   closure has four differing duplicate basenames
+   (`lib_android_keymaster_keymint_utils.so`, `libkeymaster_messages.so`,
+   `libkeymint.so`, plus the vendor-only NDK/trusty libraries); gatekeeper
+   has two (`android.hardware.gatekeeper@1.0.so`, `libgatekeeper.so`) plus
+   vendor-only `libtrusty.so`. Target read-only linker resolution with
+   `LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/hw:/system/lib64` mapped
+   all differing duplicates and vendor-only libraries to `/vendor/lib64`
+   and system-only libraries (`libbase`, `libbinder_ndk`, `libhardware`,
+   `liblog`, `libutils`, `libc++`, `libc`, `libm`, `libdl`) to
+   `/system/lib64` for both services.
+   - keymint and gatekeeper service blocks now set
+     `setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/system/lib64`.
+   - A captured manual candidate keymint run with
+     `LD_CONFIG_FILE=/linkerconfig/ld.config.txt` and vendor-first
+     `LD_LIBRARY_PATH` logged `Adding service instance:` for
+     `IKeyMintDevice/default`, `ISecureClock/default`,
+     `ISharedSecret/default` and `IRemotelyProvisionedComponent/default`,
+     and `servicemanager` logged `Found ... in device VINTF manifest.`
+     This was a manual test, not an init-managed service: no persistent
+     process or `/proc/<pid>/maps` context proof was captured, and it is
+     not proof of end-to-end decryption.
+   - `tee_rpc` audit: NEEDED closure is `liblog.so`, `libcutils.so`,
+     `libtrusty.so`, `libc++.so`, `libc.so`, `libm.so`, `libdl.so`.
+     Only `libtrusty.so` is vendor-only (no duplicate basenames); the
+     service ran alive in run-11 under `u:r:tee:s0` in
+     `tipc_read_iter`. Built policy already allows `tee` access to
+     `linkerconfig_file`; the `LD_CONFIG_FILE` fix removes its rootfs
+     `getattr` denial. No service env change is justified for `tee_rpc.rc`.
+   - `trusty-default` audit: `vendor.sprd.hardware.trusty-service` needs
+     vendor-only `vendor.sprd.hardware.trusty-V1-ndk.so`,
+     `vendor.sprd.hardware.trusty-impl.so` and `libtrusty.so`, and has one
+     differing duplicate `libclang_rt.ubsan_standalone-aarch64-android.so`
+     (system vs vendor). It ran alive in run-11 under `u:r:recovery:s0`
+     with the default environment resolving the system ubsan runtime; no
+     failure or denial attributable to that duplicate was observed.
+     Therefore `trusty-default.rc` is left unchanged under the
+     add-only-with-evidence rule; revisit only if a future run shows a
+     vendor-service crash tied to the ubsan runtime.
+   - The proposed syntax change from `setenv` to `env` was verified and
+     rejected: target stock
+     `/system/etc/init/android.hardware.boot@1.0-service.rc` line 4 and
+     `android.hardware.boot@1.2-service.rc` line 7 use
+     `setenv LD_LIBRARY_PATH ...`; the built init contains
+     `android::init::ServiceParser::ParseSetenv` at `0x104e10` and the
+     option keyword `setenv`; `Service::Start()` child env loop calls
+     `setenv@plt` at `0xd7cbc` with overwrite `w2=1` before
+     `ExpandArgsAndExecv` calls `execv@plt` at `0xd8130`. So service
+     `setenv` overrides inherited global `export` values while preserving
+     the global OrangeFox paths for recovery/twrp/adbd.
+
+3. **SELinux domain transitions denied gatekeeper/keymint registration.**
+   Gatekeeper and keymint rc files had no `seclabel`; init transitioned
+   them to `u:r:hal_gatekeeper_default:s0` and
+   `u:r:hal_keymint_default:s0`, while `trusty-default.rc` already used
+   `u:r:recovery:s0`. Run-11 evidence includes a gatekeeper binder `call`
+   denial to `u:r:recovery:s0` (`permissive=0`), and both `hal_*` domains
+   had rootfs `ld.config.txt` `getattr` denials. Built policy marks
+   `recovery` `typepermissive`, and an explicit `seclabel` overrides
+   init->domain transitions. Both services now add
+   `seclabel u:r:recovery:s0`, matching `trusty-default.rc` and avoiding
+   any policy change. Class, user and group lines are unchanged.
+   `tee_rpc.rc` keeps its existing `seclabel u:r:tee:s0`; it did not show
+   a block or denial requiring a domain change.
+
+4. **Boot AIDL services crash-looped on missing libc++ ABI.**
+   Run-11 logs show both
+   `/system/bin/hw/android.hardware.boot-service.default_recovery` and
+   `/system/bin/hw/vendor.sprd.hardware.boot-service.default_recovery`
+   failing every ~5 s with
+   `cannot locate symbol "_ZNSt3__122__libcpp_verbose_abortEPKcz"`.
+   `/vendor/lib64/libc++.so` and `/vendor/lib64/hw/libc++.so` do not
+   exist, and the built `/system/lib64/libc++.so` lacks that newer ABI.
+   Replacing `/system/lib64/libc++.so` would affect the whole recovery
+   and is deliberately rejected without full symbol/NEEDED proof.
+   Both overlay service files now add `disabled` with an explanatory
+   comment; class/user/group/seclabel and AIDL interface lines remain.
+   Boot control is not required by recovery/decryption. VINTF manifests
+   are unchanged.
+
+5. **Gatekeeper Trusty TA timeout is separate and unresolved.**
+   Run-11 and candidate diagnostic logs show repeated
+   `libtrusty: tipc_connect: can't connect to tipc service
+   "com.android.trusty.gatekeeper" (err=110)` followed by
+   `TrustyGateKeeper: try connect gatekeeper ta count0..4`,
+   `Error initializing trusty session: -110` and
+   `Could not register service for Gatekeeper 1.0 (trusty)
+   (-2147483648)`. Moving gatekeeper to `u:r:recovery:s0` removes the
+   SELinux binder-call denial, and vendor-first env selects vendor
+   libraries, but neither proves TA connectivity. The `err=110` timeout
+   may still block keystore2/decryption and is recorded as an open
+   blocker, not claimed fixed.
+
+### 15.2 Run-12 changed/new file inventory
+
+| Path under `recovery/root/` | Change | Mode | Bytes / lines | SHA-256 |
+| --- | --- | --- | --- | --- |
+| `init.recovery.ldconfig.rc` | new | 0644 | 272 B / 5 | `d012f58b64e770348c37e017d8ed4b2c346f06a1679d274e02cd5e65dc16a169` |
+| `vendor/etc/init/android.hardware.security.keymint@2.0-unisoc.service.trusty.rc` | modified | 0644 | 321 B / 9 | `52479ea4d7a8fe0cacce221513787eebd9b333c7af30909e8d3e058d5c840af0` |
+| `vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc` | modified | 0644 | 240 B / 6 | `01029ab02448dfb0977ccbd178b4a303c6655d156ae031cfd3ee9fb80d11ccb8` |
+| `system/etc/init/android.hardware.boot-service.default_recovery.rc` | modified | 0644 | 551 B / 13 | `976ce543ef3e60911106603816650f298c65ac8ab7c2c5ca1d75fcd98bd3b54b` |
+| `system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc` | modified | 0644 | 576 B / 13 | `6e7d932475685d8e2eccd1934f00e613d57ca380749c6f91a1ae55bdcc4e46bf` |
+
+Unchanged reference files: `vendor/etc/init/tee_rpc.rc` (115 B, SHA-256
+`934182f7a90b155219b0ea199993de57a7633e4e6c85caf5e45576e69b534810`),
+`vendor/etc/init/trusty-default.rc` (171 B, SHA-256
+`c548aee15460d2d71a3889ddd786cd713d507aae1ed8a0b4eabd0824507e3756`)
+and `system/etc/ld.config.txt` (1915 B, SHA-256
+`7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18`).
+
+### 15.3 Run-12 verification performed
+
+- Overlay protection: all 45 files under `recovery/root/` pass
+  `prepare_recovery.overlay_is_protected(rel, kind)` as allowed (0
+  protected/skipped); specifically `init.recovery.ldconfig.rc` is allowed
+  because `_is_top_level_nonrecovery_init` excludes `init.recovery.*`.
+- Merge/replacement check: a temporary synthetic CPIO + generated
+  `init.recovery.ldconfig.rc` baseline simulation using
+  `prepare_recovery.prepare(...)` with the real `recovery/root` overlay
+  produced `overlay_applied: 45`, `overlay_unchanged: 0`,
+  `overlay_skipped_protected: 0`, mode `0644` and SHA-256
+  `d012f58b64e770348c37e017d8ed4b2c346f06a1679d274e02cd5e65dc16a169`,
+  confirming the overlay replaces the generated/staged file.
+- RC/XML checks: all 6 overlay XML manifests parse with `ElementTree`;
+  all 11 overlay rc files pass active-line token checks (`setenv` has
+  three tokens, `seclabel` has two; quotes and service/action lines
+  balanced).
+- Static validator: current tracked `ci/validate_static.py` gives
+  `107 passed, 0 failed, 1 warning` / `RESULT: PASS` (warning is the
+  expected optional absent `issue_atomic/graphics_drm.cpp`). The
+  historical `/tmp/rmx3834/validate_static.py --root .` additionally
+  reports `66 passed, 3 failed, 1 warning`; those three failures are only
+  the intentionally absent out-of-scope `.github` files.
+- Tests: `tests/test_ramdisk_tools.py` `Ran 19 tests ... OK (skipped=2)`;
+  `tests/test_validate_static.py` `Ran 17 tests ... OK`;
+  `tests/test_patch_graphics_drm.py` `Ran 13 tests ... OK (skipped=2)`;
+  `tests/test_verify_diag_image.py` `Ran 25 tests ... OK (skipped=19)`.
+- Live target diagnostics captured before disconnect:
+  `adb devices -l` listed serial `YOUR_DEVICE_SERIAL` in recovery; shell and
+  service env showed `LD_CONFIG_FILE=/system/etc/ld.config.txt` and
+  `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64/hw`; target linker
+  resolution with candidate env resolved vendor duplicates/library paths
+  as described above; manual candidate keymint run registered all four
+  service instances with servicemanager VINTF lookups. Gatekeeper TA
+  `err=110` persisted across retries. Last inspected device `/tmp` was
+  empty; device `/tmp` temporary files created by diagnostics were
+  cleaned. After diagnostics, serial `YOUR_DEVICE_SERIAL` disappeared from
+  `adb devices -l` (only the forbidden `<private-lan-ip>:5555` remained), so
+  final on-device cleanup/recheck and post-edit boot verification could
+  not be repeated.
+- Scope check: `git status --short` showed only the four modified files
+  and new `init.recovery.ldconfig.rc` under `recovery/root/`, plus this
+  audit file; no other path changed, no commit created.
+
+### 15.4 Open limitations
+
+No build, flash, reboot or post-edit device boot was performed. Run-12
+edits are statically verified and supported by pre-edit run-11 plus
+manual target diagnostics only; hardware UI/decryption reachability,
+init-managed keymint/gatekeeper persistence under the new env and
+`seclabel`, and keystore2 recovery remain unproven on hardware. The
+gatekeeper `com.android.trusty.gatekeeper` `err=110` timeout and
+registration failure remain unresolved and may still block decryption.
+The boot AIDL services are intentionally disabled pending a compatible
+libc++ solution. `tee_rpc` and `trusty-default` were audited and left
+unchanged; no policy or `/system/lib64/libc++.so` replacement was made.
