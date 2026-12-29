@@ -547,10 +547,10 @@ def check_gitlab_ci_config(root: Path, report: Report) -> None:
         report.ok(".gitlab-ci.yml invokes ci/build_orangefox.sh for the manual build")
     else:
         report.fail(".gitlab-ci.yml must invoke ci/build_orangefox.sh")
-    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?14["\']?\s*$', text):
-        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "14"')
+    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?15["\']?\s*$', text):
+        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "15"')
     else:
-        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "14"')
+        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "15"')
     if re.search(r"(?m)^\s*when:\s*manual\s*$", active):
         report.ok(".gitlab-ci.yml keeps the OrangeFox build job manual-only")
     else:
@@ -3560,8 +3560,8 @@ def check_run14_prop_override(root: Path, report: Report) -> None:
                 for raw in build_text.splitlines()
             )
             missing_wiring: List[str] = []
-            if 'RUN_NUMBER="${RUN_NUMBER:-14}"' not in build_active:
-                missing_wiring.append("RUN_NUMBER default 14")
+            if 'RUN_NUMBER="${RUN_NUMBER:-15}"' not in build_active:
+                missing_wiring.append("RUN_NUMBER default 15")
             for marker in (
                 "verify_run14_stage",
                 "RUN14_STATUS",
@@ -3582,9 +3582,652 @@ def check_run14_prop_override(root: Path, report: Report) -> None:
                 )
             else:
                 report.ok(
-                    "ci/build_orangefox.sh defaults RUN_NUMBER to 14, verifies "
+                    "ci/build_orangefox.sh defaults RUN_NUMBER to 15, verifies "
                     "prepared prop.default overrides 2026-11-01/2026-07-01 and "
                     "records run-14 summary fields"
+                )
+
+
+
+
+def check_run15_boot_hal(root: Path, report: Report) -> None:
+    """Validate run-15 per-service boot HAL compatibility libraries."""
+    expected_rel = "system/lib64/boot-compat"
+    expected_libs = ("libc++.so", "libbase.so")
+    expected_rc = (
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot@1.2-service.rc"
+    )
+    expected_service = "boot-hal-1-2"
+    expected_binary = "/system/bin/android.hardware.boot@1.2-service"
+    expected_interfaces = [
+        "interface android.hardware.boot@1.0::IBootControl default",
+        "interface android.hardware.boot@1.1::IBootControl default",
+        "interface android.hardware.boot@1.2::IBootControl default",
+    ]
+    expected_ld_path = (
+        "/system/lib64/boot-compat:/vendor/lib64:/vendor/lib:"
+        "/system/lib64:/system/lib:/sbin"
+    )
+    expected_setenv = "setenv LD_LIBRARY_PATH " + expected_ld_path
+    libcxx_sha = (
+        "794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78afd8a647dde5b69195"
+    )
+    libbase_sha = (
+        "404b929eb577c19d8b072be4fa1073ad99d7fd2fbf43ea6ef977e694b8c0c584"
+    )
+
+    prepare_tool = root / "tools" / "prepare_recovery.py"
+    prepare_errors: List[str] = []
+    if not prepare_tool.is_file():
+        prepare_errors.append("missing tools/prepare_recovery.py")
+    else:
+        prepare_text = read_text_safe(prepare_tool)
+        if prepare_text is None:
+            prepare_errors.append(
+                "tools/prepare_recovery.py is unreadable or binary"
+            )
+        else:
+            try:
+                tree = ast.parse(prepare_text, filename=str(prepare_tool))
+            except SyntaxError as exc:
+                prepare_errors.append(
+                    "tools/prepare_recovery.py has a Python syntax error: %s"
+                    % exc
+                )
+            else:
+                def literal_assignment(name: str):
+                    found = False
+                    value_out = None
+                    for node in tree.body:
+                        if isinstance(node, ast.Assign):
+                            targets = node.targets
+                            value = node.value
+                        elif isinstance(node, ast.AnnAssign):
+                            targets = [node.target]
+                            value = node.value
+                        else:
+                            continue
+                        if not any(
+                            isinstance(target, ast.Name)
+                            and target.id == name
+                            for target in targets
+                        ):
+                            continue
+                        found = True
+                        if value is not None:
+                            try:
+                                value_out = ast.literal_eval(value)
+                            except (ValueError, SyntaxError):
+                                value_out = None
+                        break
+                    return found, value_out
+
+                rel_found, rel_value = literal_assignment("BOOT_COMPAT_REL")
+                if not rel_found or rel_value != expected_rel:
+                    prepare_errors.append(
+                        "BOOT_COMPAT_REL %r, expected %r"
+                        % (rel_value, expected_rel)
+                    )
+                libs_found, libs_value = literal_assignment(
+                    "BOOT_COMPAT_LIBS"
+                )
+                if (
+                    not libs_found
+                    or not isinstance(libs_value, (tuple, list))
+                    or tuple(libs_value) != expected_libs
+                ):
+                    prepare_errors.append(
+                        "BOOT_COMPAT_LIBS %r, expected %r"
+                        % (libs_value, expected_libs)
+                    )
+                functions = {
+                    node.name: node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                }
+                compat_func = functions.get("_prepare_boot_compat")
+                if compat_func is None:
+                    prepare_errors.append(
+                        "lacks _prepare_boot_compat(root_fd, stock_dir, report)"
+                    )
+                else:
+                    args = [arg.arg for arg in compat_func.args.args]
+                    if (
+                        args != ["root_fd", "stock_dir", "report"]
+                        or compat_func.args.defaults
+                        or compat_func.args.kwonlyargs
+                        or compat_func.args.vararg is not None
+                        or compat_func.args.kwarg is not None
+                    ):
+                        prepare_errors.append(
+                            "_prepare_boot_compat signature %r, expected "
+                            "(root_fd, stock_dir, report)" % (args,)
+                        )
+                    segment = (
+                        ast.get_source_segment(prepare_text, compat_func) or ""
+                    )
+                    if "BOOT_COMPAT_LIBS" not in segment:
+                        prepare_errors.append(
+                            "_prepare_boot_compat does not iterate BOOT_COMPAT_LIBS"
+                        )
+                    if "BOOT_COMPAT_REL" not in segment:
+                        prepare_errors.append(
+                            "_prepare_boot_compat does not use BOOT_COMPAT_REL"
+                        )
+                    if "os.O_NOFOLLOW" not in segment:
+                        prepare_errors.append(
+                            "_prepare_boot_compat lacks O_NOFOLLOW safe opens"
+                        )
+                    if "PrepareError" not in segment:
+                        prepare_errors.append(
+                            "_prepare_boot_compat does not raise PrepareError"
+                        )
+                    for needle, label in (
+                        (
+                            "stock boot-compat library missing from extracted "
+                            "ramdisk",
+                            "missing-library fail-closed message",
+                        ),
+                        (
+                            "stock boot-compat library is not a regular file",
+                            "non-regular fail-closed message",
+                        ),
+                        (
+                            "stock boot-compat library is empty",
+                            "empty-library fail-closed message",
+                        ),
+                    ):
+                        if needle not in segment:
+                            prepare_errors.append("lacks %s" % label)
+                path_func = functions.get("_is_boot_compat_path")
+                if path_func is None:
+                    prepare_errors.append("lacks _is_boot_compat_path helper")
+                else:
+                    path_segment = (
+                        ast.get_source_segment(prepare_text, path_func) or ""
+                    )
+                    if (
+                        "BOOT_COMPAT_REL" not in path_segment
+                        or "startswith" not in path_segment
+                    ):
+                        prepare_errors.append(
+                            "_is_boot_compat_path does not protect the "
+                            "BOOT_COMPAT_REL subtree"
+                        )
+                for protect_name in (
+                    "stock_is_protected",
+                    "overlay_is_protected",
+                ):
+                    protect_func = functions.get(protect_name)
+                    if protect_func is None:
+                        prepare_errors.append("lacks %s" % protect_name)
+                        continue
+                    calls_compat = any(
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id == "_is_boot_compat_path"
+                        for node in ast.walk(protect_func)
+                    )
+                    if not calls_compat:
+                        prepare_errors.append(
+                            "%s does not call _is_boot_compat_path"
+                            % protect_name
+                        )
+                prepare_func = functions.get("prepare")
+                if prepare_func is None:
+                    prepare_errors.append("lacks prepare()")
+                else:
+                    calls: Dict[str, List[ast.Call]] = {}
+                    for node in ast.walk(prepare_func):
+                        if (
+                            isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                        ):
+                            calls.setdefault(node.func.id, []).append(node)
+                    order_nodes: Dict[str, ast.Call] = {}
+                    for call_name in (
+                        "_merge_overlay",
+                        "_prepare_boot_compat",
+                        "_apply_deferred_dirs",
+                    ):
+                        found_calls = calls.get(call_name, [])
+                        if len(found_calls) != 1:
+                            prepare_errors.append(
+                                "prepare() must call %s exactly once (found %d)"
+                                % (call_name, len(found_calls))
+                            )
+                        else:
+                            order_nodes[call_name] = found_calls[0]
+                    if (
+                        "_merge_overlay" in order_nodes
+                        and "_prepare_boot_compat" in order_nodes
+                        and "_apply_deferred_dirs" in order_nodes
+                    ):
+                        order = [
+                            order_nodes["_merge_overlay"].lineno,
+                            order_nodes["_prepare_boot_compat"].lineno,
+                            order_nodes["_apply_deferred_dirs"].lineno,
+                        ]
+                        if not (order[0] < order[1] < order[2]):
+                            prepare_errors.append(
+                                "prepare() call order must be _merge_overlay "
+                                "then _prepare_boot_compat then "
+                                "_apply_deferred_dirs"
+                            )
+                        compat_call = order_nodes["_prepare_boot_compat"]
+                        call_args = [
+                            arg.id
+                            for arg in compat_call.args
+                            if isinstance(arg, ast.Name)
+                        ]
+                        if call_args != ["root_fd", "stock_dir", "report"]:
+                            prepare_errors.append(
+                                "_prepare_boot_compat call args %r, expected "
+                                "root_fd, stock_dir, report" % (call_args,)
+                            )
+                report_class = None
+                for node in tree.body:
+                    if (
+                        isinstance(node, ast.ClassDef)
+                        and node.name == "PrepareReport"
+                    ):
+                        report_class = node
+                        break
+                if report_class is None:
+                    prepare_errors.append("lacks PrepareReport class")
+                else:
+                    report_fields = {
+                        node.target.id
+                        for node in report_class.body
+                        if isinstance(node, ast.AnnAssign)
+                        and isinstance(node.target, ast.Name)
+                    }
+                    for field_name in (
+                        "boot_compat_files_written",
+                        "boot_compat_files_unchanged",
+                    ):
+                        if field_name not in report_fields:
+                            prepare_errors.append(
+                                "PrepareReport lacks %s" % field_name
+                            )
+                print_line = (
+                    '"  boot-compat (%s): written=%d unchanged=%d"'
+                )
+                if (
+                    print_line not in prepare_text
+                    or "boot-compat" not in prepare_text
+                ):
+                    prepare_errors.append(
+                        "print_report lacks boot-compat written/unchanged line"
+                    )
+                if (
+                    "report.boot_compat_files_written" not in prepare_text
+                    or "report.boot_compat_files_unchanged" not in prepare_text
+                ):
+                    prepare_errors.append(
+                        "print_report does not emit boot_compat report fields"
+                    )
+    if prepare_errors:
+        report.fail(
+            "run-15 prepare boot-compat contract failed: %s"
+            % "; ".join(prepare_errors)
+        )
+    else:
+        report.ok(
+            "run-15 prepare_recovery.py populates stock libc++.so/libbase.so "
+            "into protected system/lib64/boot-compat fail-closed after "
+            "_merge_overlay with report fields and print line"
+        )
+
+    test_file = root / "tests" / "test_ramdisk_tools.py"
+    test_errors: List[str] = []
+    if not test_file.is_file():
+        test_errors.append("missing tests/test_ramdisk_tools.py")
+    else:
+        test_text = read_text_safe(test_file)
+        if test_text is None:
+            test_errors.append(
+                "tests/test_ramdisk_tools.py is unreadable or binary"
+            )
+        else:
+            for marker in (
+                "system/lib64/boot-compat",
+                "boot_compat_files_written",
+                "boot_compat_files_unchanged",
+                "libc++.so",
+                "libbase.so",
+                "PrepareError",
+                "overlay_is_protected",
+                "boot-compat (system/lib64/boot-compat): "
+                "written=2 unchanged=0",
+            ):
+                if marker not in test_text:
+                    test_errors.append("missing coverage of %s" % marker)
+            try:
+                test_tree = ast.parse(test_text, filename=str(test_file))
+            except SyntaxError as exc:
+                test_errors.append(
+                    "tests/test_ramdisk_tools.py has a Python syntax error: %s"
+                    % exc
+                )
+            else:
+                test_functions = [
+                    node
+                    for node in ast.walk(test_tree)
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name.startswith("test_")
+                ]
+                coverage_requirements = (
+                    (
+                        "exact copy/report/idempotency",
+                        ("boot_compat_files_written", "assert"),
+                    ),
+                    (
+                        "fail-closed PrepareError",
+                        ("PrepareError", "assert"),
+                    ),
+                    (
+                        "overlay protection",
+                        ("overlay_is_protected", "assert"),
+                    ),
+                )
+                for label, needles in coverage_requirements:
+                    covered = False
+                    for node in test_functions:
+                        segment = (
+                            ast.get_source_segment(test_text, node) or ""
+                        )
+                        if all(needle in segment for needle in needles):
+                            covered = True
+                            break
+                    if not covered:
+                        test_errors.append(
+                            "no test function covers boot-compat %s" % label
+                        )
+    if test_errors:
+        report.fail(
+            "run-15 boot-compat tests incomplete: %s"
+            % "; ".join(test_errors)
+        )
+    else:
+        report.ok(
+            "tests/test_ramdisk_tools.py covers boot-compat exact copies, "
+            "fail-closed PrepareError, overlay protection and idempotency"
+        )
+
+    rc_path = root / expected_rc
+    rc_errors: List[str] = []
+    boot_compat_overlay = root / "recovery/root/system/lib64/boot-compat"
+    if boot_compat_overlay.exists() or boot_compat_overlay.is_symlink():
+        rc_errors.append(
+            "must not commit binary boot-compat libs under "
+            "recovery/root/system/lib64/boot-compat"
+        )
+    if (
+        root / "recovery/root/system/lib64/libbase.so"
+    ).exists() or (
+        root / "recovery/root/system/lib64/libbase.so"
+    ).is_symlink():
+        rc_errors.append(
+            "must not add global recovery/root/system/lib64/libbase.so"
+        )
+    if not rc_path.is_file():
+        rc_errors.append("missing " + expected_rc)
+    else:
+        rc_text = read_text_safe(rc_path)
+        if rc_text is None:
+            rc_errors.append("%s is unreadable or binary" % expected_rc)
+        else:
+            sections = _parse_rc_sections(rc_text)
+            service_sections = [
+                section
+                for section in sections
+                if section["kind"] == "service"
+            ]
+            if len(service_sections) != 1:
+                rc_errors.append(
+                    "%s: expected exactly one service block, found %d"
+                    % (expected_rc, len(service_sections))
+                )
+            else:
+                block = service_sections[0]
+                header = str(block["header"])
+                parts = header.split(None, 2)
+                if len(parts) < 2 or parts[1] != expected_service:
+                    rc_errors.append(
+                        "%s: service name %r, expected %s"
+                        % (
+                            expected_rc,
+                            parts[1] if len(parts) >= 2 else "",
+                            expected_service,
+                        )
+                    )
+                binary = parts[2] if len(parts) == 3 else ""
+                if binary != expected_binary:
+                    rc_errors.append(
+                        "%s: service %s binary %r, expected %r"
+                        % (
+                            expected_rc,
+                            expected_service,
+                            binary,
+                            expected_binary,
+                        )
+                    )
+                options = _section_command_texts(block)
+                interfaces = [
+                    option
+                    for option in options
+                    if option == "interface"
+                    or option.startswith("interface ")
+                ]
+                if interfaces != expected_interfaces:
+                    rc_errors.append(
+                        "%s: interfaces %r, expected only %r"
+                        % (expected_rc, interfaces, expected_interfaces)
+                    )
+                for keyword, expected_option in (
+                    ("user", "user root"),
+                    ("group", "group root"),
+                    ("seclabel", "seclabel u:r:recovery:s0"),
+                ):
+                    found_options = [
+                        option
+                        for option in options
+                        if option.split()[:1] == [keyword]
+                    ]
+                    if found_options != [expected_option]:
+                        rc_errors.append(
+                            "%s: %s options %r, expected only %r"
+                            % (
+                                expected_rc,
+                                keyword,
+                                found_options,
+                                expected_option,
+                            )
+                        )
+                disabled_options = [
+                    option
+                    for option in options
+                    if option == "disabled" or option.startswith("disabled ")
+                ]
+                if disabled_options != ["disabled"]:
+                    rc_errors.append(
+                        "%s: service %s must be disabled (found %r)"
+                        % (expected_rc, expected_service, disabled_options)
+                    )
+                service_setenv = []
+                for option in options:
+                    tokens = option.split()
+                    if (
+                        len(tokens) >= 2
+                        and tokens[0] == "setenv"
+                        and tokens[1] == "LD_LIBRARY_PATH"
+                    ):
+                        service_setenv.append(option)
+                outside_setenv = []
+                for section in sections:
+                    if section is block:
+                        continue
+                    for option in _section_command_texts(section):
+                        tokens = option.split()
+                        if (
+                            len(tokens) >= 2
+                            and tokens[0] == "setenv"
+                            and tokens[1] == "LD_LIBRARY_PATH"
+                        ):
+                            outside_setenv.append(option)
+                if outside_setenv:
+                    rc_errors.append(
+                        "%s: setenv LD_LIBRARY_PATH outside service %s"
+                        % (expected_rc, expected_service)
+                    )
+                if service_setenv != [expected_setenv]:
+                    rc_errors.append(
+                        "%s: LD_LIBRARY_PATH options %r, expected only %r"
+                        % (expected_rc, service_setenv, expected_setenv)
+                    )
+
+    aidl_services = (
+        (
+            "recovery/root/system/etc/init/"
+            "android.hardware.boot-service.default_recovery.rc",
+            "vendor.boot-default",
+        ),
+        (
+            "recovery/root/system/etc/init/"
+            "vendor.sprd.hardware.boot-service.default_recovery.rc",
+            "vendor.sprd.boot-aidl-V1-recovery",
+        ),
+    )
+    for rel, service_name in aidl_services:
+        aidl_path = root / rel
+        if not aidl_path.is_file():
+            rc_errors.append("missing " + rel)
+            continue
+        aidl_text = read_text_safe(aidl_path)
+        if aidl_text is None:
+            rc_errors.append("%s is unreadable or binary" % rel)
+            continue
+        blocks = _service_blocks(aidl_text).get(service_name, [])
+        if len(blocks) != 1:
+            rc_errors.append(
+                "%s: expected exactly one service %s, found %d"
+                % (rel, service_name, len(blocks))
+            )
+            continue
+        if "disabled" not in _section_command_texts(blocks[0]):
+            rc_errors.append(
+                "%s: AIDL boot service %s is not disabled"
+                % (rel, service_name)
+            )
+    if rc_errors:
+        report.fail(
+            "run-15 boot HAL rc validation failed: %s"
+            % "; ".join(rc_errors)
+        )
+    else:
+        report.ok(
+            "run-15 boot-hal-1-2 rc defines all three IBootControl interfaces, "
+            "disabled recovery seclabel, boot-compat-first LD_LIBRARY_PATH "
+            "and keeps both AIDL boot services disabled"
+        )
+
+    audit = root / "recovery" / "OVERLAY_AUDIT.md"
+    audit_heading = "## 18. Run-15 boot HAL compatibility libraries"
+    if not audit.is_file():
+        report.fail("run-15 audit missing: recovery/OVERLAY_AUDIT.md")
+    else:
+        audit_text = read_text_safe(audit)
+        if audit_text is None:
+            report.fail("recovery/OVERLAY_AUDIT.md is unreadable or binary")
+        else:
+            match = re.search(
+                r"(?m)^%s[ \t]*$" % re.escape(audit_heading), audit_text
+            )
+            if match is None:
+                report.fail(
+                    "run-15 audit section 18 missing or mistitled from "
+                    "recovery/OVERLAY_AUDIT.md"
+                )
+            else:
+                rest = audit_text[match.end():]
+                next_heading = re.search(r"(?m)^##\s+", rest)
+                section_text = (
+                    rest[:next_heading.start()] if next_heading else rest
+                )
+                required_terms = (
+                    "boot-compat",
+                    "LD_LIBRARY_PATH",
+                    "libc++.so",
+                    "libbase.so",
+                    "__libcpp_verbose_abort",
+                    "IBootControl",
+                    "cp_needsCheckpoint",
+                    libcxx_sha,
+                    libbase_sha,
+                )
+                missing_terms = [
+                    term for term in required_terms if term not in section_text
+                ]
+                if not section_text.strip() or missing_terms:
+                    report.fail(
+                        "run-15 audit section 18 is incomplete; missing: %s"
+                        % (
+                            ", ".join(missing_terms)
+                            if missing_terms
+                            else "content"
+                        )
+                    )
+                else:
+                    report.ok(
+                        "run-15 audit section 18 documents boot-compat libs, "
+                        "stock SHA-256 hashes, __libcpp_verbose_abort, "
+                        "IBootControl/cp_needsCheckpoint and LD_LIBRARY_PATH"
+                    )
+
+    build_script = root / "ci" / "build_orangefox.sh"
+    if not build_script.is_file():
+        report.fail("run-15 build wiring missing: ci/build_orangefox.sh")
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            report.fail("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            missing_wiring: List[str] = []
+            if 'RUN_NUMBER="${RUN_NUMBER:-15}"' not in build_active:
+                missing_wiring.append("RUN_NUMBER default 15")
+            for marker in (
+                "verify_run15_stage",
+                "RUN15_STATUS",
+                "RUN15_RESULT",
+                "run15_boot_hal_overlay:",
+                "run15_boot_hal_compat_verify:",
+                "recovery/root/system/lib64/boot-compat",
+                "android.hardware.boot@1.2-service.rc",
+                expected_setenv,
+                libcxx_sha,
+                libbase_sha,
+                "\\x7fELF",
+            ):
+                if marker not in build_active:
+                    missing_wiring.append(marker)
+            if build_active.count("verify_run15_stage") < 2:
+                missing_wiring.append("verify_run15_stage definition and call")
+            if missing_wiring:
+                report.fail(
+                    "ci/build_orangefox.sh lacks run-15 wiring/default: %s"
+                    % ", ".join(missing_wiring)
+                )
+            else:
+                report.ok(
+                    "ci/build_orangefox.sh defaults RUN_NUMBER to 15, verifies "
+                    "prepared boot-compat libs (ELF + stock SHA-256) and "
+                    "boot-hal-1-2 rc, and records run-15 summary fields"
                 )
 
 
@@ -3631,6 +4274,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run11_drm_guard(root, report)
     check_run12_overlay(root, report)
     check_run14_prop_override(root, report)
+    check_run15_boot_hal(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

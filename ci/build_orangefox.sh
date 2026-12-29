@@ -4,7 +4,7 @@
 # Runs only from the manual `build-orangefox` GitLab CI job (never automatic
 # on push or merge request).  It reproduces the former GitHub Actions build
 # job with GitLab CI variables:
-#   RUN_NUMBER                     internal build number (default 14)
+#   RUN_NUMBER                     internal build number (default 15)
 #   RUN_ATTEMPT                    internal attempt suffix (default 1)
 #   REFERENCE_VENDOR_BOOT_URL      optional HTTPS stock vendor_boot URL
 #   OF_DEFAULT_KEYMASTER_VERSION   optional KeyMint version, empty by default
@@ -25,7 +25,11 @@
 # the stock vendor ramdisk into the generated recovery prop.default, and the
 # prepared root properties are verified against the required override values
 # (ro.build.version.security_patch=2026-11-01 and
-# ro.vendor.build.security_patch=2026-07-01) after the build.
+# ro.vendor.build.security_patch=2026-07-01) after the build.  Run-15 adds a
+# per-service boot HAL compatibility directory populated at prepare time from
+# the stock ramdisk's libc++.so/libbase.so plus the boot-hal-1-2 rc; the build
+# verifies the prepared compat libraries (regular non-empty ELF matching stock
+# SHA-256) and the rc's boot-compat-first LD_LIBRARY_PATH.
 # The default GitLab.com shared runner may not have enough disk or RAM or the
 # long job timeout needed for a full AOSP/OrangeFox build; the capacity check
 # fails before syncing when that is the case.  See README.md.
@@ -39,7 +43,7 @@ ARTIFACTS_DIR="${RMX3834_CI_ARTIFACTS_DIR:-$REPO_ROOT/artifacts}"
 DEVICE_DEST="$WORK_ROOT/workspace/device/realme/RMX3834"
 OUT_DIR="$WORK_ROOT/workspace/out/target/product/RMX3834"
 
-RUN_NUMBER="${RUN_NUMBER:-14}"
+RUN_NUMBER="${RUN_NUMBER:-15}"
 RUN_ATTEMPT="${RUN_ATTEMPT:-1}"
 REFERENCE_VENDOR_BOOT_URL="${REFERENCE_VENDOR_BOOT_URL:-}"
 OF_DEFAULT_KEYMASTER_VERSION="${OF_DEFAULT_KEYMASTER_VERSION:-}"
@@ -52,6 +56,8 @@ DIAG_STATUS=0
 DIAG_RESULT="not run"
 RUN14_STATUS=0
 RUN14_RESULT="not run"
+RUN15_STATUS=0
+RUN15_RESULT="not run"
 BUILD_RESULT="not run"
 REF_VERIFY_DONE=0
 FINALIZE_DONE=0
@@ -71,7 +77,7 @@ fail() {
 
 validate_inputs() {
   if ! [[ "$RUN_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
-    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 14)"
+    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 15)"
   fi
   if ! [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]; then
     fail "RUN_ATTEMPT must be a positive integer (1-10 digits, default 1)"
@@ -666,6 +672,129 @@ print(
 PY
 }
 
+verify_run15_stage() {
+  echo "== Verify run-15 boot HAL compat libraries and boot-hal-1-2 rc =="
+  local rc="$REPO_ROOT/recovery/root/system/etc/init/android.hardware.boot@1.2-service.rc"
+  local tools_dir="$REPO_ROOT/tools"
+  if [ ! -f "$tools_dir/prepare_recovery.py" ]; then
+    tools_dir="$DEVICE_DEST/tools"
+  fi
+  if [ ! -f "$tools_dir/prepare_recovery.py" ]; then
+    echo "ERROR: tools/prepare_recovery.py not found for run-15 verification" >&2
+    return 1
+  fi
+  local compat_dir="$OUT_DIR/recovery/root/system/lib64/boot-compat"
+  python3 - "$rc" "$compat_dir" "$tools_dir" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+rc_path, compat_dir, tools_dir = sys.argv[1:4]
+sys.path.insert(0, tools_dir)
+import prepare_recovery
+
+EXPECTED_LD_LIBRARY_PATH = "setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin"
+EXPECTED = {
+    "libc++.so": (
+        "794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78afd8a647dde5b69195"
+    ),
+    "libbase.so": (
+        "404b929eb577c19d8b072be4fa1073ad99d7fd2fbf43ea6ef977e694b8c0c584"
+    ),
+}
+errors = []
+if getattr(prepare_recovery, "BOOT_COMPAT_REL", None) != "system/lib64/boot-compat":
+    errors.append(
+        "prepare_recovery.BOOT_COMPAT_REL is %r"
+        % (getattr(prepare_recovery, "BOOT_COMPAT_REL", None),)
+    )
+if tuple(getattr(prepare_recovery, "BOOT_COMPAT_LIBS", ())) != (
+    "libc++.so",
+    "libbase.so",
+):
+    errors.append(
+        "prepare_recovery.BOOT_COMPAT_LIBS is %r"
+        % (getattr(prepare_recovery, "BOOT_COMPAT_LIBS", None),)
+    )
+
+try:
+    with open(rc_path, "r", encoding="utf-8") as handle:
+        rc_lines = handle.read().splitlines()
+except OSError as exc:
+    errors.append("cannot read overlay rc %s: %s" % (rc_path, exc))
+    rc_lines = []
+code_lines = [
+    line.strip()
+    for line in rc_lines
+    if line.strip() and not line.lstrip().startswith("#")
+]
+required_rc_lines = [
+    "service boot-hal-1-2 /system/bin/android.hardware.boot@1.2-service",
+    "interface android.hardware.boot@1.0::IBootControl default",
+    "interface android.hardware.boot@1.1::IBootControl default",
+    "interface android.hardware.boot@1.2::IBootControl default",
+    "user root",
+    "group root",
+    "disabled",
+    "seclabel u:r:recovery:s0",
+]
+if rc_lines:
+    for line in required_rc_lines:
+        if line not in code_lines:
+            errors.append("overlay rc missing required line: %s" % line)
+    ld_lines = [
+        line
+        for line in code_lines
+        if line.startswith("setenv LD_LIBRARY_PATH")
+    ]
+    if ld_lines != [EXPECTED_LD_LIBRARY_PATH]:
+        errors.append(
+            "overlay rc LD_LIBRARY_PATH lines %r, expected only %r"
+            % (ld_lines, EXPECTED_LD_LIBRARY_PATH)
+        )
+
+for name, expected_sha in EXPECTED.items():
+    path = os.path.join(compat_dir, name)
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        errors.append("missing prepared boot-compat library %s: %s" % (name, exc))
+        continue
+    if not stat.S_ISREG(st.st_mode):
+        errors.append("prepared boot-compat library is not a regular file: %s" % name)
+        continue
+    if st.st_size <= 0:
+        errors.append("prepared boot-compat library is empty: %s" % name)
+        continue
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(4)
+            handle.seek(0)
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError as exc:
+        errors.append("cannot read prepared boot-compat library %s: %s" % (name, exc))
+        continue
+    if header != b"\x7fELF":
+        errors.append("prepared boot-compat library is not ELF: %s" % name)
+    if digest != expected_sha:
+        errors.append(
+            "prepared boot-compat library %s SHA-256 %s != expected stock %s"
+            % (name, digest, expected_sha)
+        )
+if errors:
+    print(
+        "ERROR: run-15 boot HAL verification failed: %s" % "; ".join(errors),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(
+    "run-15 boot HAL verified: boot-compat libs match stock SHA-256 and "
+    "boot-hal-1-2 rc has boot-compat-first LD_LIBRARY_PATH"
+)
+PY
+}
+
 inspect_outputs_stage() {
   echo "== Inspect build outputs (unpack_bootimg / avbtool) =="
   shopt -s nullglob
@@ -796,16 +925,28 @@ ErrorCode(-33) INVALID_KEY_BLOB. The installed Android 17 keyblob
 OS 202611, vendor 20260701 and boot 20260701, while run-13 props were
 OS 202605 and vendor 20260501; active vbmeta_b has
 com.android.build.boot.security_patch=2026-07-01, so the boot patchlevel
-already matched. Run-14 overrides ro.build.version.security_patch to
+already matched. Run-14 (commit db3f801; GitLab pipeline 3260481295,
+build job 19389705762) overrides ro.build.version.security_patch to
 2026-11-01 and ro.vendor.build.security_patch to 2026-07-01 in the
-prepared recovery prop.default; run-14 awaits hardware testing. The
-gatekeeper err=110 remains separate and unresolved: trustos shows
-tam_load_request failed to load com.android.trusty.gatekeeper and
-handle_conn_req failed (-2) sending the response because /odm is
-unmounted in recovery, so /odm/firmware/gatekeeper.elf is absent and no
-tsupplicant is available. Fastboot-path DRM/touch/torch/vibrator retests
-remain deferred (the existing fastboot-path log is from the run-10
-build).
+prepared recovery prop.default and was hardware-tested on normal
+recovery: the KeyMint keyblob upgrade succeeded with zero
+ErrorCode(-33) INVALID_KEY_BLOB errors, but the OrangeFox UI stalled at
+the splash because /data metadata decrypt waits in cp_needsCheckpoint()
+for HIDL android.hardware.boot@1.0::IBootControl/default. The lazy
+service boot-hal-1-2 crash-loops because stock
+/system/lib64/hw/android.hardware.boot@1.0-impl-1.2.so needs
+__libcpp_verbose_abort, missing from the built libc++. Run-15 keeps the
+patchlevel override and adds a per-service boot-compat directory
+populated at prepare time from stock system/lib64 libc++.so/libbase.so
+plus the boot-hal-1-2 rc with boot-compat-first LD_LIBRARY_PATH; no
+global libc++ replacement or sepolicy is added. Run-15 awaits build and
+hardware testing. The gatekeeper err=110 remains separate and
+unresolved: trustos shows tam_load_request failed to load
+com.android.trusty.gatekeeper and handle_conn_req failed (-2) sending
+the response because /odm is unmounted in recovery, so
+/odm/firmware/gatekeeper.elf is absent and no tsupplicant is available.
+Fastboot-path DRM/touch/torch/vibrator retests remain deferred (the
+existing fastboot-path log is from the run-10 build).
 
 Note: minuitwrp/graphics_drm.cpp is patched in CI by
 tools/patch_graphics_drm.py with the audited RMX3834 run-8 DRM fix
@@ -817,8 +958,10 @@ redraws. The legacy issue_atomic/graphics_drm.cpp is intentionally not
 applied. The device tree also carries the run-11 VINTF, SELinux/init
 targeted restorecon and ueventd overlay fixes, the run-12 linker config,
 vendor-first keymint/gatekeeper environment/SELinux and disabled boot
-AIDL service fixes, and run-14's KEYMINT_PATCHLEVEL_OVERRIDES KeyMint
-patchlevel alignment in tools/prepare_recovery.py. Diagnostic misc slots
+AIDL service fixes, run-14's KEYMINT_PATCHLEVEL_OVERRIDES KeyMint
+patchlevel alignment in tools/prepare_recovery.py, and run-15's
+per-service boot-compat libc++/libbase population plus boot-hal-1-2 rc.
+Diagnostic misc slots
 cover 0x20000 (boot), 0x40000/0x60000 (heartbeats), 0x80000 (klog),
 0xA0000 (adbd) and 0xC0000/0xE0000 (adbd-late); the payload is
 diagnostic-only. Run-11 and run-12 were hardware-tested on normal
@@ -828,9 +971,12 @@ failed with KeyMint ErrorCode(-33) INVALID_KEY_BLOB and gatekeeper
 err=110 remained unresolved; see caution above). Run-13 was built and
 hardware-tested (UI reached, patchlevel-format warning gone, KeyMint
 started, /data still failed -33 due to the newer installed keyblob,
-gatekeeper err=110 unresolved because /odm is not mounted), and run-14
-targets the remaining OS/vendor patchlevel mismatch pending hardware
-testing.
+gatekeeper err=110 unresolved because /odm is not mounted). Run-14 was
+built and hardware-tested (KeyMint keyblob upgrade succeeded with zero
+-33 errors, but the UI stalled at the splash waiting on
+cp_needsCheckpoint()/IBootControl while boot-hal-1-2 crash-looped on
+__libcpp_verbose_abort), and run-15 targets that boot HAL compatibility
+gap pending build and hardware testing.
 EOF
   local reference_requested="not requested"
   if [ "$HAS_REFERENCE" = "true" ]; then
@@ -921,6 +1067,14 @@ EOF
       run12_overlay="present (validated by ci/validate_static.py)"
     fi
   fi
+  local run15_overlay="incomplete (run validate job)"
+  local run15_rc="$REPO_ROOT/recovery/root/system/etc/init/android.hardware.boot@1.2-service.rc"
+  if [ -f "$run15_rc" ] \
+    && grep -Eq '^service[[:space:]]+boot-hal-1-2[[:space:]]+/system/bin/android\.hardware\.boot@1\.2-service[[:space:]]*$' "$run15_rc" \
+    && grep -Eq '^[[:space:]]*setenv[[:space:]]+LD_LIBRARY_PATH[[:space:]]+/system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin[[:space:]]*$' "$run15_rc" \
+    && grep -Eq '^[[:space:]]*seclabel[[:space:]]+u:r:recovery:s0[[:space:]]*$' "$run15_rc"; then
+    run15_overlay="present (validated by ci/validate_static.py)"
+  fi
   local artifact_listing
   artifact_listing=$(cd "$ARTIFACTS_DIR" && ls -1 | grep -v '^BUILD_SUMMARY\.txt$' | sed 's/^/  /' || true)
   {
@@ -938,6 +1092,8 @@ EOF
     echo "run12_linkerconfig_env_selinux_boot_overlay: ${run12_overlay}"
     echo "run14_patchlevel_prop_override: present (validated by ci/validate_static.py)"
     echo "run14_patchlevel_prop_override_verify: ${RUN14_RESULT}"
+    echo "run15_boot_hal_overlay: ${run15_overlay}"
+    echo "run15_boot_hal_compat_verify: ${RUN15_RESULT}"
     echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
     echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
     echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"
@@ -1093,6 +1249,22 @@ main() {
     RUN14_RESULT="skipped (build failed)"
   fi
 
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    set +e
+    ( set -euo pipefail; verify_run15_stage )
+    RUN15_STATUS=$?
+    set -e
+    if [ "$RUN15_STATUS" -eq 0 ]; then
+      RUN15_RESULT="passed (prepared boot-compat libs match stock SHA-256 and boot-hal-1-2 rc sets LD_LIBRARY_PATH)"
+    else
+      RUN15_RESULT="failed (exit ${RUN15_STATUS})"
+      echo "ERROR: run-15 boot HAL compatibility verification failed" >&2
+    fi
+  else
+    RUN15_STATUS=0
+    RUN15_RESULT="skipped (build failed)"
+  fi
+
   set +e
   finalize_artifacts
   FINALIZE_STATUS=$?
@@ -1104,13 +1276,14 @@ main() {
     || [ "$VERIFY_REF_STATUS" -ne 0 ] \
     || [ "$DIAG_STATUS" -ne 0 ] \
     || [ "$RUN14_STATUS" -ne 0 ] \
+    || [ "$RUN15_STATUS" -ne 0 ] \
     || [ "$FINALIZE_STATUS" -ne 0 ]; then
     overall=1
   fi
   if [ "$overall" -eq 0 ]; then
     echo "== Build job succeeded: OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT} =="
   else
-    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
+    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, run15_verify=${RUN15_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
   fi
   exit "$overall"
 }

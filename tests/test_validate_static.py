@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Tests for ci/validate_static.py (stdlib unittest only).
 
-Covers the run-11, run-12 and run-14 fail-closed checks: VINTF manifests
-and conflicts, SELinux/init labels/restorecon/ordering/rc overrides/policy
-overlays, ueventd syntax, DRM audit/guard coverage/build wiring, run-12
-linker config/service env/SELinux/boot AIDL/audit/replacement guards,
-run-14 KEYMINT_PATCHLEVEL_OVERRIDES contract/test/audit/build guards, and
+Covers the run-11, run-12, run-14 and run-15 fail-closed checks: VINTF
+manifests and conflicts, SELinux/init labels/restorecon/ordering/rc
+overrides/policy overlays, ueventd syntax, DRM audit/guard coverage/build
+wiring, run-12 linker config/service env/SELinux/boot AIDL/audit/replacement
+guards, run-14 KEYMINT_PATCHLEVEL_OVERRIDES contract/test/audit/build
+guards, run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards, and
 the CLI root error path.  Every test copies the relevant repository files
 into a temporary fixture and mutates only that copy.
 """
@@ -1201,36 +1202,484 @@ class ValidateStaticRun14PropOverrideTests(Run11ValidatorTestCase):
                 "2026-11-01",
             ),
             (
-                "run-number-default-13",
+                "run-number-default-14",
                 lambda root: replace_text(
                     root / build,
+                    'RUN_NUMBER="${RUN_NUMBER:-15}"',
                     'RUN_NUMBER="${RUN_NUMBER:-14}"',
-                    'RUN_NUMBER="${RUN_NUMBER:-13}"',
                 ),
-                "RUN_NUMBER default 14",
+                "RUN_NUMBER default 15",
             ),
         )
         self.assertMutationFails(cases, "")
 
 
-class ValidateStaticRun14GitlabCiTests(Run11ValidatorTestCase):
+class ValidateStaticRun15GitlabCiTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (".gitlab-ci.yml",)
     CHECK = "check_gitlab_ci_config"
 
-    def test_gitlab_ci_run_number_14_passes(self) -> None:
+    def test_gitlab_ci_run_number_15_passes(self) -> None:
         self.assertCheckPasses(self.root)
 
-    def test_gitlab_ci_rejects_run_number_13(self) -> None:
+    def test_gitlab_ci_rejects_run_number_14(self) -> None:
         self.assertCheckFails(
             self.mutated_root(
                 lambda root: replace_text(
                     root / ".gitlab-ci.yml",
+                    'RUN_NUMBER: "15"',
                     'RUN_NUMBER: "14"',
-                    'RUN_NUMBER: "13"',
                 )
             ),
-            'must define RUN_NUMBER default "14"',
+            'must define RUN_NUMBER default "15"',
         )
+
+
+class ValidateStaticRun15BootHalTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "tools/prepare_recovery.py",
+        "tests/test_ramdisk_tools.py",
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot@1.2-service.rc",
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot-service.default_recovery.rc",
+        "recovery/root/system/etc/init/"
+        "vendor.sprd.hardware.boot-service.default_recovery.rc",
+        "recovery/OVERLAY_AUDIT.md",
+        "ci/build_orangefox.sh",
+    )
+    CHECK = "check_run15_boot_hal"
+
+    def test_run15_boot_hal_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_run15_rejects_prepare_contract_errors(self) -> None:
+        prepare = "tools/prepare_recovery.py"
+
+        def swap_prepare_call_order(root: Path) -> None:
+            replace_text(
+                root / prepare,
+                "        _merge_overlay("
+                "root_fd, overlay_path, deferred_dirs, report)\n"
+                "        _prepare_boot_compat(root_fd, stock_dir, report)\n",
+                "        _prepare_boot_compat(root_fd, stock_dir, report)\n"
+                "        _merge_overlay("
+                "root_fd, overlay_path, deferred_dirs, report)\n",
+            )
+
+        cases = (
+            (
+                "missing-prepare-tool",
+                lambda root: (root / prepare).unlink(),
+                "run-15 prepare boot-compat contract failed: missing "
+                "tools/prepare_recovery.py",
+            ),
+            (
+                "wrong-compat-rel",
+                lambda root: replace_text(
+                    root / prepare,
+                    'BOOT_COMPAT_REL = "system/lib64/boot-compat"',
+                    'BOOT_COMPAT_REL = "system/lib64/other"',
+                ),
+                "BOOT_COMPAT_REL",
+            ),
+            (
+                "wrong-compat-libs",
+                lambda root: replace_text(
+                    root / prepare,
+                    'BOOT_COMPAT_LIBS = ("libc++.so", "libbase.so")',
+                    'BOOT_COMPAT_LIBS = ("libbase.so", "libc++.so")',
+                ),
+                "BOOT_COMPAT_LIBS",
+            ),
+            (
+                "swapped-call-order",
+                swap_prepare_call_order,
+                "prepare() call order",
+            ),
+            (
+                "missing-error-message",
+                lambda root: replace_text(
+                    root / prepare,
+                    "stock boot-compat library missing from extracted "
+                    "ramdisk: %s",
+                    "stock boot-compat library absent: %s",
+                ),
+                "missing-library fail-closed message",
+            ),
+            (
+                "missing-regular-message",
+                lambda root: replace_text(
+                    root / prepare,
+                    "stock boot-compat library is not a regular file: %s",
+                    "stock boot-compat library has wrong type: %s",
+                ),
+                "non-regular fail-closed message",
+            ),
+            (
+                "missing-empty-message",
+                lambda root: replace_text(
+                    root / prepare,
+                    "stock boot-compat library is empty: %s",
+                    "stock boot-compat library has zero bytes: %s",
+                ),
+                "empty-library fail-closed message",
+            ),
+            (
+                "missing-nofollow",
+                lambda root: replace_text(
+                    root / prepare,
+                    "src_fd = os.open(src_path, os.O_RDONLY | os.O_NOFOLLOW)",
+                    "src_fd = os.open(src_path, os.O_RDONLY)",
+                ),
+                "O_NOFOLLOW",
+            ),
+            (
+                "missing-protection",
+                lambda root: replace_text(
+                    root / prepare,
+                    "    if _is_boot_compat_path(rel):\n        return True",
+                    "    if False:\n        return True",
+                ),
+                "does not call _is_boot_compat_path",
+            ),
+            (
+                "missing-report-field",
+                lambda root: replace_text(
+                    root / prepare,
+                    "    boot_compat_files_written: int = 0",
+                    "    boot_compat_written_removed: int = 0",
+                ),
+                "PrepareReport lacks boot_compat_files_written",
+            ),
+            (
+                "missing-print-line",
+                lambda root: replace_text(
+                    root / prepare,
+                    '"  boot-compat (%s): written=%d unchanged=%d"',
+                    '"  boot-compat summary %s %d %d"',
+                ),
+                "print_report lacks boot-compat written/unchanged line",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run15_rejects_incomplete_boot_compat_tests(self) -> None:
+        tests_file = "tests/test_ramdisk_tools.py"
+        cases = (
+            (
+                "missing-test-file",
+                lambda root: (root / tests_file).unlink(),
+                "run-15 boot-compat tests incomplete: missing "
+                "tests/test_ramdisk_tools.py",
+            ),
+            (
+                "missing-print-line-coverage",
+                lambda root: replace_text(
+                    root / tests_file,
+                    "boot-compat (system/lib64/boot-compat): "
+                    "written=2 unchanged=0",
+                    "boot-compat changed output",
+                ),
+                "missing coverage of boot-compat "
+                "(system/lib64/boot-compat): written=2 unchanged=0",
+            ),
+            (
+                "missing-prepare-error-coverage",
+                lambda root: replace_text(
+                    root / tests_file, "PrepareError", "OtherError"
+                ),
+                "missing coverage of PrepareError",
+            ),
+            (
+                "no-covering-test-function",
+                lambda root: replace_text(
+                    root / tests_file, "self.assert", "self.check_"
+                ),
+                "no test function covers boot-compat",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run15_rejects_boot_rc_errors(self) -> None:
+        rc = (
+            "recovery/root/system/etc/init/"
+            "android.hardware.boot@1.2-service.rc"
+        )
+        aidl_rc = (
+            "recovery/root/system/etc/init/"
+            "android.hardware.boot-service.default_recovery.rc"
+        )
+        expected_setenv = (
+            "    setenv LD_LIBRARY_PATH /system/lib64/boot-compat:"
+            "/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin\n"
+        )
+
+        def move_setenv_to_on(root: Path) -> None:
+            path = root / rc
+            text = path.read_text(encoding="utf-8")
+            if expected_setenv not in text:
+                raise AssertionError("setenv line not found")
+            path.write_text(
+                "on fs\n" + expected_setenv + text.replace(expected_setenv, ""),
+                encoding="utf-8",
+            )
+
+        def duplicate_setenv(root: Path) -> None:
+            path = root / rc
+            text = path.read_text(encoding="utf-8")
+            if expected_setenv not in text:
+                raise AssertionError("setenv line not found")
+            path.write_text(
+                text.replace(
+                    expected_setenv,
+                    expected_setenv
+                    + "    setenv LD_LIBRARY_PATH /system/lib64\n",
+                ),
+                encoding="utf-8",
+            )
+
+        cases = (
+            (
+                "missing-rc",
+                lambda root: (root / rc).unlink(),
+                "missing " + rc,
+            ),
+            (
+                "wrong-service-name",
+                lambda root: replace_text(
+                    root / rc, "service boot-hal-1-2 ", "service boot-hal-1-1 "
+                ),
+                "service name",
+            ),
+            (
+                "wrong-service-binary",
+                lambda root: replace_text(
+                    root / rc,
+                    "/system/bin/android.hardware.boot@1.2-service",
+                    "/system/bin/android.hardware.boot@1.1-service",
+                ),
+                "binary",
+            ),
+            (
+                "missing-interface",
+                lambda root: remove_lines(root / rc, "@1.1::IBootControl"),
+                "interfaces",
+            ),
+            (
+                "wrong-interface",
+                lambda root: replace_text(
+                    root / rc,
+                    "android.hardware.boot@1.0::IBootControl",
+                    "android.hardware.boot@1.0::IOtherControl",
+                ),
+                "interfaces",
+            ),
+            (
+                "extra-interface",
+                lambda root: replace_text(
+                    root / rc,
+                    "    interface android.hardware.boot@1.2::"
+                    "IBootControl default\n",
+                    "    interface android.hardware.boot@1.2::"
+                    "IBootControl default\n"
+                    "    interface android.hardware.boot@1.3::"
+                    "IBootControl default\n",
+                ),
+                "interfaces",
+            ),
+            (
+                "service-enabled",
+                lambda root: replace_text(
+                    root / rc, "    disabled\n", "    # disabled\n"
+                ),
+                "must be disabled",
+            ),
+            (
+                "missing-seclabel",
+                lambda root: remove_lines(root / rc, "seclabel"),
+                "seclabel options",
+            ),
+            (
+                "wrong-seclabel",
+                lambda root: replace_text(
+                    root / rc,
+                    "seclabel u:r:recovery:s0",
+                    "seclabel u:r:hal_boot_default:s0",
+                ),
+                "seclabel options",
+            ),
+            (
+                "missing-user",
+                lambda root: remove_lines(root / rc, "user root"),
+                "user options",
+            ),
+            (
+                "wrong-group",
+                lambda root: replace_text(
+                    root / rc, "group root", "group system"
+                ),
+                "group options",
+            ),
+            (
+                "missing-setenv",
+                lambda root: remove_lines(root / rc, "setenv"),
+                "LD_LIBRARY_PATH options",
+            ),
+            (
+                "wrong-ld-order",
+                lambda root: replace_text(
+                    root / rc,
+                    "/system/lib64/boot-compat:/vendor/lib64:",
+                    "/system/lib64:/vendor/lib64:"
+                    "/system/lib64/boot-compat:",
+                ),
+                "LD_LIBRARY_PATH options",
+            ),
+            (
+                "wrong-ld-options",
+                lambda root: replace_text(
+                    root / rc, ":/system/lib:/sbin", ":/system/lib"
+                ),
+                "LD_LIBRARY_PATH options",
+            ),
+            (
+                "setenv-outside-service",
+                move_setenv_to_on,
+                "outside service",
+            ),
+            (
+                "duplicate-setenv",
+                duplicate_setenv,
+                "LD_LIBRARY_PATH options",
+            ),
+            (
+                "aidl-boot-enabled",
+                lambda root: replace_text(
+                    root / aidl_rc, "    disabled\n", "    # disabled\n"
+                ),
+                "AIDL boot service vendor.boot-default is not disabled",
+            ),
+            (
+                "committed-compat-lib",
+                lambda root: write_file(
+                    root / "recovery/root/system/lib64/boot-compat/libc++.so",
+                    "fake\n",
+                ),
+                "must not commit binary boot-compat libs",
+            ),
+            (
+                "committed-global-libbase",
+                lambda root: write_file(
+                    root / "recovery/root/system/lib64/libbase.so",
+                    "fake\n",
+                ),
+                "must not add global",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run15_rejects_missing_or_incomplete_audit_section_18(self) -> None:
+        audit = "recovery/OVERLAY_AUDIT.md"
+        heading = "## 18. Run-15 boot HAL compatibility libraries"
+        cases = (
+            (
+                "missing-audit",
+                lambda root: (root / audit).unlink(),
+                "run-15 audit missing",
+            ),
+            (
+                "missing-section-18",
+                lambda root: replace_text(
+                    root / audit, heading, "## 18. Run-15 other"
+                ),
+                "run-15 audit section 18 missing or mistitled",
+            ),
+            (
+                "missing-verbose-abort",
+                lambda root: replace_text(
+                    root / audit,
+                    "__libcpp_verbose_abort",
+                    "__libcpp_removed",
+                ),
+                "run-15 audit section 18 is incomplete",
+            ),
+            (
+                "missing-stock-hash",
+                lambda root: replace_text(
+                    root / audit,
+                    "794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78"
+                    "afd8a647dde5b69195",
+                    "0" * 64,
+                ),
+                "run-15 audit section 18 is incomplete",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run15_rejects_missing_build_wiring_or_default(self) -> None:
+        build = "ci/build_orangefox.sh"
+        cases = (
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "run-15 build wiring missing",
+            ),
+            (
+                "missing-overlay-summary",
+                lambda root: replace_text(
+                    root / build,
+                    "run15_boot_hal_overlay",
+                    "run15_marker_removed",
+                ),
+                "run15_boot_hal_overlay:",
+            ),
+            (
+                "missing-compat-verify-summary",
+                lambda root: replace_text(
+                    root / build,
+                    "run15_boot_hal_compat_verify",
+                    "run15_verify_removed",
+                ),
+                "run15_boot_hal_compat_verify:",
+            ),
+            (
+                "missing-verify-stage",
+                lambda root: replace_text(
+                    root / build,
+                    "verify_run15_stage",
+                    "verify_other_stage",
+                ),
+                "verify_run15_stage",
+            ),
+            (
+                "missing-stock-hash",
+                lambda root: replace_text(
+                    root / build,
+                    "794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78"
+                    "afd8a647dde5b69195",
+                    "0" * 64,
+                ),
+                "794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78"
+                "afd8a647dde5b69195",
+            ),
+            (
+                "missing-elf-marker",
+                lambda root: replace_text(
+                    root / build, "\\x7fELF", "ELF"
+                ),
+                "\\x7fELF",
+            ),
+            (
+                "run-number-default-14",
+                lambda root: replace_text(
+                    root / build,
+                    'RUN_NUMBER="${RUN_NUMBER:-15}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-14}"',
+                ),
+                "RUN_NUMBER default 15",
+            ),
+        )
+        self.assertMutationFails(cases, "")
 
 
 class ValidateStaticMainTests(unittest.TestCase):

@@ -2182,3 +2182,154 @@ performed.
   problem and are not addressed by these patchlevel overrides. They must be
   evaluated separately from the KeyMint patchlevel alignment if recovery
   still fails after run 14.
+
+## 18. Run-15 boot HAL compatibility libraries
+
+Run 15 targets the remaining `/data` metadata decryption blocker after run
+14's KeyMint patchlevel fix. Run-14 hardware testing confirmed the patchlevel
+change works: the KeyMint keyblob upgrade succeeds with zero `-33`
+(`INVALID_KEY_BLOB`) errors. However, `/data` mount then hangs in
+vold/OrangeFox `cp_needsCheckpoint()` while waiting for HIDL
+`android.hardware.boot@1.0::IBootControl/default` `getService()`, so recovery
+never gets past the UI splash/early mount stage. Run 15 adds a per-service
+boot HAL compatibility directory populated from stock libraries and enables
+the lazy HIDL boot service that `cp_needsCheckpoint()` requires. Only
+`tools/prepare_recovery.py`, `tests/test_ramdisk_tools.py`,
+`recovery/root/system/etc/init/` boot rc files and this audit are changed; no
+binary libraries are added to `recovery/root`, and no commit, push, build,
+flash, reboot, download or device access was performed.
+
+### 18.1 Run-14 hardware evidence
+
+- Run-14 hardware logcat showed `/data` mount waiting on
+  `cp_needsCheckpoint()` and its `android.hardware.boot@1.0::IBootControl`
+  `getService()` call, which triggered lazy service `boot-hal-1-2`
+  (`/system/bin/android.hardware.boot@1.2-service`).
+- That stock Android 15 service dlopens
+  `/system/lib64/hw/android.hardware.boot@1.0-impl-1.2.so` and crash-loops
+  with:
+
+  ```text
+  dlopen failed: cannot locate symbol "_ZNSt3__122__libcpp_verbose_abortEPKcz" referenced by "/system/lib64/hw/android.hardware.boot@1.0-impl-1.2.so"
+  ```
+
+- The built AOSP `/system/lib64/libc++.so` is older than the stock Android 15
+  vendor libraries and lacks `__libcpp_verbose_abort`; the built
+  `/system/lib64/libbase.so` is also older. The service's
+  `IBootControl` wait loop never succeeds, so `/data` metadata mount is
+  blocked and the recovery UI stalls at the splash screen.
+
+### 18.2 Static ELF symbol audit
+
+- `/system/lib64/hw/android.hardware.boot@1.0-impl-1.2.so` requires
+  `__libcpp_verbose_abort` (`_ZNSt3__122__libcpp_verbose_abortEPKcz`) from a
+  newer `libc++.so`.
+- The impl and `vendor.sprd.hardware.boot@1.2.so` also require newer
+  `android::base` symbols from a newer `libbase.so`:
+  `Trim(string_view)`, `Basename(string_view)`, `Tokenize(string,string)` and
+  `HexString(void const*, unsigned long)`.
+- Static ELF audit of the HIDL boot service chain with stock
+  `/system/lib64/libc++.so` + stock `/system/lib64/libbase.so` reports **0
+  strong unresolved symbols**.
+- The stock libraries are taken from the extracted stock vendor ramdisk
+  (`prebuilt/vendor_ramdisk00.lz4`, already decoded by prepare):
+  - `system/lib64/libc++.so`: 1,083,168 B, SHA-256
+    `794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78afd8a647dde5b69195` (stock
+    CPIO mode `0644`, mtime 0);
+  - `system/lib64/libbase.so`: 235,304 B, SHA-256
+    `404b929eb577c19d8b072be4fa1073ad99d7fd2fbf43ea6ef977e694b8c0c584` (stock
+    CPIO mode `0644`, mtime 0).
+- Global replacement of stock `libc++`/`libbase` in `/system/lib64` was
+  rejected: global stock `libbase.so` breaks built `init`/`ueventd` (its fmt
+  v7 requirements conflict with the built binaries). The approved design is
+  therefore a per-service compatibility directory, not a global library swap.
+
+### 18.3 Bionic linker semantics and per-service compat directory
+
+- `recovery/root/system/etc/ld.config.txt` defines `[recovery]` with
+  `namespace.default.isolated = false` and search/asan/hwasan paths but does
+  not override `namespace.default.library_paths`. Bionic therefore leaves
+  `ld_library_paths` generated from the process `LD_LIBRARY_PATH`
+  intact/ahead of the default search paths. Because Android init supports
+  `setenv` inside a `service` block (parsed as a service option and applied
+  before `execv`), a per-service `setenv LD_LIBRARY_PATH` changes resolution
+  only for that service while other recovery processes keep the built libs.
+- `tools/prepare_recovery.py` now populates
+  `system/lib64/boot-compat/` in the prepared root after stock extraction,
+  merge and overlay:
+  - copies byte-identical stock `libc++.so` and `libbase.so` from the
+    extracted stock `system/lib64/` into `system/lib64/boot-compat/`, using
+    stock mode/mtime (`0644`, mtime 0), atomic temp-file replace, O_NOFOLLOW
+    parent traversal, and no-write skipping when bytes/mode/mtime already
+    match;
+  - fails closed with `PrepareError` before creating the compat directory if
+    either stock file is missing, not a regular file, unreadable or empty;
+  - protects `system/lib64/boot-compat` and its subtree from both stock and
+    overlay replacement (`overlay_is_protected`/`stock_is_protected`), so a
+    future overlay cannot swap the compat libs;
+  - adds `boot_compat_files_written` / `boot_compat_files_unchanged` report
+    fields, a `boot-compat (...): written=N unchanged=M` report line, and
+    notes when entry is populated;
+  - duplicate binary libraries are **not** committed under `recovery/root/`;
+    they are produced at prepare time from the tracked stock ramdisk.
+- New `recovery/root/system/etc/init/android.hardware.boot@1.2-service.rc`
+  (mode `0644`, 13 lines, 743 B, SHA-256
+  `8eea2cd4fa8bf920903a5f3513f642cfd4b8db4c32eceb498c112a3ab5b19085`) defines
+  the lazy service `boot-hal-1-2` with binary
+  `/system/bin/android.hardware.boot@1.2-service`, all three interfaces
+  `android.hardware.boot@1.0::IBootControl default`,
+  `android.hardware.boot@1.1::IBootControl default` and
+  `android.hardware.boot@1.2::IBootControl default`, `user root`,
+  `group root`, `disabled`, `seclabel u:r:recovery:s0`, and final line:
+
+  ```text
+  setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin
+  ```
+
+  `setenv` is inside the service block; the comment documents run 15 and the
+  bionic `[recovery]` `ld_library_paths`/`LD_LIBRARY_PATH` precedence.
+- Existing AIDL boot rc files remain **disabled** (only HIDL
+  `IBootControl` is needed by `cp_needsCheckpoint()`):
+  - `recovery/root/system/etc/init/android.hardware.boot-service.default_recovery.rc`
+    (mode `0644`, 11 lines, 500 B, SHA-256
+    `14cc4498a56d70920455eebc8a8e361f031db86f783530ca4cbe22934985d9fa`):
+    comments updated to say AIDL stays disabled because `boot-hal-1-2` with
+    stock compat libs satisfies checkpoint checks; service block unchanged;
+  - `recovery/root/system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc`
+    (mode `0644`, 11 lines, 532 B, SHA-256
+    `26ea4b2c712a2401ef3ff300b308d9e5260686a6b54f0f0e5d7046158d5b491e`):
+    same comment update; service block unchanged.
+  Neither file still claims "no compatible libc++ exists"; both preserve
+  `disabled`.
+
+### 18.4 Run-15 verification performed
+
+- `python3 -m py_compile tools/prepare_recovery.py tests/test_ramdisk_tools.py`:
+  passed.
+- `PYTHONDONTWRITEBYTECODE=1 RMX3834_TEST_TMPDIR=/tmp/rmx3834/rmx3834-test-tmp python3 -m unittest tests.test_ramdisk_tools -v`:
+  `Ran 26 tests in 5.697s`, `OK (skipped=2)`; the two stock-CPIO fixture
+  tests skip because `/tmp/rmx3834/vendor_ramdisk_cli.cpio` is absent. New
+  focused tests cover exact compat copies/modes/types, fail-closed missing or
+  invalid stock libs with no partial compat directory, overlay protection,
+  report fields/notes/print line, and repeat-run idempotency with unchanged
+  inode/mode/mtime and tree manifest.
+- Real prepare smoke test on a temporary root under `/tmp/rmx3834` using
+  `prebuilt/vendor_ramdisk00.lz4` and the real `recovery/root` overlay:
+  first run `written=2 unchanged=0`, second run `written=0 unchanged=2`,
+  recursive manifest identical, compat files byte-identical to stock
+  `libc++.so`/`libbase.so` (`0644`, sizes/SHA-256 above), staging cleaned;
+  temporary files and smoke root removed afterwards.
+- `git diff --check`: clean.
+
+### 18.5 Open limitations
+
+- No build, flash, boot or hardware test has been run for run 15. Hardware
+  verification is pending: normal recovery must resolve
+  `/system/lib64/boot-compat/libc++.so` and `libbase.so` for
+  `boot-hal-1-2`, the `dlopen failed: cannot locate symbol
+  "_ZNSt3__122__libcpp_verbose_abortEPKcz"` crash-loop must disappear,
+  `cp_needsCheckpoint()`/`IBootControl` must return, `/data` metadata mount
+  and decryption must proceed, and the full OrangeFox UI must load.
+- Static/local checks do not prove runtime bionic symbol resolution,
+  SELinux/permission behavior of the new rc/directory, or that no other
+  pre-UI blocker remains after the boot HAL path succeeds.

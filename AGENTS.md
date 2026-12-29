@@ -17,9 +17,24 @@ device tree. Keep these facts current as hardware/CI verification advances.
   product `twrp_RMX3834` / lunch `twrp_RMX3834-eng`, structured for future
   reuse by a **crDroid Android 17 full-ROM** product. SUSFS kernel and
   full-ROM work are deferred/not started.
-- Current status: **Run-13 is built and hardware-tested on RMX3834 normal
-  recovery; run-14 is prepared locally and statically validated, but has not
+- Current status: **Run-14 is built and hardware-tested on RMX3834 normal
+  recovery; run-15 is prepared locally and statically validated, but has not
   been built or tested on RMX3834 hardware yet.**
+  Run-14 (commit `db3f801`, GitLab pipeline `3260481295`, build job
+  `19389705762`) hardware testing confirmed the KeyMint patchlevel fix: the
+  keyblob upgrade succeeded with zero `-33` errors, but `/data` mount then
+  waited in `cp_needsCheckpoint()` on HIDL `IBootControl` while lazy service
+  `boot-hal-1-2` crash-looped on `__libcpp_verbose_abort` (UI stalled at
+  splash); run-15 adds per-service stock `libc++.so`/`libbase.so` boot-compat
+  libraries plus the `boot-hal-1-2` rc. Gatekeeper Trusty `err=110` remains a
+  separate unresolved limitation: `/odm` mounts at 19.032 (dm-4, before the
+  first TA request at 23.740); the missing userspace TAM loader (stock
+  `vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads dynamic TA
+  `com.android.trusty.gatekeeper` from `/odm/firmware/gatekeeper.elf` causes
+  it, and the HAL ignores the failed Trusty session constructor while still
+  registering `IGatekeeper/default`. Gatekeeper did not block run-14 metadata
+  key retrieval/keyblob upgrade/call to mount metadata-encrypted `/data`;
+  run-15 leaves gatekeeper unchanged.
   Run-12 commit `0bb2f2b` ("Run #12: linker config, keymint/gatekeeper env
   and boot AIDL fixes") built in GitLab pipeline `3258875360` / build job
   `19378803758` on `saas-linux-xlarge-amd64`; artifact
@@ -46,17 +61,24 @@ device tree. Keep these facts current as hardware/CI verification advances.
   vendor `20260701` and boot `20260701`. Live active-slot `vbmeta_b`
   (`/tmp/rmx3834/live_vbmeta_b.img`) has
   `com.android.build.boot.security_patch=2026-07-01`, so only recovery's
-  OS/vendor properties were too low. Run-14 replaces the run-13
+  OS/vendor properties were too low. Run-14 replaced the run-13
   `STOCK_AUTHORITATIVE_PROPS` allowlist with
-  `KEYMINT_PATCHLEVEL_OVERRIDES` in `tools/prepare_recovery.py`, always
-  forcing `ro.build.version.security_patch=2026-11-01` and
-  `ro.vendor.build.security_patch=2026-07-01` (existing lines replaced in
-  place, missing keys appended, idempotent; ordinary stock keys stay
-  append-only). It updates tests, validator/build-script verification,
-  `.gitlab-ci.yml`/build-script `RUN_NUMBER` default 14 and docs; no
-  `recovery/root/**`, `system.prop`, sepolicy or `/system/lib64/libc++.so`
-  replacement is changed. Run-12's linker-config, keymint/gatekeeper
-  env/SELinux and disabled boot AIDL overlay fixes remain in place.
+  `KEYMINT_PATCHLEVEL_OVERRIDES` in `tools/prepare_recovery.py`, forcing
+  `ro.build.version.security_patch=2026-11-01` and
+  `ro.vendor.build.security_patch=2026-07-01`; hardware testing confirmed the
+  KeyMint keyblob upgrade succeeds with zero `-33` errors, then exposed the
+  `boot-hal-1-2`/`IBootControl` pre-UI blocker (`__libcpp_verbose_abort`
+  missing from built `libc++`). Run-15 is prepared locally and statically
+  validated: `tools/prepare_recovery.py` copies byte-exact stock
+  `libc++.so`/`libbase.so` into protected prepared
+  `system/lib64/boot-compat/`, a new text-only
+  `recovery/root/system/etc/init/android.hardware.boot@1.2-service.rc` runs
+  lazy `boot-hal-1-2` with boot-compat-first `LD_LIBRARY_PATH`, both AIDL
+  boot services remain disabled, and tests/validator/build-script/docs are
+  updated with `.gitlab-ci.yml`/build-script `RUN_NUMBER` default 15. No
+  binary compat libraries are committed under `recovery/root`; no global
+  `/system/lib64/libc++.so` replacement or sepolicy is added. Run-12's
+  linker-config, keymint/gatekeeper env/SELinux fixes remain in place.
   Run-11 commits `bd4dbce`, `7ea9263` and `34c65fd` were pushed to GitLab
   `origin/orangefox`; GitLab pipeline `3258401560` / build job `19376042905`
   succeeded on `saas-linux-xlarge-amd64`, and artifact
@@ -98,7 +120,7 @@ device tree. Keep these facts current as hardware/CI verification advances.
   confirmed a repacked stock `vendor_boot` boots recovery on RMX3834 and a
   local stock repack reproduces stock byte-for-byte, clearing the repack
   tooling but not proving the freeze root cause. See
-  [Hardware status](#hardware-status-run-5-freeze-run-7-findings-run-11-run-12-and-run-13-normal-recovery-results-and-run-14-pending),
+  [Hardware status](#hardware-status-run-5-freeze-run-7-findings-run-11run-12run-13-normal-recovery-results-and-run-14-builthardware-tested),
   [USB configfs overlay fix](#usb-configfs-overlay-fix-committed-built-run-7-hardware-observed),
   [Run-7 diagnostic build](#run-7-diagnostic-build),
   [Run-8 graphics DRM patch and diagnostics](#run-8-graphics-drm-patch-and-diagnostics),
@@ -106,7 +128,9 @@ device tree. Keep these facts current as hardware/CI verification advances.
   [Run-12 linker config, service environment/SELinux and boot AIDL repair](#run-12-linker-config-service-environmentselinux-and-boot-aidl-repair),
   [Run-13 KeyMint patchlevel property override](#run-13-keymint-patchlevel-property-override)
   and
-  [Run-14 KeyMint patchlevel alignment with installed Android 17 keyblob](#run-14-keymint-patchlevel-alignment-with-installed-android-17-keyblob).
+  [Run-14 KeyMint patchlevel alignment with installed Android 17 keyblob](#run-14-keymint-patchlevel-alignment-with-installed-android-17-keyblob)
+  and
+  [Run-15 boot HAL compatibility libraries](#run-15-boot-hal-compatibility-libraries).
 
 ## Hard constraints and working style
 
@@ -217,21 +241,31 @@ sequential:
     DRM blank guard, GitLab CI, hosted xlarge runner, build-stage nounset fix)
     pushed to GitLab `origin/orangefox`.
 - Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox`. Latest
-  recorded CI build is run-13 at commit `123b7b2` ("Run #13: override stock
-  KeyMint security patch props"): pipeline `3260181594` / build job
-  `19387572599` succeeded on `saas-linux-xlarge-amd64`; artifact
-  `OrangeFox-RMX3834-fox_12.1-run-13-1` was hardware-tested on normal recovery
+  recorded CI build is run-14 at commit `db3f801` ("Run #14: align KeyMint
+  patchlevel properties"): pipeline `3260481295` / build job `19389705762`
+  succeeded on `saas-linux-xlarge-amd64`; artifact
+  `OrangeFox-RMX3834-fox_12.1-run-14-1` was hardware-tested on normal recovery
   (device `YOUR_DEVICE_SERIAL`, active slot `_b`): OrangeFox UI reached, the
   KeyMint patchlevel-format warning disappeared and KeyMint started
   (`KmVersion 200`), but `/data` metadata decrypt still failed with KeyMint
   `ErrorCode(-33)` `INVALID_KEY_BLOB` because the installed Android 17 keyblob
   requires OS `202611`/vendor `20260701` (run-13 props were `202605`/
   `20260501`; active `vbmeta_b` already has boot patchlevel `2026-07-01`).
-  Gatekeeper Trusty `err=110` remains unresolved and separate (`/odm` not
-  mounted, `tam_load_request` failed `-2`, `/odm/firmware/gatekeeper.elf`
-  absent, no `tsupplicant`). Run-14 changes (KeyMint
-  `KEYMINT_PATCHLEVEL_OVERRIDES` in `tools/prepare_recovery.py`, tests,
-  validator/build-script checks, `RUN_NUMBER` 14 and docs) are prepared
+  Gatekeeper Trusty `err=110` remains unresolved and separate: `/odm` mounts
+  at 19.032 (dm-4, before the first TA request at 23.740), and the missing
+  userspace TAM loader (stock `vendor.tsupplicant`/
+  `com.android.trusty.tamanager`) that uploads dynamic TA
+  `com.android.trusty.gatekeeper` from `/odm/firmware/gatekeeper.elf` causes
+  it; the HAL still registers `IGatekeeper/default`. Gatekeeper did not block
+  run-14 metadata key retrieval/keyblob upgrade/call to mount
+  metadata-encrypted `/data`; run-15 leaves gatekeeper unchanged. Run-14
+  (commit `db3f801`, pipeline `3260481295`,
+  build job `19389705762`) was built and hardware-tested: KeyMint keyblob
+  upgrade succeeded with zero `-33` errors, but `/data` mount waited in
+  `cp_needsCheckpoint()` on HIDL `IBootControl` while `boot-hal-1-2`
+  crash-looped on `__libcpp_verbose_abort`. Run-15 adds per-service stock
+  boot-compat libraries plus the `boot-hal-1-2` rc; its tests,
+  validator/build-script checks (`RUN_NUMBER` 15) and docs are prepared
   locally, statically validated, and **not built or tested on hardware**. Run-11 history: commits `bd4dbce`, `7ea9263`,
   `34c65fd` built in pipeline `3258401560` / job `19376042905`; artifact
   verified under `.../run-11/`; normal-recovery test reached OrangeFox UI with
@@ -260,7 +294,7 @@ sequential:
     `bash ci/build_orangefox.sh`. Artifacts upload `when: always` from
     `artifacts/` as
     `OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT}` with 14-day
-    expiry. `RUN_NUMBER` defaults to `14` and `RUN_ATTEMPT` to `1`; override
+    expiry. `RUN_NUMBER` defaults to `15` and `RUN_ATTEMPT` to `1`; override
     via pipeline variables for the next run. `REFERENCE_VENDOR_BOOT_URL` and
     `OF_DEFAULT_KEYMASTER_VERSION` are optional pipeline variables; the former
     GitHub artifact route (`REFERENCE_VENDOR_BOOT_ARTIFACT` /
@@ -300,7 +334,7 @@ sequential:
     verify step failed only on the verifier path bug fixed locally; run-7 was
     later tested on hardware (see
     [Run-7 hardware findings](#run-7-hardware-findings)).
-  - **GitLab CI runs 11, 12 and 13 built/tested; run 14 pending:** run-11
+  - **GitLab CI runs 11, 12, 13 and 14 built/tested; run 15 pending:** run-11
     commits `bd4dbce`, `7ea9263` and `34c65fd` built in GitLab pipeline
     `3258401560` / job `19376042905` on `saas-linux-xlarge-amd64`; artifact
     `OrangeFox-RMX3834-fox_12.1-run-11-1-artifacts.zip` was verified under
@@ -324,17 +358,21 @@ sequential:
     (`KmVersion 200`), but `/data` metadata decrypt still failed `-33` because
     the installed Android 17 keyblob tags OS `202611`/vendor `20260701`/boot
     `20260701` while run-13 props were `202605`/`20260501` (active `vbmeta_b`
-    already has boot patchlevel `2026-07-01`). Run-14
-    (`KEYMINT_PATCHLEVEL_OVERRIDES` forcing `2026-11-01`/`2026-07-01`,
-    tests/validator/build checks/docs) is prepared locally, statically
-    validated, and not yet built or tested on hardware. Run-10 tested the run-8
-    DRM startup fixes and exposed the
-    fastboot-path `-22` failure; run-11/run-12 fastboot blank-state-guard and
+    already has boot patchlevel `2026-07-01`). Run-14 (commit `db3f801`,
+    pipeline `3260481295` / job `19389705762`) was built and hardware-tested:
+    the KeyMint keyblob upgrade succeeded with zero `-33` errors, but `/data`
+    mount waited in `cp_needsCheckpoint()` on HIDL `IBootControl` while
+    `boot-hal-1-2` crash-looped on `__libcpp_verbose_abort` (UI stalled at
+    splash). Run-15 adds per-service stock `libc++.so`/`libbase.so`
+    boot-compat libraries and the `boot-hal-1-2` rc; it is prepared locally,
+    statically validated, and not yet built or tested on hardware. Run-10
+    tested the run-8 DRM startup fixes and exposed the fastboot-path `-22`
+    failure; run-11/run-12 fastboot blank-state-guard and
     DRM/touch/torch/vibrator retests remain deferred (the existing
     fastboot-path log built Mon Dec 28 10:09:15 2026 is from the run-10
     build).
 
-## Hardware status: run-5 freeze, run-7 findings, run-11, run-12 and run-13 normal-recovery results and run-14 pending
+## Hardware status: run-5 freeze, run-7 findings, run-11/run-12/run-13 normal-recovery results and run-14 built/hardware-tested
 
 **User correction:** stock recovery is reachable **ONLY when stock
 `vendor_boot` is flashed**. After flashing a custom `vendor_boot`, reboot or
@@ -377,26 +415,35 @@ because the generated recovery `prop.default` carried stale/empty
 recovery (device `YOUR_DEVICE_SERIAL`, active slot `_b`): OrangeFox UI reached,
 the patchlevel-format warning disappeared and KeyMint started (`KmVersion
 200`), but `/data` metadata decrypt still failed with KeyMint
-`ErrorCode(-33)` `INVALID_KEY_BLOB`. Trusty log
+`ErrorCode(-33)` `INVALID_KEY_BLOB`. Run-14 overrides
+`ro.build.version.security_patch=2026-11-01` and
+`ro.vendor.build.security_patch=2026-07-01` via
+`KEYMINT_PATCHLEVEL_OVERRIDES` and was built and hardware-tested: the KeyMint
+keyblob upgrade succeeded with zero `-33` errors, but `/data` mount then
+waited in `cp_needsCheckpoint()` on HIDL `IBootControl` while `boot-hal-1-2`
+crash-looped on `__libcpp_verbose_abort`, stalling the UI at the splash.
+Run-15 adds a per-service prepared stock boot-compat directory and the
+`boot-hal-1-2` rc; it is prepared locally/statically validated and pending
+build and hardware testing. Trusty log
 `/tmp/rmx3834/trusty_log_run13.txt` lines 711-714 show TA OS patchlevel
 `202605`/vendor `20260501`; the installed Android 17 keyblob
 `/metadata/vold/metadata_encryption/key/keymaster_key_blob` (218 bytes, mtime
 2026-12-24, OS version `170000`) carries tags OS `202611`, vendor `20260701`
 and boot `20260701`, and live active-slot `vbmeta_b`
 (`/tmp/rmx3834/live_vbmeta_b.img`) has
-`com.android.build.boot.security_patch=2026-07-01`. Run-14 overrides
-`ro.build.version.security_patch=2026-11-01` and
-`ro.vendor.build.security_patch=2026-07-01` via `KEYMINT_PATCHLEVEL_OVERRIDES`
-(see
-[Run-14](#run-14-keymint-patchlevel-alignment-with-installed-android-17-keyblob))
-and awaits building/hardware testing. Gatekeeper Trusty TA `err=110` remains
-unresolved and separate: trustos shows `tam_load_request` failed to load
-`com.android.trusty.gatekeeper` and `handle_conn_req` failed `-2` to send the
-response because `/odm` is not mounted in recovery, so
-`/odm/firmware/gatekeeper.elf` is absent and no `tsupplicant` runs. Run-11 and
-run-12 fastboot-path blank-state-guard and DRM/touch/torch/vibrator retests
-remain deferred (the existing fastboot log built Mon Dec 28 10:09:15 2026 is
-from the run-10 build).
+`com.android.build.boot.security_patch=2026-07-01`. Gatekeeper Trusty `err=110`
+remains unresolved and separate: `/odm` mounts at 19.032 (dm-4, before the
+first TA request at 23.740), and the missing userspace TAM loader (stock
+`vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads dynamic TA
+`com.android.trusty.gatekeeper` from `/odm/firmware/gatekeeper.elf` causes it;
+the HAL ignores the failed Trusty session constructor and still registers
+`IGatekeeper/default`. Gatekeeper did not block run-14 metadata key
+retrieval/keyblob upgrade/call to mount metadata-encrypted `/data`; run-15
+leaves gatekeeper unchanged (adding `tsupplicant` plus possible storage proxy
+checks is a separate future hardware-tested change). Run-11 and
+run-11/run-12/run-13/run-14/run-15 fastboot-path blank-state-guard and
+DRM/touch/torch/vibrator retests remain deferred (the existing fastboot log
+built Mon Dec 28 10:09:15 2026 is from the run-10 build).
 
 ### Run-7 hardware findings
 
@@ -570,21 +617,30 @@ hardware.
   legacy file has audited error-path defects and no RMX3834 validation;
   static validator warns only because optional
   `issue_atomic/graphics_drm.cpp` is absent.
-- Overlay provenance: `recovery/root/` has 45 files / 2,591,263 B (23 curated
-  config/rc/VINTF/SELinux/ueventd/fstab/flags/diagnostic files + 22 stock
-  closure binaries); per-file hashes and rationale are in
+- Overlay provenance: `recovery/root/` has 46 files (23 curated
+  config/rc/VINTF/SELinux/ueventd/fstab/flags/diagnostic files, the new run-15
+  text-only `system/etc/init/android.hardware.boot@1.2-service.rc`, and 22
+  stock closure binaries); per-file hashes and rationale are in
   `recovery/OVERLAY_AUDIT.md` (run-11 changes in section 14, run-12 changes
   in section 15, run-13 KeyMint patchlevel override and evidence in section
-  16, run-14 alignment/evidence in section 17). The stock merge tooling is
+  16, run-14 alignment/evidence in section 17, run-15 boot HAL compatibility
+  libraries and run-14 evidence in section 18). The stock merge tooling is
   `tools/prepare_recovery.py` with `extract_ramdisk.py` and `lz4_legacy.py`.
-  Run-14 changes no `recovery/root` files: `tools/prepare_recovery.py` defines
-  `KEYMINT_PATCHLEVEL_OVERRIDES` (`ro.build.version.security_patch` ->
+  Run-14 changed no `recovery/root` files: `tools/prepare_recovery.py`
+  defines `KEYMINT_PATCHLEVEL_OVERRIDES` (`ro.build.version.security_patch` ->
   `2026-11-01`, `ro.vendor.build.security_patch` -> `2026-07-01`) and always
-  forces those two keys over generated and stock values (existing lines
-  replaced in place, missing keys appended, idempotent) while keeping all
-  other stock keys append-only; `_merge_prop_data(existing, stock_data)` keeps
-  its signature. Run-13's stock-value `STOCK_AUTHORITATIVE_PROPS` allowlist is
-  superseded history.
+  forces those two keys over generated and stock values. Run-15 adds
+  `BOOT_COMPAT_REL`/`BOOT_COMPAT_LIBS`/`_prepare_boot_compat()` copying
+  byte-exact stock `libc++.so` (1,083,168 B, SHA-256
+  `794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78afd8a647dde5b69195`) and
+  `libbase.so` (235,304 B, SHA-256
+  `404b929eb577c19d8b072be4fa1073ad99d7fd2fbf43ea6ef977e694b8c0c584`) into
+  protected prepared `system/lib64/boot-compat/` after `_merge_overlay` and
+  before deferred directory metadata, failing closed with `PrepareError`
+  before creating the directory on invalid stock libs. No binary compat
+  libraries are committed under `recovery/root`; no global libc++ replacement
+  or sepolicy is added. Run-13's stock-value `STOCK_AUTHORITATIVE_PROPS`
+  allowlist is superseded history.
 - Build-config audit found no makefile defect.
 
 ## Run-7 diagnostic build
@@ -762,10 +818,13 @@ Hardware validation status:
   Run-13 was built and hardware-tested: UI reached, patchlevel-format warning
   gone and KeyMint started (`KmVersion 200`), but `/data` metadata decrypt
   still failed `-33` because the installed Android 17 keyblob requires OS
-  `202611`/vendor `20260701`; run-14 applies those exact properties and awaits
-  hardware testing.
+  `202611`/vendor `20260701`; run-14 applied those exact properties and was
+  built and hardware-tested: KeyMint keyblob upgrade succeeded with zero `-33`
+  errors, but `/data` mount waited in `cp_needsCheckpoint()` on `IBootControl`
+  while `boot-hal-1-2` crash-looped on `__libcpp_verbose_abort`, and run-15
+  targets that boot HAL gap pending build/hardware testing.
 - Fastboot path: still needs hardware confirmation on a run-11, run-12,
-  run-13 or run-14 build; fastboot-path DRM/touch/torch/vibrator retests remain
+  run-13, run-14 or run-15 build; fastboot-path DRM/touch/torch/vibrator retests remain
   deferred. The existing fastboot-path log built Mon Dec 28 10:09:15 2026 with
   `update_plane_fb -22` and janky touch/theme/vibrator is from the run-10
   build (run-10 tested the run-8 DRM startup fixes). UI must render without
@@ -791,14 +850,22 @@ Known limits:
   started VINTF/`keystore2`/KeyMint 2.0, but `/data` decryption failed with
   KeyMint `ErrorCode(-33)` `INVALID_KEY_BLOB` (patchlevels targeted by run-13;
   run-13 hardware still failed `-33` against the newer installed Android 17
-  keyblob, which run-14 aligns) and gatekeeper `err=110` remains unresolved
-  (separate `/odm` not-mounted gatekeeper TA load failure). Do not claim
-  `/data` decryption, gatekeeper or the fastboot blank-state guard fixed; boot
-  AIDL services are disabled rather than made compatible.
+  keyblob; run-14 hardware confirmed KeyMint keyblob upgrade succeeded with
+  zero `-33` errors and exposed the `boot-hal-1-2`/`IBootControl` pre-UI
+  blocker targeted by run-15) and gatekeeper `err=110` remains unresolved
+  (separate missing userspace TAM loader: `/odm` mounts at 19.032 and
+  `gatekeeper.elf` is present, but `vendor.tsupplicant`/
+  `com.android.trusty.tamanager` is absent; the HAL still registers
+  `IGatekeeper/default`, and gatekeeper did not block run-14 metadata key
+  retrieval/keyblob upgrade/call to mount metadata-encrypted `/data`; run-15
+  leaves gatekeeper unchanged). Do not claim `/data` decryption, gatekeeper or
+  the fastboot blank-state guard fixed; AIDL
+  boot services remain disabled while the HIDL `boot-hal-1-2` service uses
+  per-service stock boot-compat libraries.
 
 GitLab CI usage/capacity: the automatic `validate` job is untagged (small free
 GitLab.com hosted runner) and runs unit tests, `py_compile`, `bash -n` and the
-116-check validator; `build-orangefox` is manual-only (`RUN_NUMBER=14`,
+121-check validator; `build-orangefox` is manual-only (`RUN_NUMBER=15`,
 `RUN_ATTEMPT=1`, artifacts 14 days) and tagged `saas-linux-xlarge-amd64`
 (GitLab.com hosted xlarge: 16 vCPU, 64 GB RAM, 200 GB storage). That tag
 requires GitLab Premium/Ultimate or a trial; on the free plan the build job
@@ -820,8 +887,11 @@ crash-loop. Run-12 was **built on GitLab CI and hardware-tested on RMX3834
 normal recovery**; startup fixes were confirmed, while `/data` decryption
 failed with KeyMint `ErrorCode(-33)` `INVALID_KEY_BLOB` (addressed by
 run-13 and aligned for the installed Android 17 keyblob in run-14) and
-gatekeeper Trusty `err=110` remains unresolved (`/odm` unmounted, gatekeeper
-TA load lookup fails).
+gatekeeper Trusty `err=110` remains unresolved (missing userspace TAM loader
+`vendor.tsupplicant`/`com.android.trusty.tamanager`; `/odm` mounts at 19.032
+before the first TA request at 23.740, and the HAL still registers
+`IGatekeeper/default`; gatekeeper did not block run-14 metadata key
+retrieval/keyblob upgrade/call to mount metadata-encrypted `/data`).
 
 - **Build/hardware results:** commit `0bb2f2b` ("Run #12: linker config,
   keymint/gatekeeper env and boot AIDL fixes") built in GitLab pipeline
@@ -839,10 +909,16 @@ TA load lookup fails).
   its stock `2026-05-01` override removed the patchlevel-format warning and
   started KeyMint (`KmVersion 200`), but `/data` metadata decrypt still failed
   `-33` because the installed Android 17 keyblob tags OS `202611`/vendor
-  `20260701`; run-14 applies those exact values. Gatekeeper Trusty TA
-  `err=110` remains unresolved and separate (`/odm` unmounted,
-  `tam_load_request` failed `-2`); fastboot-path DRM/touch/torch/vibrator
-  retests remain deferred.
+  `20260701`; run-14 applied those exact values and hardware testing
+  confirmed the KeyMint keyblob upgrade succeeds with zero `-33` errors,
+  then exposed the `boot-hal-1-2`/`IBootControl` pre-UI blocker targeted by
+  run-15. Gatekeeper Trusty TA
+  `err=110` remains unresolved and separate (missing userspace TAM loader
+  `vendor.tsupplicant`/`com.android.trusty.tamanager`; `/odm` mounts at 19.032
+  before the first TA request at 23.740, and the HAL still registers
+  `IGatekeeper/default`; gatekeeper did not block run-14 metadata key
+  retrieval/keyblob upgrade/call to mount metadata-encrypted `/data`);
+  fastboot-path DRM/touch/torch/vibrator retests remain deferred.
 
 - **Linker config:** `recovery/root/init.recovery.ldconfig.rc` exports
   `LD_CONFIG_FILE /linkerconfig/ld.config.txt` in `on fs` (run-11 logcat
@@ -866,23 +942,32 @@ TA load lookup fails).
 - **Validator/CI/tests:** `ci/validate_static.py` requires the linker export,
   keymint/gatekeeper seclabel plus vendor-first setenv, both boot AIDL
   services disabled, audit section 15, and no sepolicy/libc++ replacement
-  (now 116 checks total including run-14); `tests/test_validate_static.py`
-  adds run-12 and run-14 mutation fixtures; `ci/build_orangefox.sh` requires
-  the run-12 overlay files/contract and records
-  `run12_linkerconfig_env_selinux_boot_overlay` in `BUILD_SUMMARY.txt`;
-  `.gitlab-ci.yml` now defaults `RUN_NUMBER` to `"14"`. Run-14 validator
-  checks cover the exact `KEYMINT_PATCHLEVEL_OVERRIDES` mapping/values and its
-  use by merge logic, `_merge_prop_data` signature, test coverage, audit
-  section 17 terms, summary field names and build-script
-  `verify_run14_stage`/default-14 verification.
+  (now 121 checks total including run-14 and run-15);
+  `tests/test_validate_static.py` adds run-12, run-14 and run-15 mutation
+  fixtures; `ci/build_orangefox.sh` requires the run-12 overlay
+  files/contract and records `run12_linkerconfig_env_selinux_boot_overlay` in
+  `BUILD_SUMMARY.txt`; `.gitlab-ci.yml` now defaults `RUN_NUMBER` to `"15"`.
+  Run-14 validator checks cover the exact `KEYMINT_PATCHLEVEL_OVERRIDES`
+  mapping/values and its use by merge logic, `_merge_prop_data` signature,
+  test coverage, audit section 17 terms, summary field names and build-script
+  `verify_run14_stage` verification. Run-15 validator checks cover the
+  prepare boot-compat contract/order/fail-closed/protection/report fields,
+  test coverage, boot rc service/interfaces/seclabel/single service-block
+  setenv ordering, AIDL services still disabled, audit section 18 terms and
+  build-script `verify_run15_stage`/default-15 verification.
 
 Manual candidate keymint diagnostics with the new environment logged the four
 service instances; run-12 normal-recovery hardware logs then confirmed
 init-managed `keystore2`/KeyMint 2.0 startup, but `/data` decryption failed
 with KeyMint `ErrorCode(-33)` `INVALID_KEY_BLOB` (patchlevels targeted by
 run-13 and aligned for the installed Android 17 keyblob in run-14). Gatekeeper
-Trusty TA connectivity (`err=110`) remains unresolved and separate (`/odm`
-unmounted, `tam_load_request` lookup failed `-2`, no `tsupplicant`). Run-12's
+Trusty `err=110` remains unresolved and separate: `/odm` mounts at 19.032 (dm-4,
+before the first TA request at 23.740), and the missing userspace TAM loader
+(`vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads
+`com.android.trusty.gatekeeper` from `/odm/firmware/gatekeeper.elf` causes it;
+the HAL still registers `IGatekeeper/default`. Gatekeeper did not block run-14
+metadata key retrieval/keyblob upgrade/call to mount metadata-encrypted
+`/data`; run-15 leaves gatekeeper unchanged. Run-12's
 fastboot-path DRM/touch/torch/vibrator retests remain deferred.
 
 ## Run-13 KeyMint patchlevel property override
@@ -938,8 +1023,16 @@ Run-14 addresses the remaining KeyMint `-33` failure after run-13. Run-13's
 hardware test proved the stock ramdisk values `2026-05-01` remove the
 patchlevel-format warning but do not match the installed Android 17 keyblob
 that owns `/data`. `recovery/OVERLAY_AUDIT.md` section 17 records the full
-evidence and change. Run-14 is **prepared locally and statically validated,
-but has not been built or tested on RMX3834 hardware yet**.
+evidence and change. Run-14 was **built on GitLab CI (commit `db3f801`,
+pipeline `3260481295`, build job `19389705762`) and hardware-tested on RMX3834
+normal recovery**. The KeyMint keyblob upgrade succeeded
+(`Upgrading key: /metadata/vold/metadata_encryption/key/keymaster_key_blob`)
+with zero `ErrorCode(-33)` `INVALID_KEY_BLOB` errors, confirming the
+patchlevel fix; `/data` mount then waited in `cp_needsCheckpoint()` on HIDL
+`android.hardware.boot@1.0::IBootControl/default` while lazy service
+`boot-hal-1-2` crash-looped on `__libcpp_verbose_abort` (UI stalled at the
+splash). Run-15 targets this pre-UI blocker; `/data` decryption has not yet
+been achieved.
 
 - **Evidence:** Trusty log `/tmp/rmx3834/trusty_log_run13.txt` lines 711-714
   show run-13's TA current OS patchlevel `202605` and vendor `20260501`; the
@@ -964,46 +1057,129 @@ but has not been built or tested on RMX3834 hardware yet**.
   `check_run14_prop_override`, validating the exact
   `KEYMINT_PATCHLEVEL_OVERRIDES` mapping/values, merge use, `_merge_prop_data`
   signature, test coverage, audit section 17 terms, summary field names and
-  build script verification (116 checks total with run-11/run-12).
+  build script verification (now 121 checks total with run-11/run-12/run-15).
   `tests/test_validate_static.py` has run-14 class/contract/mapping/audit/
-  build-wiring mutation fixtures and the `RUN_NUMBER=14` check (rejecting 13).
-  `ci/build_orangefox.sh` defaults `RUN_NUMBER` to 14, renames the
-  verification stage to `verify_run14_stage` (`RUN14_STATUS`/`RUN14_RESULT`),
-  imports `prepare_recovery.KEYMINT_PATCHLEVEL_OVERRIDES`, verifies prepared
+  build-wiring mutation fixtures and the `RUN_NUMBER=15` check (rejecting 14;
+  run-15 raised the default from 14). `ci/build_orangefox.sh` added default
+  `RUN_NUMBER` 14 for run-14 (now 15), renamed the verification stage to
+  `verify_run14_stage` (`RUN14_STATUS`/`RUN14_RESULT`), imports
+  `prepare_recovery.KEYMINT_PATCHLEVEL_OVERRIDES`, verifies prepared
   `$OUT_DIR/recovery/root/prop.default` has
   `ro.build.version.security_patch=2026-11-01` and
   `ro.vendor.build.security_patch=2026-07-01` (override check, not a stock
   match), and records `run14_patchlevel_prop_override` and
   `run14_patchlevel_prop_override_verify` in `BUILD_SUMMARY.txt`.
-  `.gitlab-ci.yml` defaults `RUN_NUMBER` to `"14"` with `RUN_ATTEMPT: "1"`.
-- **Hardware validation still required:** after building/flashing run-14,
-  confirm both recovery properties resolve to `2026-11-01`/`2026-07-01`, the
-  Trusty TA reports OS `202611`/vendor `20260701`, KeyMint no longer returns
-  `-33` for the `/data` keyblob and `/data` decryption proceeds. Gatekeeper
-  remains a separate unresolved issue: trustos shows `tam_load_request` failed
-  to load `com.android.trusty.gatekeeper` and `handle_conn_req` failed `-2` to
-  send the response because `/odm` is not mounted in recovery, so
-  `/odm/firmware/gatekeeper.elf` is absent and no `tsupplicant` runs; `err=110`
-  is not addressed by the patchlevel overrides. Boot AIDL services remain
-  disabled; fastboot-path DRM/touch/torch/vibrator retests remain deferred. Do
-  not claim decryption fixed until observed.
+  `.gitlab-ci.yml` set `RUN_NUMBER` to `"14"` with `RUN_ATTEMPT: "1"` for
+  run-14 (now `"15"`).
+- **Hardware result and limits:** run-14 hardware testing confirmed the
+  KeyMint keyblob upgrade succeeds with zero `-33` errors, then exposed the
+  `boot-hal-1-2`/`IBootControl` pre-UI blocker targeted by run-15. `/data`
+  decryption has not been achieved. Gatekeeper remains a separate unresolved
+  issue: `/odm` mounts at 19.032 (dm-4, before the first TA request at
+  23.740), and the missing userspace TAM loader (stock
+  `vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads dynamic TA
+  `com.android.trusty.gatekeeper` from `/odm/firmware/gatekeeper.elf` causes
+  `err=110`; the HAL ignores the failed Trusty session constructor and still
+  registers `IGatekeeper/default`. Gatekeeper did not block run-14 metadata
+  key retrieval/keyblob upgrade/call to mount metadata-encrypted `/data`;
+  run-15 leaves gatekeeper unchanged. `err=110` is not addressed by the
+  patchlevel overrides. AIDL boot services remain
+  disabled; fastboot-path DRM/touch/torch/vibrator retests remain deferred.
+  Do not claim decryption fixed until observed.
+
+## Run-15 boot HAL compatibility libraries
+
+Run-15 addresses the run-14 normal-recovery pre-UI blocker recorded in
+`recovery/OVERLAY_AUDIT.md` section 18: `/data` mount in
+`cp_needsCheckpoint()` waits for HIDL `IBootControl`, but lazy service
+`boot-hal-1-2` crash-loops with
+`dlopen failed: cannot locate symbol "_ZNSt3__122__libcpp_verbose_abortEPKcz"`
+because the built AOSP `libc++.so`/`libbase.so` are older than the stock
+Android 15 boot HAL impl. Run-15 is **prepared locally and statically
+validated; not yet built or hardware-tested**.
+
+- **Evidence:** run-14 logcat showed `cp_needsCheckpoint()` waiting on
+  `android.hardware.boot@1.0::IBootControl` and the `boot-hal-1-2` dlopen
+  failure. Static ELF audit of the HIDL boot chain with stock `libc++.so` +
+  `libbase.so` reports zero strong unresolved symbols. Stock sources are
+  `prebuilt/vendor_ramdisk00.lz4` entries: `libc++.so` 1,083,168 B SHA-256
+  `794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78afd8a647dde5b69195`;
+  `libbase.so` 235,304 B SHA-256
+  `404b929eb577c19d8b072be4fa1073ad99d7fd2fbf43ea6ef977e694b8c0c584`.
+  Global `/system/lib64` replacement was rejected because stock global
+  `libbase.so` breaks built `init`/`ueventd`.
+- **Prepare contract:** `tools/prepare_recovery.py` adds
+  `BOOT_COMPAT_REL = "system/lib64/boot-compat"`,
+  `BOOT_COMPAT_LIBS = ("libc++.so", "libbase.so")`, `_is_boot_compat_path`
+  protection in `stock_is_protected`/`overlay_is_protected`, and
+  `_prepare_boot_compat(root_fd, stock_dir, report)` called from `prepare()`
+  after `_merge_overlay` and before `_apply_deferred_dirs`. It validates both
+  stock sources first and raises `PrepareError` before creating the compat
+  directory if missing/non-regular/unreadable/empty; copies byte-exact with
+  mode `0644`/stock mtime, atomic replace, `O_NOFOLLOW`, and skip-unchanged
+  idempotency; reports `boot_compat_files_written`/
+  `boot_compat_files_unchanged` and prints
+  `boot-compat (system/lib64/boot-compat): written=N unchanged=M`. No binary
+  libs are committed under `recovery/root`.
+- **Overlay rc:** new text-only
+  `recovery/root/system/etc/init/android.hardware.boot@1.2-service.rc` (13
+  lines, mode `0644`, SHA-256
+  `8eea2cd4fa8bf920903a5f3513f642cfd4b8db4c32eceb498c112a3ab5b19085`) defines
+  service `boot-hal-1-2 /system/bin/android.hardware.boot@1.2-service` with
+  `interface android.hardware.boot@1.0/1.1/1.2::IBootControl default`,
+  `user root`, `group root`, `disabled`, `seclabel u:r:recovery:s0`, and one
+  service-block `setenv LD_LIBRARY_PATH
+  /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin`.
+  Both AIDL boot rc services remain `disabled` (comments updated, no
+  "no compatible libc++ exists" claim); no sepolicy/global libc++ replacement.
+- **Tests/validator/build wiring:** `tests/test_ramdisk_tools.py` covers exact
+  copies/modes, fail-closed `PrepareError`, overlay/stock protection, report
+  fields/print line and idempotency. `ci/validate_static.py` adds
+  `check_run15_boot_hal` for the prepare contract/order/protection/fail-closed
+  messages, tests, exact boot rc service/interfaces/seclabel/single
+  service-block setenv ordering, AIDL disabled, audit section 18 terms/hashes
+  and build wiring. `tests/test_validate_static.py` adds
+  `ValidateStaticRun15BootHalTests` mutation fixtures and updates RUN_NUMBER
+  checks to 15 (rejecting 14). `ci/build_orangefox.sh` defaults `RUN_NUMBER`
+  to 15, adds `verify_run15_stage` (`RUN15_STATUS`/`RUN15_RESULT`) checking
+  the prepared compat libs are regular non-empty ELF files matching stock
+  SHA-256 and the rc has exact boot-compat-first `LD_LIBRARY_PATH`, and writes
+  `run15_boot_hal_overlay`/`run15_boot_hal_compat_verify` in
+  `BUILD_SUMMARY.txt`; `.gitlab-ci.yml` defaults `RUN_NUMBER` to `"15"`.
+- **Pending hardware:** must confirm `boot-hal-1-2` loads with resolved
+  `__libcpp_verbose_abort`/`libbase` symbols and `LD_LIBRARY_PATH` for only
+  that service, `cp_needsCheckpoint()`/`IBootControl` returns, `/data`
+  metadata mount/decryption proceeds and full OrangeFox UI loads; other
+  pre-UI blockers may remain. Gatekeeper `err=110` remains separate and
+  unresolved: `/odm` mounts at 19.032 (dm-4, before the first TA request at
+  23.740), and the missing userspace TAM loader (`vendor.tsupplicant`/
+  `com.android.trusty.tamanager`) that uploads `com.android.trusty.gatekeeper`
+  from `/odm/firmware/gatekeeper.elf` causes it; the HAL still registers
+  `IGatekeeper/default`. Gatekeeper did not block run-14 metadata key
+  retrieval/keyblob upgrade/call to mount metadata-encrypted `/data`; run-15
+  leaves gatekeeper unchanged (adding `tsupplicant` plus possible storage
+  proxy checks is a separate future hardware-tested change). Do not claim
+  `/data` decryption fixed.
 
 ## Validation and tooling state
 
 - Static validator:
   `PYTHONDONTWRITEBYTECODE=1 python3 ci/validate_static.py`
-  **PASS: 116 passed, 0 failed, 1 expected warning** (absent optional
+  **PASS: 121 passed, 0 failed, 1 expected warning** (absent optional
   `issue_atomic/graphics_drm.cpp`), including the run-11 VINTF,
   SELinux/init/restorecon, ueventd and DRM-guard checks, the run-12
   linker-config, keymint/gatekeeper env/SELinux, disabled boot AIDL, audit
-  section 15 and sepolicy/libc++ replacement guards, and the run-14 KeyMint
-  `KEYMINT_PATCHLEVEL_OVERRIDES` contract/mapping/test/audit/build guards.
+  section 15 and sepolicy/libc++ replacement guards, the run-14 KeyMint
+  `KEYMINT_PATCHLEVEL_OVERRIDES` contract/mapping/test/audit/build guards, and
+  the run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards.
 - Unit tests including the run-8 diagnostic verifier, graphics DRM patcher
-  and run-11/run-12/run-14 static-validator mutation checks:
-  `RMX3834_SKIP_STOCK_TESTS=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v`
-  **91 tests OK (25 skipped)** on the maintainer host without the `lz4` CLI or
-  `g++`; LZ4-image, compiler-stub and stock-fixture tests skip automatically
-  where unavailable/off the maintainer environment. The recorded run-7 local
+  and run-11/run-12/run-14/run-15 static-validator mutation checks:
+  `tests/test_validate_static.py` **36 tests OK**;
+  `tests/test_ramdisk_tools.py` **26 tests OK (2 skipped)**. Full
+  `discover` reports **100 tests OK (23 skipped)** — the skips are tests
+  requiring the unavailable `lz4` binary. The
+  `tests/test_verify_diag_image.py` synthetic stock fixture supplies synthetic
+  stock `libc++.so`/`libbase.so` for run-15 prepare. The recorded run-7 local
   verifier fix passed 9/9.
 - CI helper validation: `bash -n ci/build_orangefox.sh`; YAML syntax check
   `yq eval '.' .gitlab-ci.yml >/dev/null` when `yq` is available.
@@ -1027,16 +1203,25 @@ but has not been built or tested on RMX3834 hardware yet**.
 
 ## Next steps
 
-1. Commit and start the manual GitLab CI `build-orangefox` job for run-14 on
+1. Commit and start the manual GitLab CI `build-orangefox` job for run-15 on
    the `saas-linux-xlarge-amd64` runner (requires GitLab Premium/Ultimate or a
    trial; or adjust tags for a self-managed runner, or run
    `bash ci/build_orangefox.sh` on a runner meeting the disk/RAM
    requirements), then hardware-test the resulting artifact on RMX3834:
-   validate normal recovery reaches UI and whether `/data` decrypts with
+   validate normal recovery passes `cp_needsCheckpoint()`/`IBootControl`
+   (`boot-hal-1-2` no longer dlopen-fails on `__libcpp_verbose_abort`), `/data`
+   metadata mount/decryption proceeds with
    `ro.build.version.security_patch=2026-11-01` and
-   `ro.vendor.build.security_patch=2026-07-01` applied (gatekeeper Trusty TA
-   `err=110` remains unresolved and separate: `/odm` not mounted,
-   `tam_load_request` failed `-2`), fastboot path renders UI
+   `ro.vendor.build.security_patch=2026-07-01` (run-14 confirmed KeyMint
+   keyblob upgrade zero `-33`; gatekeeper Trusty `err=110` remains
+   unresolved and separate: `/odm` mounts at 19.032 before the first TA
+   request at 23.740, and the missing userspace TAM loader
+   `vendor.tsupplicant`/`com.android.trusty.tamanager` uploading
+   `com.android.trusty.gatekeeper` from `/odm/firmware/gatekeeper.elf` is the
+   cause, while the HAL still registers `IGatekeeper/default` and gatekeeper
+   did not block run-14 metadata key retrieval/keyblob upgrade/call to mount
+   metadata-encrypted `/data`; run-15 leaves gatekeeper unchanged), and the
+   full OrangeFox UI loads; fastboot path renders UI
    without `update_plane_fb -22` (retests deferred), and extract `misc` slots
    `0x80000` (klog), `0xA0000` / `0xC0000` / `0xE0000` (adbd/adbd-late) plus
    `0x20000`/`0x40000`/`0x60000`; check DRM display and stable USB enumeration
@@ -1051,9 +1236,12 @@ but has not been built or tested on RMX3834 hardware yet**.
    (`123b7b2`, pipeline `3260181594` / job `19387572599`) and hardware-tested
    (UI reached, patchlevel-format warning gone, KeyMint started `KmVersion
    200`, `/data` metadata decrypt still `-33` because the installed Android 17
-   keyblob requires OS `202611`/vendor `20260701`). Run-14 is not yet built or
-   tested on device; do not claim fixed on hardware until verified.
-   Run-11/run-12/run-13 fastboot blank-state-guard and
+   keyblob requires OS `202611`/vendor `20260701`). Run-14 was built and
+   hardware-tested: KeyMint keyblob upgrade succeeded with zero `-33` errors,
+   but `/data` mount waited in `cp_needsCheckpoint()` on `IBootControl` while
+   `boot-hal-1-2` crash-looped on `__libcpp_verbose_abort`. Run-15 is not yet
+   built or tested on device; do not claim fixed on hardware until verified.
+   Run-11/run-12/run-13/run-14/run-15 fastboot blank-state-guard and
    DRM/touch/torch/vibrator retests remain deferred (the existing
    fastboot-path log is from the run-10 build).
 2. Follow-up LK/kernel framing audit is **complete** (evidence above): run-6's

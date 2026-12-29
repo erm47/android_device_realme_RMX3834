@@ -12,7 +12,10 @@ Covers:
   * prepare_recovery: stock no-clobber, protected paths, prop merge (missing
     keys appended, ordinary generated values win, KeyMint patchlevel
     overrides always applied to the installed Android 17 values), overlay
-    priority and protections,
+    priority and protections, boot HAL compatibility libs
+    (system/lib64/boot-compat libc++.so/libbase.so copied byte-exact from
+    stock, fail-closed on missing/invalid stock libs, protected from
+    overlay, idempotent with no inode/mode/mtime churn),
     idempotency (including mtimes/modes), staging cleanup on success/error,
     shell wrapper, default LZ4 path, and full stock CPIO merge counts with
     temp data under /opt/rmx3834 (cleaned up).
@@ -27,6 +30,7 @@ Environment:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import os
@@ -212,6 +216,35 @@ def write_file(path, data, mode=0o644):
 def make_symlink(target, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     os.symlink(target, path)
+
+
+BOOT_COMPAT_LIBCXX_DATA = b"\x7fELF-STOCK-LIBCXX\x00libc++compat\xff" * 8
+BOOT_COMPAT_LIBBASE_DATA = b"\x7fELF-STOCK-LIBBASE\x00libbasecompat\xfe" * 6
+
+
+def boot_compat_stock_entries(*, include_system=True, mtime=1234):
+    """Plausible stock system/lib64 libc++.so/libbase.so CPIO entries."""
+    entries = []
+    if include_system:
+        entries.append(cpio_entry("system", stat.S_IFDIR | 0o755, mtime=500))
+    entries.extend(
+        [
+            cpio_entry("system/lib64", stat.S_IFDIR | 0o755, mtime=500),
+            cpio_entry(
+                "system/lib64/libc++.so",
+                stat.S_IFREG | 0o644,
+                BOOT_COMPAT_LIBCXX_DATA,
+                mtime=mtime,
+            ),
+            cpio_entry(
+                "system/lib64/libbase.so",
+                stat.S_IFREG | 0o644,
+                BOOT_COMPAT_LIBBASE_DATA,
+                mtime=mtime,
+            ),
+        ]
+    )
+    return entries
 
 
 def run_cli(script, args, **kwargs):
@@ -766,6 +799,7 @@ class PrepareTests(TmpCase):
                 cpio_entry("system", stat.S_IFDIR | 0o755, mtime=500),
                 cpio_entry("system/bin", stat.S_IFDIR | 0o751, mtime=500),
                 cpio_entry("system/etc", stat.S_IFDIR | 0o755, mtime=500),
+                *boot_compat_stock_entries(include_system=False),
                 cpio_entry("res", stat.S_IFDIR | 0o755),
                 cpio_entry("res/hdpi", stat.S_IFDIR | 0o755),
                 cpio_entry("res/stock.png", stat.S_IFREG | 0o644, b"STOCK-RES"),
@@ -1011,6 +1045,221 @@ class PrepareTests(TmpCase):
         self.assertGreater(report2.overlay_unchanged, 0)
         self.assertGreater(report2.stock_skipped_existing, 0)
 
+    def test_prepare_boot_compat_libs_copied_exact_and_idempotent(self):
+        root = os.path.join(self.tmp, "root-boot-compat")
+        os.mkdir(root)
+        stock_cpio = os.path.join(self.tmp, "stock-boot-compat.cpio")
+        write_file(
+            stock_cpio, build_cpio(boot_compat_stock_entries(mtime=2345))
+        )
+        overlay = os.path.join(self.tmp, "overlay-boot-compat")
+        os.mkdir(overlay)
+        staging_base = os.path.join(self.tmp, "staging-boot-compat")
+        os.mkdir(staging_base)
+        report = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        compat_dir = os.path.join(root, "system/lib64/boot-compat")
+        st_dir = os.lstat(compat_dir)
+        self.assertTrue(stat.S_ISDIR(st_dir.st_mode))
+        self.assertFalse(os.path.islink(compat_dir))
+        self.assertEqual(stat.S_IMODE(st_dir.st_mode), 0o755)
+        expected = {
+            "libc++.so": BOOT_COMPAT_LIBCXX_DATA,
+            "libbase.so": BOOT_COMPAT_LIBBASE_DATA,
+        }
+        for name, data in expected.items():
+            path = os.path.join(compat_dir, name)
+            st = os.lstat(path)
+            self.assertTrue(stat.S_ISREG(st.st_mode), name)
+            self.assertFalse(os.path.islink(path))
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o644, name)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), data, name)
+            self.assertEqual(st.st_mtime_ns, 2345 * 1_000_000_000, name)
+        self.assertEqual(report.boot_compat_files_written, 2)
+        self.assertEqual(report.boot_compat_files_unchanged, 0)
+        self.assertTrue(
+            any("populated system/lib64/boot-compat" in n for n in report.notes),
+            report.notes,
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            prepare_recovery.print_report(report)
+        self.assertIn(
+            "boot-compat (system/lib64/boot-compat): written=2 unchanged=0",
+            out.getvalue(),
+        )
+
+        first_stats = {
+            name: os.lstat(os.path.join(compat_dir, name)) for name in expected
+        }
+        first_manifest = tree_manifest(root)
+        report2 = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        # Repeated run leaves compat files untouched: no inode/mode/mtime
+        # churn and byte-identical tree (including directory mtimes).
+        for name in expected:
+            st2 = os.lstat(os.path.join(compat_dir, name))
+            self.assertEqual(
+                (
+                    st2.st_ino,
+                    st2.st_mode,
+                    st2.st_mtime_ns,
+                    st2.st_size,
+                ),
+                (
+                    first_stats[name].st_ino,
+                    first_stats[name].st_mode,
+                    first_stats[name].st_mtime_ns,
+                    first_stats[name].st_size,
+                ),
+                name,
+            )
+        self.assertEqual(tree_manifest(root), first_manifest)
+        self.assertEqual(report2.boot_compat_files_written, 0)
+        self.assertEqual(report2.boot_compat_files_unchanged, 2)
+        self.assertFalse(
+            any("populated system/lib64/boot-compat" in n for n in report2.notes),
+            report2.notes,
+        )
+
+    def test_prepare_boot_compat_missing_or_invalid_stock_lib_fails_closed(self):
+        base_dirs = [
+            cpio_entry("system", stat.S_IFDIR | 0o755),
+            cpio_entry("system/lib64", stat.S_IFDIR | 0o755),
+        ]
+        libcxx = cpio_entry(
+            "system/lib64/libc++.so",
+            stat.S_IFREG | 0o644,
+            BOOT_COMPAT_LIBCXX_DATA,
+            mtime=100,
+        )
+        libbase = cpio_entry(
+            "system/lib64/libbase.so",
+            stat.S_IFREG | 0o644,
+            BOOT_COMPAT_LIBBASE_DATA,
+            mtime=100,
+        )
+        cases = {
+            "missing_libcxx": (base_dirs + [libbase], "libc++.so"),
+            "missing_libbase": (base_dirs + [libcxx], "libbase.so"),
+            "symlink_libcxx": (
+                base_dirs
+                + [
+                    make_symlink_entry(
+                        "system/lib64/libc++.so", "/system/lib64/libbase.so"
+                    ),
+                    libbase,
+                ],
+                "libc++.so",
+            ),
+            "empty_libbase": (
+                base_dirs
+                + [
+                    libcxx,
+                    cpio_entry(
+                        "system/lib64/libbase.so",
+                        stat.S_IFREG | 0o644,
+                        b"",
+                        mtime=100,
+                    ),
+                ],
+                "libbase.so",
+            ),
+        }
+        for label, (entries, bad_name) in cases.items():
+            with self.subTest(case=label):
+                root = os.path.join(self.tmp, "root-boot-compat-fail-" + label)
+                os.mkdir(root)
+                stock_cpio = os.path.join(
+                    self.tmp, "stock-boot-compat-fail-" + label + ".cpio"
+                )
+                write_file(stock_cpio, build_cpio(entries))
+                overlay = os.path.join(
+                    self.tmp, "overlay-boot-compat-fail-" + label
+                )
+                os.mkdir(overlay)
+                staging_base = os.path.join(
+                    self.tmp, "staging-boot-compat-fail-" + label
+                )
+                os.mkdir(staging_base)
+                with self.assertRaises(prepare_recovery.PrepareError) as ctx:
+                    prepare_recovery.prepare(
+                        root,
+                        cpio_path=stock_cpio,
+                        overlay_path=overlay,
+                        staging_base=staging_base,
+                    )
+                self.assertIn(bad_name, str(ctx.exception))
+                self.assertFalse(
+                    os.path.lexists(os.path.join(root, "system/lib64/boot-compat"))
+                )
+                self.assertEqual(os.listdir(staging_base), [])
+
+    def test_prepare_overlay_cannot_replace_boot_compat_libs(self):
+        self.assertTrue(
+            prepare_recovery.overlay_is_protected(
+                "system/lib64/boot-compat", "dir"
+            )
+        )
+        self.assertTrue(
+            prepare_recovery.overlay_is_protected(
+                "system/lib64/boot-compat/libc++.so", "file"
+            )
+        )
+        self.assertFalse(
+            prepare_recovery.overlay_is_protected(
+                "system/lib64/other.so", "file"
+            )
+        )
+        root = os.path.join(self.tmp, "root-boot-compat-overlay")
+        os.mkdir(root)
+        stock_cpio = os.path.join(self.tmp, "stock-boot-compat-overlay.cpio")
+        write_file(
+            stock_cpio, build_cpio(boot_compat_stock_entries(mtime=3456))
+        )
+        overlay = os.path.join(self.tmp, "overlay-boot-compat-swap")
+        write_file(
+            os.path.join(overlay, "system/lib64/boot-compat/libc++.so"),
+            b"EVIL-LIBCXX",
+            0o644,
+        )
+        write_file(
+            os.path.join(overlay, "system/lib64/boot-compat/libbase.so"),
+            b"EVIL-LIBBASE",
+            0o644,
+        )
+        write_file(
+            os.path.join(overlay, "system/lib64/boot-compat/extra.so"),
+            b"EVIL-EXTRA",
+            0o644,
+        )
+        staging_base = os.path.join(self.tmp, "staging-boot-compat-overlay")
+        os.mkdir(staging_base)
+        report = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        compat_dir = os.path.join(root, "system/lib64/boot-compat")
+        with open(os.path.join(compat_dir, "libc++.so"), "rb") as f:
+            self.assertEqual(f.read(), BOOT_COMPAT_LIBCXX_DATA)
+        with open(os.path.join(compat_dir, "libbase.so"), "rb") as f:
+            self.assertEqual(f.read(), BOOT_COMPAT_LIBBASE_DATA)
+        self.assertFalse(os.path.lexists(os.path.join(compat_dir, "extra.so")))
+        self.assertEqual(report.overlay_skipped_protected, 4)
+        self.assertEqual(report.overlay_applied, 0)
+        self.assertEqual(report.boot_compat_files_written, 2)
+
     def test_prepare_prop_security_patch_overrides_and_idempotency(self):
         root = os.path.join(self.tmp, "root-patch-props")
         stock_cpio = os.path.join(self.tmp, "stock-patch-props.cpio")
@@ -1034,6 +1283,7 @@ class PrepareTests(TmpCase):
                         mtime=700,
                     ),
                 ]
+                + boot_compat_stock_entries()
             ),
         )
         write_file(
@@ -1131,6 +1381,7 @@ class PrepareTests(TmpCase):
                                 stock_props,
                             )
                         ]
+                        + boot_compat_stock_entries()
                     ),
                 )
                 write_file(
@@ -1180,6 +1431,7 @@ class PrepareTests(TmpCase):
                         b"ro.generated.keep=stock-value\n",
                     )
                 ]
+                + boot_compat_stock_entries()
             ),
         )
         write_file(
@@ -1244,6 +1496,7 @@ class PrepareTests(TmpCase):
                         b"ro.vendor.build.security_patch=2026-05-01\n",
                     )
                 ]
+                + boot_compat_stock_entries()
             ),
         )
         write_file(
@@ -1295,6 +1548,7 @@ class PrepareTests(TmpCase):
                     cpio_entry("prop.default", stat.S_IFREG | 0o755, stock_data, mtime=99),
                     make_symlink_entry("default.prop", "prop.default", mtime=99),
                 ]
+                + boot_compat_stock_entries()
             ),
         )
         overlay = os.path.join(self.tmp, "no-overlay")
@@ -1405,6 +1659,7 @@ class PrepareTests(TmpCase):
                     cpio_entry("escape/pwn", stat.S_IFREG | 0o644, b"owned"),
                     cpio_entry("safe.txt", stat.S_IFREG | 0o644, b"safe"),
                 ]
+                + boot_compat_stock_entries()
             ),
         )
         report = prepare_recovery.prepare(
@@ -1445,6 +1700,7 @@ class PrepareTests(TmpCase):
                     cpio_entry("system/bin", stat.S_IFDIR | 0o755),
                     cpio_entry("hello.txt", stat.S_IFREG | 0o644, b"hello"),
                 ]
+                + boot_compat_stock_entries(include_system=False)
             ),
         )
         overlay = os.path.join(self.tmp, "wrapper-overlay")
@@ -1540,12 +1796,17 @@ class PrepareTests(TmpCase):
         self.assertFalse(os.path.exists(report.staging_dir))
 
         files, symlinks, dirs = count_tree_lstat(root)
-        self.assertEqual((files, symlinks, dirs), (330, 223, 46))
+        # Stock merge counts plus default.prop symlink/prop.default copy plus
+        # two boot-compat libs and their boot-compat directory.
+        self.assertEqual((files, symlinks, dirs), (332, 223, 47))
         self.assertEqual(
-            (report.stock_files_created + 1, report.stock_symlinks_created + 1,
-             report.stock_dirs_created + 1),
+            (report.stock_files_created + 1 + 2,
+             report.stock_symlinks_created + 1,
+             report.stock_dirs_created + 1 + 1),
             (files, symlinks, dirs),
         )
+        self.assertEqual(report.boot_compat_files_written, 2)
+        self.assertEqual(report.boot_compat_files_unchanged, 0)
 
         # Protected paths from stock must not have been introduced into a
         # fresh target (AOSP creates/handles these before prepare).
@@ -1647,6 +1908,8 @@ class PrepareTests(TmpCase):
         self.assertFalse(report2.props_created_from_stock)
         self.assertFalse(report2.default_prop_created_symlink)
         self.assertGreater(report2.stock_skipped_existing, 0)
+        self.assertEqual(report2.boot_compat_files_written, 0)
+        self.assertEqual(report2.boot_compat_files_unchanged, 2)
         # Every non-protected entry is either newly created or reported as
         # skipped existing; pre-existing stock directories must be counted.
         self.assertEqual(report2.stock_skipped_existing, 596)
@@ -1672,6 +1935,7 @@ class PrepareTests(TmpCase):
                     cpio_entry("a/new", stat.S_IFDIR | 0o755),
                     cpio_entry("top.txt", stat.S_IFREG | 0o644, b"top"),
                 ]
+                + boot_compat_stock_entries()
             ),
         )
         overlay = os.path.join(self.tmp, "overlay-preexisting-dirs")
@@ -1684,11 +1948,11 @@ class PrepareTests(TmpCase):
             overlay_path=overlay,
             staging_base=staging_base,
         )
-        self.assertEqual(report.stock_entries, 5)
+        self.assertEqual(report.stock_entries, 9)
         self.assertEqual(report.stock_skipped_existing, 2)
-        self.assertEqual(report.stock_dirs_created, 1)
-        self.assertEqual(report.stock_files_created, 2)
-        self.assertEqual(report.stock_created, 3)
+        self.assertEqual(report.stock_dirs_created, 3)
+        self.assertEqual(report.stock_files_created, 4)
+        self.assertEqual(report.stock_created, 7)
         self.assertEqual(
             report.stock_created
             + report.stock_skipped_existing
@@ -1724,7 +1988,9 @@ class PrepareTests(TmpCase):
         )
         self.assertEqual(report.stock_format, "lz4-legacy")
         self.assertEqual(report.stock_entries, 1136)
-        self.assertEqual(count_tree_lstat(root), (330, 223, 46))
+        self.assertEqual(count_tree_lstat(root), (332, 223, 47))
+        self.assertEqual(report.boot_compat_files_written, 2)
+        self.assertEqual(report.boot_compat_files_unchanged, 0)
         self.assertEqual(os.listdir(staging_base), [])
         self.assertTrue(
             any("decoded LZ4 legacy ramdisk" in n for n in report.notes),

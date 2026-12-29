@@ -1,0 +1,13 @@
+# Run-15: lazy HIDL boot control service. The stock Android 15 boot HAL impl
+# needs stock libc++.so/libbase.so from /system/lib64/boot-compat. Bionic's
+# [recovery] ld.config section leaves ld_library_paths intact, so prepending
+# boot-compat to LD_LIBRARY_PATH gives only this service the stock libraries.
+service boot-hal-1-2 /system/bin/android.hardware.boot@1.2-service
+    interface android.hardware.boot@1.0::IBootControl default
+    interface android.hardware.boot@1.1::IBootControl default
+    interface android.hardware.boot@1.2::IBootControl default
+    user root
+    group root
+    disabled
+    seclabel u:r:recovery:s0
+    setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin

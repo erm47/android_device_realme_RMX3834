@@ -121,6 +121,24 @@ def build_cpio(entries) -> bytes:
     return body + trailer + b"\0" * 8
 
 
+def boot_compat_stock_cpio_entries():
+    """Plausible stock system/lib64 boot-compat inputs for prepare_recovery."""
+    return [
+        cpio_entry("system", stat.S_IFDIR | 0o755, b""),
+        cpio_entry("system/lib64", stat.S_IFDIR | 0o755, b""),
+        cpio_entry(
+            "system/lib64/libc++.so",
+            stat.S_IFREG | 0o644,
+            b"\x7fELF-STOCK-LIBCXX\x00libc++compat\xff" * 8,
+        ),
+        cpio_entry(
+            "system/lib64/libbase.so",
+            stat.S_IFREG | 0o644,
+            b"\x7fELF-STOCK-LIBBASE\x00libbasecompat\xfe" * 6,
+        ),
+    ]
+
+
 def make_diag_cpio(
     *,
     script_mode: int = 0o755,
@@ -628,7 +646,7 @@ class PrepareOverlayModeTests(unittest.TestCase):
     def test_diag_script_copy_preserves_0755(self):
         stock_cpio = os.path.join(self.tmp, "stock.cpio")
         with open(stock_cpio, "wb") as f:
-            f.write(build_cpio([]))
+            f.write(build_cpio(boot_compat_stock_cpio_entries()))
         overlay = os.path.join(self.tmp, "overlay")
         script_rel = "system/bin/rmx3834-diag.sh"
         script_path = os.path.join(overlay, script_rel)

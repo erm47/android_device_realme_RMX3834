@@ -1,8 +1,7 @@
-# Run-12: disabled to stop the ~5 s init crash-loop.  The stock binary
-# requires __libcpp_verbose_abort from a newer libc++ than the built
-# /system/lib64/libc++.so provides, and no vendor libc++ exists.  Boot
-# control is not required by recovery or decryption; re-enable only with a
-# compatible libc++.
+# Run-15: AIDL boot control remains disabled. The lazy HIDL boot-hal-1-2
+# service (android.hardware.boot@1.2-service.rc) satisfies
+# cp_needsCheckpoint() using the stock boot-compat libraries; this AIDL
+# service is not required by recovery or decryption.
 service vendor.boot-default /system/bin/hw/android.hardware.boot-service.default_recovery
     class early_hal
     user root
@@ -10,4 +9,3 @@ service vendor.boot-default /system/bin/hw/android.hardware.boot-service.default
     seclabel u:r:recovery:s0
     disabled
     interface aidl android.hardware.boot.IBootControl/default
-
