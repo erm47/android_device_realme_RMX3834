@@ -10,12 +10,17 @@
 #                   build job with GitLab CI variables; see ci/build_orangefox.sh
 #                   and README.md for runner requirements and safety markers.
 #
-# Shared runner caveat: a full fox_12.1 sync/build needs at least 45 GiB free
-# disk for the sync alone (300 GB recommended for a full build environment),
-# ~32 GB RAM and many hours.  GitLab.com shared runners normally cannot satisfy
-# that; the fail-closed capacity check in ci/build_orangefox.sh stops before
-# syncing when the floor is not met.  Use a larger self-managed runner and add
-# matching tags below for real builds.
+# Runner selection: validate stays untagged (small GitLab.com hosted or
+# untagged self-managed runner).  The manual build-orangefox job is tagged
+# saas-linux-xlarge-amd64 (GitLab Premium/Ultimate hosted Linux xlarge: 16
+# vCPU, 64 GB RAM, 200 GB storage); on the free plan that job stays pending.
+# A full fox_12.1 sync/build needs at least 45 GiB free disk for the sync alone
+# (300 GB recommended for a full build environment), ~32 GB RAM and many
+# hours.  The fail-closed 45 GiB capacity check in ci/build_orangefox.sh still
+# stops before syncing when the floor is not met; the xlarge runner clears
+# that floor but is below the 300 GB recommendation (RAM is above 32 GB).  To
+# use a self-managed runner, replace the build job tags and meet the disk/RAM
+# and timeout requirements.
 
 stages:
   - validate
@@ -66,6 +71,8 @@ validate:
 build-orangefox:
   stage: build
   image: ubuntu:22.04
+  tags:
+    - saas-linux-xlarge-amd64
   timeout: 6h
   interruptible: false
   # Serialize builds per ref, mirroring the old concurrency group; never cancel

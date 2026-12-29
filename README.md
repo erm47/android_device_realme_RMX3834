@@ -552,7 +552,9 @@ whole-image flashing and is unsafe here. See
 
 Full AOSP builds are heavy: OrangeFox documents at least 45 GB free disk for a
 sync and recommends a 300 GB / 32 GB RAM build environment (the GitLab CI
-build enforces a 45 GiB free-disk floor and fails closed). The local maintainer
+build enforces a 45 GiB free-disk floor and fails closed; the manual
+`build-orangefox` job targets the Premium/Ultimate
+`saas-linux-xlarge-amd64` hosted runner with 200 GB storage). The local maintainer
 host has no `make`, `gcc`, `mkbootfs` or `mkfs.erofs`, so no local AOSP build
 was run; the historical manual GitHub Actions build did succeed on
 `ubuntu-latest` (see [GitLab CI](#gitlab-ci)).
@@ -836,13 +838,18 @@ RMX3834 hardware yet**.
 
 ### GitLab CI usage and capacity
 
-The automatic `validate` job runs the fail-closed unit, compile, shell and
-static checks (now 107 validator checks). The `build-orangefox` job remains
-manual-only (`RUN_NUMBER=11`, `RUN_ATTEMPT=1` by default) and publishes
-`artifacts/` for 14 days. Its 45 GiB free-disk floor usually fails on
-GitLab.com shared runners; use a large self-managed runner (~300 GB disk,
-32 GB RAM, 6h timeout) with matching `tags:` and no concurrent builds on the
-same runner.
+The automatic `validate` job is untagged and runs on the small free GitLab.com
+runner with the fail-closed unit, compile, shell and static checks (now 107
+validator checks). The `build-orangefox` job remains manual-only
+(`RUN_NUMBER=11`, `RUN_ATTEMPT=1` by default), publishes `artifacts/` for 14
+days, and is tagged `saas-linux-xlarge-amd64`: the GitLab.com hosted Linux
+xlarge runner (16 vCPU, 64 GB RAM, 200 GB storage) requires GitLab
+Premium/Ultimate or a trial, and on the free plan the job stays pending. It
+clears the fail-closed 45 GiB free-disk floor (the capacity check remains) but
+is below OrangeFox's 300 GB recommended full build environment; RAM is above
+the 32 GB recommendation. For a self-managed runner, adjust the job `tags:`
+and provide ~300 GB disk, sufficient RAM and a 6h timeout, with no concurrent
+builds on the same runner.
 
 ## GitLab CI
 
@@ -861,8 +868,9 @@ Lightweight static validation only — no AOSP sync, build, or stock-image
 downloads. It runs on `python:3.11-slim` (timeout 30 minutes, `interruptible:
 true`) and uses no extra packages.
 
-- Runner: GitLab shared or project runner with the Docker executor (default
-  image `python:3.11-slim`); no tags are required.
+- Runner: untagged, so it uses the small free GitLab.com hosted runner (or an
+  untagged self-managed runner) with the Docker executor (default image
+  `python:3.11-slim`).
 - Rules: merge request pipelines, pushes to `orangefox`/`main`, and web
   pipelines.
 - Variables: `RMX3834_SKIP_STOCK_TESTS=1` (the 75 MB stock CPIO fixture and
@@ -895,10 +903,13 @@ never starts automatically on push or merge request.
   It is in the `build` stage, so `validate` must pass before the manual job
   can be played. A manual job with `allow_failure: true` does not block the
   pipeline status if left unplayed.
-- Image/runner: `image: ubuntu:22.04` for Docker executors; no tags are set,
-  so GitLab.com shared runners or untagged self-managed runners can pick it
-  up. For real builds attach a larger self-managed runner and add matching
-  `tags:` in `.gitlab-ci.yml`.
+- Image/runner: `image: ubuntu:22.04`, tagged `saas-linux-xlarge-amd64`
+  (GitLab.com hosted Linux xlarge: 16 vCPU, 64 GB RAM, 200 GB storage). That
+  runner requires GitLab Premium/Ultimate or an active trial; on the free plan
+  the manual job stays pending. It clears the fail-closed 45 GiB free-disk
+  floor but is below the 300 GB recommended full build environment (RAM is
+  above the 32 GB recommendation). For self-managed runners, replace the job
+  `tags:` and provide sufficient disk/RAM/timeout.
 - Timeout/concurrency: `timeout: 6h`, `interruptible: false`,
   `resource_group: build-orangefox-$CI_COMMIT_REF_SLUG` (serializes builds per
   ref and never cancels an in-progress build).
@@ -1016,19 +1027,25 @@ early because GitLab CI variable names are case-sensitive.
     verification where applicable and artifact collection even on early setup
     failures.
 
-#### Shared runner caveats
+#### Runner requirements and hosted xlarge caveats
 
-A full `fox_12.1` sync/build needs at least 45 GiB free disk for the sync
-alone (OrangeFox recommends 300 GB free disk and 32 GB RAM for a build
-environment), plus a multi-hour job timeout. GitLab.com shared runners commonly
-fail the fail-closed 45 GiB capacity check before any sync starts (or lack the
-RAM/CPU/time for an AOSP build), and the project/runner maximum timeout must
-allow `timeout: 6h`. Use a larger self-managed runner with sufficient disk and
-RAM, add matching `tags:` to the job, and raise the runner maximum timeout.
-Containerized runners install the apt dependency list inside the job; shell
-runners skip disk cleanup/apt and must pre-provision dependencies. Do not
-cancel an in-progress build (`interruptible: false`) and do not run two builds
-concurrently on the same runner.
+The `validate` job is untagged and uses the small free GitLab.com runner. The
+manual `build-orangefox` job is tagged `saas-linux-xlarge-amd64`, the
+GitLab.com hosted Linux xlarge runner (16 vCPU, 64 GB RAM, 200 GB storage),
+which requires GitLab Premium/Ultimate or a trial; on the free plan the job
+stays pending instead of running. That runner clears the fail-closed 45 GiB
+free-disk floor checked by `ci/build_orangefox.sh` before sync, but its
+200 GB storage is below OrangeFox's 300 GB recommended full build environment
+(its 64 GB RAM is above the 32 GB recommendation).
+
+A full `fox_12.1` sync/build also needs a multi-hour job timeout; the job sets
+`timeout: 6h`, and the project/runner maximum timeout must allow it. To use a
+self-managed runner instead, replace the job's `tags:` in `.gitlab-ci.yml`
+with matching tags and provide sufficient disk and RAM (300 GB / 32 GB
+recommended). Containerized runners install the apt dependency list inside the
+job; shell runners skip disk cleanup/apt and must pre-provision dependencies.
+Do not cancel an in-progress build (`interruptible: false`) and do not run two
+builds concurrently on the same runner.
 
 #### Historical GitHub Actions runs (pre-GitLab)
 

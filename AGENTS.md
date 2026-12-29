@@ -170,7 +170,7 @@ sequential:
     of all `*.py`, `bash -n` of all `*.sh`, and
     `python3 ci/validate_static.py`.
   - `build-orangefox` job (stage `build`, `ubuntu:22.04` for Docker executors,
-    timeout 6h, `interruptible: false`,
+    tagged `saas-linux-xlarge-amd64`, timeout 6h, `interruptible: false`,
     `resource_group: build-orangefox-$CI_COMMIT_REF_SLUG`): **manual-only**
     (`when: manual`, `allow_failure: true`) on pushes to `orangefox`/`main` and
     web pipelines; `when: never` on merge request pipelines; runs
@@ -182,11 +182,16 @@ sequential:
     `OF_DEFAULT_KEYMASTER_VERSION` are optional pipeline variables; the former
     GitHub artifact route (`REFERENCE_VENDOR_BOOT_ARTIFACT` /
     `REFERENCE_VENDOR_BOOT_RUN_ID`) is unsupported and rejected.
-  - Shared runner caveat: a full `fox_12.1` sync/build needs a 45 GiB
-    free-disk floor (fail-closed, checked before sync; OrangeFox recommends
-    300 GB disk / 32 GB RAM) and multi-hour runtime. GitLab.com shared runners
-    typically fail that capacity check; use a larger self-managed runner with
-    matching `tags:` and timeout allowance.
+  - Runner selection: `validate` is untagged and runs on the small free
+    GitLab.com hosted runner (or an untagged self-managed runner).
+    `build-orangefox` is tagged `saas-linux-xlarge-amd64`, the GitLab.com
+    hosted Linux xlarge runner (16 vCPU, 64 GB RAM, 200 GB storage), which
+    requires GitLab Premium/Ultimate or a trial; on the free plan the job stays
+    pending. It clears the fail-closed 45 GiB free-disk floor (the capacity
+    check remains) but is below OrangeFox's 300 GB recommended full build
+    environment; RAM is above the 32 GB recommendation. Full `fox_12.1`
+    sync/build still needs a multi-hour timeout. For a self-managed runner,
+    replace the job `tags:` and provide sufficient disk/RAM/timeout.
   - If validation or the build script is changed, run the local checks and
     validator; `ci/build_orangefox.sh` replaces the old build workflow and
     `ci/verify_reference_merge.py` / `ci/summarize_vendor_boot.py` replace its
@@ -580,12 +585,16 @@ Known limits:
 - Touch jank: touch driver initializes cleanly; reassess after the DRM guard.
 - No run-11 hardware evidence exists yet; do not claim fixes verified.
 
-GitLab CI usage/capacity: the automatic `validate` job runs unit tests,
-`py_compile`, `bash -n` and the 107-check validator; `build-orangefox` is
-manual-only (`RUN_NUMBER=11`, `RUN_ATTEMPT=1`, artifacts 14 days). The
-fail-closed 45 GiB free-disk floor usually fails on GitLab.com shared runners;
-use a large self-managed runner (~300 GB disk, 32 GB RAM, 6h timeout, matching
-`tags:`, one build at a time).
+GitLab CI usage/capacity: the automatic `validate` job is untagged (small free
+GitLab.com hosted runner) and runs unit tests, `py_compile`, `bash -n` and the
+107-check validator; `build-orangefox` is manual-only (`RUN_NUMBER=11`,
+`RUN_ATTEMPT=1`, artifacts 14 days) and tagged `saas-linux-xlarge-amd64`
+(GitLab.com hosted xlarge: 16 vCPU, 64 GB RAM, 200 GB storage). That tag
+requires GitLab Premium/Ultimate or a trial; on the free plan the build job
+stays pending. It clears the fail-closed 45 GiB free-disk floor (which remains
+enforced before sync) but is below the 300 GB recommended full build
+environment; RAM is above 32 GB. For a self-managed runner, adjust `tags:` and
+provide ~300 GB disk, sufficient RAM, 6h timeout and one build at a time.
 
 ## Validation and tooling state
 
@@ -613,8 +622,10 @@ use a large self-managed runner (~300 GB disk, 32 GB RAM, 6h timeout, matching
 
 ## Next steps
 
-1. Commit and start the manual GitLab CI `build-orangefox` job for run-11 (or
-   run `bash ci/build_orangefox.sh` on a runner meeting the disk/RAM
+1. Commit and start the manual GitLab CI `build-orangefox` job for run-11 on
+   the `saas-linux-xlarge-amd64` runner (requires GitLab Premium/Ultimate or a
+   trial; or adjust tags for a self-managed runner, or run
+   `bash ci/build_orangefox.sh` on a runner meeting the disk/RAM
    requirements), then hardware-test the resulting artifact on RMX3834:
    validate normal recovery reaches UI/decrypts `/data` with
    keystore/keymint working, fastboot path renders UI without
