@@ -547,10 +547,10 @@ def check_gitlab_ci_config(root: Path, report: Report) -> None:
         report.ok(".gitlab-ci.yml invokes ci/build_orangefox.sh for the manual build")
     else:
         report.fail(".gitlab-ci.yml must invoke ci/build_orangefox.sh")
-    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?13["\']?\s*$', text):
-        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "13"')
+    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?14["\']?\s*$', text):
+        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "14"')
     else:
-        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "13"')
+        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "14"')
     if re.search(r"(?m)^\s*when:\s*manual\s*$", active):
         report.ok(".gitlab-ci.yml keeps the OrangeFox build job manual-only")
     else:
@@ -3303,15 +3303,14 @@ def check_run12_overlay(root: Path, report: Report) -> None:
         )
 
 
-def check_run13_prop_override(root: Path, report: Report) -> None:
-    """Validate the run-13 KeyMint patchlevel override contract and wiring."""
-    expected_props = {
-        "ro.build.version.security_patch",
-        "ro.vendor.build.security_patch",
+def check_run14_prop_override(root: Path, report: Report) -> None:
+    """Validate the run-14 KeyMint patchlevel override contract and wiring."""
+    expected_overrides = {
+        "ro.build.version.security_patch": "2026-11-01",
+        "ro.vendor.build.security_patch": "2026-07-01",
     }
 
     prepare_tool = root / "tools" / "prepare_recovery.py"
-    prepare_text: Optional[str] = None
     prepare_errors: List[str] = []
     if not prepare_tool.is_file():
         prepare_errors.append("missing tools/prepare_recovery.py")
@@ -3327,7 +3326,8 @@ def check_run13_prop_override(root: Path, report: Report) -> None:
                     "tools/prepare_recovery.py has a Python syntax error: %s" % exc
                 )
             else:
-                allowlist: Optional[List[str]] = None
+                symbol_found = False
+                overrides: Optional[Dict[str, str]] = None
                 for node in tree.body:
                     if isinstance(node, ast.Assign):
                         targets = node.targets
@@ -3339,74 +3339,91 @@ def check_run13_prop_override(root: Path, report: Report) -> None:
                         continue
                     if not any(
                         isinstance(target, ast.Name)
-                        and target.id == "STOCK_AUTHORITATIVE_PROPS"
+                        and target.id == "KEYMINT_PATCHLEVEL_OVERRIDES"
                         for target in targets
                     ):
                         continue
-                    if isinstance(value, ast.Tuple):
-                        entries: List[str] = []
-                        for element in value.elts:
-                            if not (
-                                isinstance(element, ast.Constant)
-                                and isinstance(element.value, bytes)
-                            ):
-                                entries = []
-                                break
-                            try:
-                                entries.append(element.value.decode("utf-8"))
-                            except UnicodeDecodeError:
-                                entries = []
-                                break
-                        if entries or not value.elts:
-                            allowlist = entries
+                    symbol_found = True
+                    if isinstance(value, ast.Dict):
+                        parsed: Dict[str, str] = {}
+                        valid = bool(value.keys) and len(value.keys) == len(value.values)
+                        if valid:
+                            for key_node, value_node in zip(value.keys, value.values):
+                                if not (
+                                    isinstance(key_node, ast.Constant)
+                                    and isinstance(key_node.value, bytes)
+                                    and isinstance(value_node, ast.Constant)
+                                    and isinstance(value_node.value, bytes)
+                                ):
+                                    valid = False
+                                    break
+                                try:
+                                    key_text = key_node.value.decode("utf-8")
+                                    value_text = value_node.value.decode("utf-8")
+                                except UnicodeDecodeError:
+                                    valid = False
+                                    break
+                                parsed[key_text] = value_text
+                        if valid:
+                            overrides = parsed
                     break
-                if allowlist is None:
+                if not symbol_found or overrides is None:
                     prepare_errors.append(
-                        "lacks STOCK_AUTHORITATIVE_PROPS tuple allowlist"
+                        "lacks KEYMINT_PATCHLEVEL_OVERRIDES byte-string dict mapping "
+                        "the two patchlevel properties"
                     )
-                elif (
-                    set(allowlist) != expected_props
-                    or len(allowlist) != len(expected_props)
-                ):
+                elif overrides != expected_overrides:
                     prepare_errors.append(
-                        "STOCK_AUTHORITATIVE_PROPS allowlist %r, expected "
-                        "exactly the two patchlevel properties" % (allowlist,)
+                        "KEYMINT_PATCHLEVEL_OVERRIDES mapping %r, expected exactly %r"
+                        % (overrides, expected_overrides)
                     )
                 else:
-                    used_in_membership = any(
-                        isinstance(node, ast.Compare)
-                        and any(isinstance(op, ast.In) for op in node.ops)
-                        and any(
-                            isinstance(part, ast.Name)
-                            and part.id == "STOCK_AUTHORITATIVE_PROPS"
-                            for part in [node.left] + list(node.comparators)
-                        )
+                    used_in_logic = any(
+                        isinstance(node, ast.Name)
+                        and node.id == "KEYMINT_PATCHLEVEL_OVERRIDES"
+                        and isinstance(node.ctx, ast.Load)
                         for node in ast.walk(tree)
                     )
-                    if not used_in_membership:
+                    if not used_in_logic:
                         prepare_errors.append(
-                            "STOCK_AUTHORITATIVE_PROPS allowlist is not used "
-                            "by merge logic"
+                            "KEYMINT_PATCHLEVEL_OVERRIDES mapping is not used by merge logic"
                         )
-                for term in (
-                    "props_overridden",
-                    "overridden=",
-                    "stock-authoritative property",
-                ):
-                    if term not in prepare_text:
+                merge_func = None
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.FunctionDef)
+                        and node.name == "_merge_prop_data"
+                    ):
+                        merge_func = node
+                        break
+                if merge_func is None:
+                    prepare_errors.append(
+                        "lacks unchanged _merge_prop_data(existing, stock_data) signature"
+                    )
+                else:
+                    args = [arg.arg for arg in merge_func.args.args]
+                    unchanged = (
+                        args == ["existing", "stock_data"]
+                        and not merge_func.args.defaults
+                        and not merge_func.args.kwonlyargs
+                        and merge_func.args.vararg is None
+                        and merge_func.args.kwarg is None
+                    )
+                    if not unchanged:
                         prepare_errors.append(
-                            "missing report contract marker %s" % term
+                            "_merge_prop_data signature %r changed; expected "
+                            "(existing, stock_data)" % (args,)
                         )
     if prepare_errors:
         report.fail(
-            "run-13 property override contract failed: %s"
+            "run-14 property override contract failed: %s"
             % "; ".join(prepare_errors)
         )
     else:
         report.ok(
-            "run-13 STOCK_AUTHORITATIVE_PROPS allowlist contains exactly the "
-            "two shared patchlevel properties, gates merge logic and reports "
-            "props_overridden/overridden="
+            "run-14 KEYMINT_PATCHLEVEL_OVERRIDES maps the two patchlevel "
+            "properties to 2026-11-01/2026-07-01, gates merge logic and keeps "
+            "_merge_prop_data(existing, stock_data)"
         )
 
     test_file = root / "tests" / "test_ramdisk_tools.py"
@@ -3418,16 +3435,14 @@ def check_run13_prop_override(root: Path, report: Report) -> None:
         if test_text is None:
             test_errors.append("tests/test_ramdisk_tools.py is unreadable or binary")
         else:
-            for key in sorted(expected_props):
+            for key in sorted(expected_overrides):
                 if key not in test_text:
                     test_errors.append("missing coverage of %s" % key)
-            if "props_overridden" not in test_text:
-                test_errors.append("missing coverage of props_overridden")
-            if not re.search(
-                r"def\s+test_[A-Za-z0-9_]*security_patch[A-Za-z0-9_]*\s*\(",
-                test_text,
-            ):
-                test_errors.append("missing patchlevel override test method")
+            for expected_value in sorted(set(expected_overrides.values())):
+                if expected_value not in test_text:
+                    test_errors.append(
+                        "missing coverage of override value %s" % expected_value
+                    )
             try:
                 test_tree = ast.parse(test_text, filename=str(test_file))
             except SyntaxError as exc:
@@ -3444,8 +3459,11 @@ def check_run13_prop_override(root: Path, report: Report) -> None:
                         continue
                     segment = ast.get_source_segment(test_text, node) or ""
                     if (
-                        all(key in segment for key in expected_props)
-                        and "props_overridden" in segment
+                        all(key in segment for key in expected_overrides)
+                        and all(
+                            value in segment
+                            for value in expected_overrides.values()
+                        )
                         and "assert" in segment
                     ):
                         covers_override = True
@@ -3453,30 +3471,37 @@ def check_run13_prop_override(root: Path, report: Report) -> None:
                 if not covers_override:
                     test_errors.append(
                         "no test function exercises both patchlevel properties "
-                        "and props_overridden"
+                        "with 2026-11-01/2026-07-01 overrides"
                     )
     if test_errors:
         report.fail(
-            "run-13 patchlevel tests incomplete: %s" % "; ".join(test_errors)
+            "run-14 patchlevel tests incomplete: %s" % "; ".join(test_errors)
         )
     else:
         report.ok(
             "tests/test_ramdisk_tools.py covers both KeyMint patchlevel "
-            "properties and props_overridden reporting"
+            "properties with 2026-11-01/2026-07-01 override values"
         )
 
     audit = root / "recovery" / "OVERLAY_AUDIT.md"
+    audit_heading = (
+        "## 17. Run-14 KeyMint patchlevel alignment with installed "
+        "Android 17 keyblob"
+    )
     if not audit.is_file():
-        report.fail("run-13 audit missing: recovery/OVERLAY_AUDIT.md")
+        report.fail("run-14 audit missing: recovery/OVERLAY_AUDIT.md")
     else:
         audit_text = read_text_safe(audit)
         if audit_text is None:
             report.fail("recovery/OVERLAY_AUDIT.md is unreadable or binary")
         else:
-            match = re.search(r"(?m)^##\s+16\.\s+.*$", audit_text)
+            match = re.search(
+                r"(?m)^%s[ \t]*$" % re.escape(audit_heading), audit_text
+            )
             if match is None:
                 report.fail(
-                    "run-13 audit section 16 missing from recovery/OVERLAY_AUDIT.md"
+                    "run-14 audit section 17 missing or mistitled from "
+                    "recovery/OVERLAY_AUDIT.md"
                 )
             else:
                 rest = audit_text[match.end():]
@@ -3485,19 +3510,29 @@ def check_run13_prop_override(root: Path, report: Report) -> None:
                     rest[:next_heading.start()] if next_heading else rest
                 )
                 required_terms = (
-                    "STOCK_AUTHORITATIVE_PROPS",
-                    "ro.build.version.security_patch",
-                    "ro.vendor.build.security_patch",
-                    "props_overridden",
-                    "INVALID_KEY_BLOB",
-                    "err=110",
+                    "keyblob",
+                    "202611",
+                    "20260701",
+                    "vbmeta_b",
+                    "active slot",
+                    "_b",
+                    "KEYMINT_PATCHLEVEL_OVERRIDES",
+                    "2026-11-01",
+                    "2026-07-01",
+                    "gatekeeper",
+                    "/odm",
                 )
                 missing_terms = [
                     term for term in required_terms if term not in section_text
                 ]
+                if not (
+                    "not mounted" in section_text
+                    or "unmounted" in section_text
+                ):
+                    missing_terms.append("gatekeeper /odm not mounted")
                 if not section_text.strip() or missing_terms:
                     report.fail(
-                        "run-13 audit section 16 is incomplete; missing: %s"
+                        "run-14 audit section 17 is incomplete; missing: %s"
                         % (
                             ", ".join(missing_terms)
                             if missing_terms
@@ -3506,14 +3541,15 @@ def check_run13_prop_override(root: Path, report: Report) -> None:
                     )
                 else:
                     report.ok(
-                        "run-13 audit section 16 documents the patchlevel "
-                        "allowlist, override report, -33 evidence and "
-                        "unresolved gatekeeper err=110"
+                        "run-14 audit section 17 documents the Android 17 "
+                        "keyblob tags, vbmeta_b boot patchlevel, active slot "
+                        "_b, KEYMINT_PATCHLEVEL_OVERRIDES and unmounted /odm "
+                        "gatekeeper TA limitation"
                     )
 
     build_script = root / "ci" / "build_orangefox.sh"
     if not build_script.is_file():
-        report.fail("run-13 build wiring missing: ci/build_orangefox.sh")
+        report.fail("run-14 build wiring missing: ci/build_orangefox.sh")
     else:
         build_text = read_text_safe(build_script)
         if build_text is None:
@@ -3524,24 +3560,31 @@ def check_run13_prop_override(root: Path, report: Report) -> None:
                 for raw in build_text.splitlines()
             )
             missing_wiring: List[str] = []
-            if 'RUN_NUMBER="${RUN_NUMBER:-13}"' not in build_active:
-                missing_wiring.append("RUN_NUMBER default 13")
+            if 'RUN_NUMBER="${RUN_NUMBER:-14}"' not in build_active:
+                missing_wiring.append("RUN_NUMBER default 14")
             for marker in (
-                "verify_run13_stage",
-                "run13_patchlevel_prop_override",
+                "verify_run14_stage",
+                "RUN14_STATUS",
+                "RUN14_RESULT",
+                "run14_patchlevel_prop_override:",
+                "run14_patchlevel_prop_override_verify:",
+                "KEYMINT_PATCHLEVEL_OVERRIDES",
+                "2026-11-01",
+                "2026-07-01",
                 "prop.default",
             ):
                 if marker not in build_active:
                     missing_wiring.append(marker)
             if missing_wiring:
                 report.fail(
-                    "ci/build_orangefox.sh lacks run-13 wiring/default: %s"
+                    "ci/build_orangefox.sh lacks run-14 wiring/default: %s"
                     % ", ".join(missing_wiring)
                 )
             else:
                 report.ok(
-                    "ci/build_orangefox.sh defaults RUN_NUMBER to 13, verifies "
-                    "prepared prop.default and records run-13 summary markers"
+                    "ci/build_orangefox.sh defaults RUN_NUMBER to 14, verifies "
+                    "prepared prop.default overrides 2026-11-01/2026-07-01 and "
+                    "records run-14 summary fields"
                 )
 
 
@@ -3587,7 +3630,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run11_ueventd(root, report)
     check_run11_drm_guard(root, report)
     check_run12_overlay(root, report)
-    check_run13_prop_override(root, report)
+    check_run14_prop_override(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

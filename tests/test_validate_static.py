@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Tests for ci/validate_static.py (stdlib unittest only).
 
-Covers the run-11, run-12 and run-13 fail-closed checks: VINTF manifests
+Covers the run-11, run-12 and run-14 fail-closed checks: VINTF manifests
 and conflicts, SELinux/init labels/restorecon/ordering/rc overrides/policy
 overlays, ueventd syntax, DRM audit/guard coverage/build wiring, run-12
 linker config/service env/SELinux/boot AIDL/audit/replacement guards,
-run-13 KeyMint patchlevel allowlist/contract/test/audit/build guards, and
+run-14 KEYMINT_PATCHLEVEL_OVERRIDES contract/test/audit/build guards, and
 the CLI root error path.  Every test copies the relevant repository files
 into a temporary fixture and mutates only that copy.
 """
@@ -966,86 +966,103 @@ class ValidateStaticRun12OverlayTests(Run11ValidatorTestCase):
         self.assertMutationFails(cases, "")
 
 
-class ValidateStaticRun13PropOverrideTests(Run11ValidatorTestCase):
+class ValidateStaticRun14PropOverrideTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (
         "tools/prepare_recovery.py",
         "tests/test_ramdisk_tools.py",
         "recovery/OVERLAY_AUDIT.md",
         "ci/build_orangefox.sh",
     )
-    CHECK = "check_run13_prop_override"
+    CHECK = "check_run14_prop_override"
 
-    def test_run13_prop_override_valid_fixture_passes(self) -> None:
+    def test_run14_prop_override_valid_fixture_passes(self) -> None:
         self.assertCheckPasses(self.root)
 
-    def test_run13_rejects_allowlist_and_contract_errors(self) -> None:
+    def test_run14_rejects_mapping_and_contract_errors(self) -> None:
         prepare = "tools/prepare_recovery.py"
+
+        def drop_mapping_usage(root: Path) -> None:
+            path = root / prepare
+            lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+            mutated = []
+            for line in lines:
+                if "KEYMINT_PATCHLEVEL_OVERRIDES = {" in line:
+                    mutated.append(line)
+                else:
+                    mutated.append(
+                        line.replace(
+                            "KEYMINT_PATCHLEVEL_OVERRIDES",
+                            "OTHER_PATCHLEVEL_MAP",
+                        )
+                    )
+            path.write_text("".join(mutated), encoding="utf-8")
+
         cases = (
             (
-                "missing-allowlist-assignment",
+                "missing-mapping-assignment",
                 lambda root: replace_text(
                     root / prepare,
-                    "STOCK_AUTHORITATIVE_PROPS = (",
-                    "STOCK_ALLOWLIST_REMOVED = (",
+                    "KEYMINT_PATCHLEVEL_OVERRIDES = {",
+                    "KEYMINT_ALLOWLIST_REMOVED = {",
                 ),
-                "lacks STOCK_AUTHORITATIVE_PROPS tuple allowlist",
+                "lacks KEYMINT_PATCHLEVEL_OVERRIDES",
             ),
             (
-                "wrong-allowlist-property",
+                "wrong-mapping-key",
                 lambda root: replace_text(
                     root / prepare,
-                    '    b"ro.vendor.build.security_patch",\n)',
-                    '    b"ro.build.fingerprint",\n)',
+                    '    b"ro.vendor.build.security_patch": b"2026-07-01",',
+                    '    b"ro.build.fingerprint": b"2026-07-01",',
                 ),
-                "STOCK_AUTHORITATIVE_PROPS allowlist",
+                "KEYMINT_PATCHLEVEL_OVERRIDES mapping",
             ),
             (
-                "expanded-allowlist",
+                "wrong-mapping-value",
                 lambda root: replace_text(
                     root / prepare,
-                    '    b"ro.vendor.build.security_patch",\n)',
-                    '    b"ro.vendor.build.security_patch",\n'
-                    '    b"ro.build.fingerprint",\n)',
+                    '    b"ro.build.version.security_patch": b"2026-11-01",',
+                    '    b"ro.build.version.security_patch": b"2026-05-01",',
                 ),
-                "expected exactly the two patchlevel properties",
+                "KEYMINT_PATCHLEVEL_OVERRIDES mapping",
             ),
             (
-                "allowlist-not-used",
+                "expanded-mapping",
                 lambda root: replace_text(
                     root / prepare,
-                    "if key in STOCK_AUTHORITATIVE_PROPS and value and key not in authoritative:",
-                    "if False and value and key not in authoritative:",
+                    '    b"ro.vendor.build.security_patch": b"2026-07-01",\n}',
+                    '    b"ro.vendor.build.security_patch": b"2026-07-01",\n'
+                    '    b"ro.build.fingerprint": b"fingerprint",\n}',
                 ),
+                "KEYMINT_PATCHLEVEL_OVERRIDES mapping",
+            ),
+            (
+                "mapping-not-used",
+                drop_mapping_usage,
                 "is not used by merge logic",
             ),
             (
-                "missing-props-overridden-marker",
+                "changed-merge-signature",
                 lambda root: replace_text(
                     root / prepare,
-                    "props_overridden",
-                    "props_changed",
+                    "def _merge_prop_data(\n"
+                    "    existing: bytes, stock_data: bytes\n"
+                    ") ->",
+                    "def _merge_prop_data(\n"
+                    "    existing: bytes, stock_data: bytes, extra: bytes = b\"\"\n"
+                    ") ->",
                 ),
-                "missing report contract marker props_overridden",
-            ),
-            (
-                "missing-overridden-output",
-                lambda root: replace_text(
-                    root / prepare,
-                    "overridden=%d",
-                    "changed=%d",
-                ),
-                "missing report contract marker overridden=",
+                "_merge_prop_data signature",
             ),
         )
         self.assertMutationFails(cases, "")
 
-    def test_run13_rejects_incomplete_patchlevel_tests(self) -> None:
+    def test_run14_rejects_incomplete_patchlevel_tests(self) -> None:
         tests_file = "tests/test_ramdisk_tools.py"
         cases = (
             (
                 "missing-test-file",
                 lambda root: (root / tests_file).unlink(),
-                "run-13 patchlevel tests incomplete: missing "
+                "run-14 patchlevel tests incomplete: missing "
                 "tests/test_ramdisk_tools.py",
             ),
             (
@@ -1058,120 +1075,161 @@ class ValidateStaticRun13PropOverrideTests(Run11ValidatorTestCase):
                 "missing coverage of ro.vendor.build.security_patch",
             ),
             (
-                "missing-override-report-coverage",
+                "missing-os-override-value-coverage",
                 lambda root: replace_text(
                     root / tests_file,
-                    "props_overridden",
-                    "props_changed",
+                    "2026-11-01",
+                    "2026-05-01",
                 ),
-                "missing coverage of props_overridden",
+                "missing coverage of override value 2026-11-01",
             ),
             (
-                "missing-patchlevel-test-method",
+                "missing-vendor-override-value-coverage",
                 lambda root: replace_text(
                     root / tests_file,
-                    "def test_prepare_prop_security_patch_overrides_and_idempotency(",
-                    "def test_prepare_prop_overrides_and_idempotency(",
+                    "2026-07-01",
+                    "2026-05-01",
                 ),
-                "missing patchlevel override test method",
+                "missing coverage of override value 2026-07-01",
+            ),
+            (
+                "no-covering-test-function",
+                lambda root: replace_text(
+                    root / tests_file,
+                    "self.assert",
+                    "self.check_",
+                ),
+                "no test function exercises both patchlevel properties",
             ),
         )
         self.assertMutationFails(cases, "")
 
-    def test_run13_rejects_missing_or_incomplete_audit_section_16(self) -> None:
+    def test_run14_rejects_missing_or_incomplete_audit_section_17(self) -> None:
         audit = "recovery/OVERLAY_AUDIT.md"
+        heading = (
+            "## 17. Run-14 KeyMint patchlevel alignment with installed "
+            "Android 17 keyblob"
+        )
         cases = (
             (
                 "missing-audit",
                 lambda root: (root / audit).unlink(),
-                "run-13 audit missing",
+                "run-14 audit missing",
             ),
             (
-                "missing-section-16",
+                "missing-section-17",
                 lambda root: replace_text(
                     root / audit,
-                    "## 16. Run-13",
-                    "## 17. Run-13",
+                    heading,
+                    "## 18. Run-14 KeyMint patchlevel alignment with installed "
+                    "Android 17 keyblob",
                 ),
-                "run-13 audit section 16 missing",
+                "run-14 audit section 17 missing or mistitled",
             ),
             (
-                "section-16-without-gatekeeper-limit",
+                "section-17-without-override-symbol",
                 lambda root: replace_text(
                     root / audit,
-                    "err=110",
-                    "err=999",
+                    "KEYMINT_PATCHLEVEL_OVERRIDES",
+                    "OTHER_PATCHLEVEL_MAP",
                 ),
-                "run-13 audit section 16 is incomplete",
+                "run-14 audit section 17 is incomplete",
             ),
             (
-                "section-16-without-invalid-key-blob",
+                "section-17-without-os-keyblob-tag",
                 lambda root: replace_text(
                     root / audit,
-                    "INVALID_KEY_BLOB",
-                    "OTHER_ERROR",
+                    "202611",
+                    "202600",
                 ),
-                "run-13 audit section 16 is incomplete",
+                "run-14 audit section 17 is incomplete",
+            ),
+            (
+                "section-17-without-vbmeta-b",
+                lambda root: replace_text(
+                    root / audit,
+                    "vbmeta_b",
+                    "vbmeta_x",
+                ),
+                "run-14 audit section 17 is incomplete",
+            ),
+            (
+                "section-17-without-gatekeeper-odm-limit",
+                lambda root: replace_text(
+                    root / audit,
+                    "not mounted",
+                    "available",
+                ),
+                "gatekeeper /odm not mounted",
             ),
         )
         self.assertMutationFails(cases, "")
 
-    def test_run13_rejects_missing_build_wiring_or_default(self) -> None:
+    def test_run14_rejects_missing_build_wiring_or_default(self) -> None:
         build = "ci/build_orangefox.sh"
         cases = (
             (
                 "missing-build-script",
                 lambda root: (root / build).unlink(),
-                "run-13 build wiring missing",
+                "run-14 build wiring missing",
             ),
             (
                 "missing-summary-marker",
                 lambda root: replace_text(
                     root / build,
-                    "run13_patchlevel_prop_override",
-                    "run13_marker_removed",
+                    "run14_patchlevel_prop_override",
+                    "run14_marker_removed",
                 ),
-                "run13_patchlevel_prop_override",
+                "run14_patchlevel_prop_override:",
             ),
             (
                 "missing-prepared-root-check",
                 lambda root: replace_text(
                     root / build,
-                    "verify_run13_stage",
+                    "verify_run14_stage",
                     "verify_other_stage",
                 ),
-                "verify_run13_stage",
+                "verify_run14_stage",
             ),
             (
-                "run-number-default-12",
+                "missing-os-override-value",
                 lambda root: replace_text(
                     root / build,
-                    'RUN_NUMBER="${RUN_NUMBER:-13}"',
-                    'RUN_NUMBER="${RUN_NUMBER:-12}"',
+                    "2026-11-01",
+                    "2026-05-01",
                 ),
-                "RUN_NUMBER default 13",
+                "2026-11-01",
+            ),
+            (
+                "run-number-default-13",
+                lambda root: replace_text(
+                    root / build,
+                    'RUN_NUMBER="${RUN_NUMBER:-14}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-13}"',
+                ),
+                "RUN_NUMBER default 14",
             ),
         )
         self.assertMutationFails(cases, "")
 
 
-class ValidateStaticRun13GitlabCiTests(Run11ValidatorTestCase):
+class ValidateStaticRun14GitlabCiTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (".gitlab-ci.yml",)
     CHECK = "check_gitlab_ci_config"
 
-    def test_gitlab_ci_run_number_13_passes(self) -> None:
+    def test_gitlab_ci_run_number_14_passes(self) -> None:
         self.assertCheckPasses(self.root)
 
-    def test_gitlab_ci_rejects_run_number_12(self) -> None:
+    def test_gitlab_ci_rejects_run_number_13(self) -> None:
         self.assertCheckFails(
             self.mutated_root(
                 lambda root: replace_text(
                     root / ".gitlab-ci.yml",
+                    'RUN_NUMBER: "14"',
                     'RUN_NUMBER: "13"',
-                    'RUN_NUMBER: "12"',
                 )
             ),
-            'must define RUN_NUMBER default "13"',
+            'must define RUN_NUMBER default "14"',
         )
 
 

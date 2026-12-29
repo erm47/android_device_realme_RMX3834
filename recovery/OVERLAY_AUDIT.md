@@ -2077,3 +2077,108 @@ changed.
   warning disappears, keymint `Cmd 4` no longer returns `-33`, and
   `/data` keyblob upgrade/decryption proceeds. Gatekeeper `err=110` may
   still block recovery and is not addressed here.
+
+## 17. Run-14 KeyMint patchlevel alignment with installed Android 17 keyblob
+
+Run 14 addresses the remaining KeyMint `-33` failure after run 13. Run 13's
+hardware test confirmed that setting the recovery props to the stock ramdisk
+value `2026-05-01` removed the KeyMint patchlevel-format warning, but `/data`
+metadata decryption still failed with KeyMint `-33` (`INVALID_KEY_BLOB`).
+The installed Android 17 ROM that owns `/data` requires higher OS and vendor
+patchlevels than the older stock recovery ramdisk carried. Run 14 therefore
+sets the two recovery KeyMint patchlevel properties to the real patchlevels
+bound into the installed ROM's keyblob. Only
+`tools/prepare_recovery.py`, `tests/test_ramdisk_tools.py` and this audit
+were edited; no overlay file, service rc, sepolicy, build fingerprint or
+device state was changed, and no download, flash, reboot or build was
+performed.
+
+### 17.1 Evidence and mechanism
+
+- Run-13 normal recovery used the stock-value overrides
+  `ro.build.version.security_patch=2026-05-01` and
+  `ro.vendor.build.security_patch=2026-05-01`. The patchlevel-format warning
+  disappeared from the log, but `/data` metadata decryption still failed
+  with KeyMint `-33` (`INVALID_KEY_BLOB`), proving the stock `2026-05-01`
+  values do not match the installed ROM's keyblob.
+- Trusty log `/tmp/rmx3834/trusty_log_run13.txt` lines 711-714 report the
+  TA's current OS patchlevel as `202605` and its current vendor patchlevel as
+  `20260501`, i.e. the values configured from the too-low recovery props.
+- The live keyblob
+  `/metadata/vold/metadata_encryption/key/keymaster_key_blob` (copy at
+  `/tmp/rmx3834/run13_keymaster_key_blob.bin`, mtime 2026-12-24) stores
+  `TAG_OS_VERSION=170000`, `TAG_OS_PATCHLEVEL=202611`,
+  `TAG_VENDOR_PATCHLEVEL=20260701` and `TAG_BOOT_PATCHLEVEL=20260701`.
+  KeyMint rejects the blob with `KM_ERROR_INVALID_KEY_BLOB` (-33) when the
+  configured OS/vendor patchlevel is older than the blob's stored values,
+  which is what happened with the recovery props at `2026-05-01`.
+- The active slot is `_b`. Live `/dev/block/by-name/vbmeta_b` (copy at
+  `/tmp/rmx3834/live_vbmeta_b.img`) carries
+  `com.android.build.boot.security_patch=2026-07-01`, so LK configures the
+  KeyMint boot patchlevel to `20260701` at boot, which already matches the
+  keyblob's `TAG_BOOT_PATCHLEVEL=20260701`. Only recovery's OS and vendor
+  patchlevel properties were too low.
+- The correct recovery values are therefore the installed Android 17 ROM's
+  real patchlevels, not fabricated values:
+  - `ro.build.version.security_patch=2026-11-01` (matches keyblob
+    `TAG_OS_PATCHLEVEL=202611`, Android 17 / OS version `170000`);
+  - `ro.vendor.build.security_patch=2026-07-01` (matches keyblob
+    `TAG_VENDOR_PATCHLEVEL=20260701`, matching the active `_b` vbmeta boot
+    security patch date).
+
+### 17.2 Change
+
+- `tools/prepare_recovery.py`: replaced the run-13
+  `STOCK_AUTHORITATIVE_PROPS` allowlist (removed) with the explicit
+  `KEYMINT_PATCHLEVEL_OVERRIDES` mapping:
+
+  ```python
+  KEYMINT_PATCHLEVEL_OVERRIDES = {
+      b"ro.build.version.security_patch": b"2026-11-01",
+      b"ro.vendor.build.security_patch": b"2026-07-01",
+  }
+  ```
+
+  `_merge_prop_data(existing: bytes, stock_data: bytes)` keeps its signature
+  and `(merged, appended_keys, overridden_keys)` return tuple. Ordinary
+  stock keys still append only when missing, so generated values win for
+  every unrelated property. The two override keys always end up with the
+  override values regardless of generated or stock values: stale, empty or
+  older stock `2026-05-01` values are replaced in place preserving line
+  endings and a missing final newline; missing keys are appended with the
+  override values (even when stock carries a different or empty value).
+  Repeat runs are byte-identical and idempotent with zero appended/overridden
+  counts. If generated `prop.default` is absent, the stock file is copied
+  and the same overrides are applied before writing. Module docstring and
+  comments were updated to describe the installed-ROM contract.
+- `tests/test_ramdisk_tools.py`: updated the run-13 patchlevel tests to the
+  run-14 values and added coverage for stock `2026-05-01` being overridden,
+  stale generated values replaced, empty generated values replaced, missing
+  override keys appended, a second run being byte-identical/idempotent with
+  zero counts, unrelated stock props still appending without clobbering
+  generated values, copied-stock props receiving the same overrides, and
+  unchanged `default.prop` symlink behavior (existing symlink preserved,
+  absent symlink created as `default.prop -> prop.default`).
+- Deliberately unchanged: all `recovery/root/**` overlay files, service rc
+  files, sepolicy/contexts, fingerprints and other build identity properties,
+  storage/tee properties, and device state.
+
+### 17.3 Verification and open issues
+
+- `python3 -m py_compile tools/prepare_recovery.py tests/test_ramdisk_tools.py`:
+  passed.
+- `PYTHONDONTWRITEBYTECODE=1 RMX3834_TEST_TMPDIR=/tmp/rmx3834/rmx3834-test-tmp python3 tests/test_ramdisk_tools.py -v`:
+  `Ran 23 tests in 5.283s`, `OK (skipped=2)` (the two stock-CPIO-fixture
+  tests skip because `/tmp/rmx3834/vendor_ramdisk_cli.cpio` is absent; the
+  stock LZ4 prebuilt test and all patchlevel tests passed).
+- No run-14 build, flash or hardware boot has been performed yet. Pending
+  hardware test on normal recovery must confirm both recovery properties
+  resolve to `2026-11-01` and `2026-07-01`, the Trusty TA reports OS
+  patchlevel `202611` and vendor patchlevel `20260701`, KeyMint no longer
+  returns `-33` for the `/data` metadata keyblob, and `/data` decryption
+  proceeds.
+- Separate unresolved issue: the gatekeeper `/odm` not mounted condition and
+  `tam_load_request` failed `-2` remain an independent gatekeeper/Trusty
+  problem and are not addressed by these patchlevel overrides. They must be
+  evaluated separately from the KeyMint patchlevel alignment if recovery
+  still fails after run 14.

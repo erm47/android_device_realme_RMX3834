@@ -4,7 +4,7 @@
 # Runs only from the manual `build-orangefox` GitLab CI job (never automatic
 # on push or merge request).  It reproduces the former GitHub Actions build
 # job with GitLab CI variables:
-#   RUN_NUMBER                     internal build number (default 13)
+#   RUN_NUMBER                     internal build number (default 14)
 #   RUN_ATTEMPT                    internal attempt suffix (default 1)
 #   REFERENCE_VENDOR_BOOT_URL      optional HTTPS stock vendor_boot URL
 #   OF_DEFAULT_KEYMASTER_VERSION   optional KeyMint version, empty by default
@@ -20,10 +20,12 @@
 # update_plane_fb() blank-state guard, verifies the expanded diagnostic payload
 # and ships the run-11 VINTF/SELinux/init/ueventd overlay plus the run-12
 # linker-config/service-env/SELinux/boot-AIDL overlay fixes from the device
-# tree.  The run-13 KeyMint patchlevel fix is applied by
-# tools/prepare_recovery.py when it merges the stock vendor ramdisk into the
-# generated recovery prop.default, and the prepared root properties are
-# verified against the stock values after the build.
+# tree.  The run-14 KeyMint patchlevel alignment is applied by
+# tools/prepare_recovery.py via KEYMINT_PATCHLEVEL_OVERRIDES when it merges
+# the stock vendor ramdisk into the generated recovery prop.default, and the
+# prepared root properties are verified against the required override values
+# (ro.build.version.security_patch=2026-11-01 and
+# ro.vendor.build.security_patch=2026-07-01) after the build.
 # The default GitLab.com shared runner may not have enough disk or RAM or the
 # long job timeout needed for a full AOSP/OrangeFox build; the capacity check
 # fails before syncing when that is the case.  See README.md.
@@ -37,7 +39,7 @@ ARTIFACTS_DIR="${RMX3834_CI_ARTIFACTS_DIR:-$REPO_ROOT/artifacts}"
 DEVICE_DEST="$WORK_ROOT/workspace/device/realme/RMX3834"
 OUT_DIR="$WORK_ROOT/workspace/out/target/product/RMX3834"
 
-RUN_NUMBER="${RUN_NUMBER:-13}"
+RUN_NUMBER="${RUN_NUMBER:-14}"
 RUN_ATTEMPT="${RUN_ATTEMPT:-1}"
 REFERENCE_VENDOR_BOOT_URL="${REFERENCE_VENDOR_BOOT_URL:-}"
 OF_DEFAULT_KEYMASTER_VERSION="${OF_DEFAULT_KEYMASTER_VERSION:-}"
@@ -48,8 +50,8 @@ BUILD_STATUS=0
 VERIFY_REF_STATUS=0
 DIAG_STATUS=0
 DIAG_RESULT="not run"
-RUN13_STATUS=0
-RUN13_RESULT="not run"
+RUN14_STATUS=0
+RUN14_RESULT="not run"
 BUILD_RESULT="not run"
 REF_VERIFY_DONE=0
 FINALIZE_DONE=0
@@ -69,7 +71,7 @@ fail() {
 
 validate_inputs() {
   if ! [[ "$RUN_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
-    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 13)"
+    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 14)"
   fi
   if ! [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]; then
     fail "RUN_ATTEMPT must be a positive integer (1-10 digits, default 1)"
@@ -564,42 +566,32 @@ verify_diag_stage() {
     --summary "$ARTIFACTS_DIR/DIAG_PAYLOAD_VERIFIED.txt"
 }
 
-verify_run13_stage() {
-  echo "== Verify run-13 KeyMint patchlevel properties in prepared prop.default =="
+verify_run14_stage() {
+  echo "== Verify run-14 KeyMint patchlevel override properties in prepared prop.default =="
   local prop="$OUT_DIR/recovery/root/prop.default"
   if [ ! -f "$prop" ]; then
-    echo "ERROR: Expected prepared recovery prop.default for run-13 verification: $prop" >&2
+    echo "ERROR: Expected prepared recovery prop.default for run-14 verification: $prop" >&2
     return 1
   fi
   local tools_dir="$REPO_ROOT/tools"
   if [ ! -f "$tools_dir/prepare_recovery.py" ]; then
     tools_dir="$DEVICE_DEST/tools"
   fi
-  local device_dir="$REPO_ROOT"
-  if [ ! -f "$device_dir/prebuilt/vendor_ramdisk00.lz4" ]; then
-    device_dir="$DEVICE_DEST"
-  fi
   if [ ! -f "$tools_dir/prepare_recovery.py" ]; then
-    echo "ERROR: tools/prepare_recovery.py not found for run-13 verification" >&2
+    echo "ERROR: tools/prepare_recovery.py not found for run-14 verification" >&2
     return 1
   fi
-  if [ ! -f "$device_dir/prebuilt/vendor_ramdisk00.lz4" ]; then
-    echo "ERROR: prebuilt/vendor_ramdisk00.lz4 not found for run-13 verification" >&2
-    return 1
-  fi
-  python3 - "$prop" "$tools_dir" "$device_dir" <<'PY'
-import os
+  python3 - "$prop" "$tools_dir" <<'PY'
 import sys
-import tempfile
 
-prop_path, tools_dir, device_dir = sys.argv[1:4]
+prop_path, tools_dir = sys.argv[1:3]
 sys.path.insert(0, tools_dir)
 import prepare_recovery
 
-KEYS = (
-    "ro.build.version.security_patch",
-    "ro.vendor.build.security_patch",
-)
+EXPECTED = {
+    "ro.build.version.security_patch": "2026-11-01",
+    "ro.vendor.build.security_patch": "2026-07-01",
+}
 
 
 def parse_props(path):
@@ -617,31 +609,39 @@ def parse_props(path):
             continue
         key, value = line.split(b"=", 1)
         key_text = key.strip().decode("utf-8", "replace")
-        if key_text in KEYS:
+        if key_text in EXPECTED:
             values.setdefault(key_text, []).append(
                 value.strip().decode("utf-8", "replace")
             )
     return values
 
 
-generated = parse_props(prop_path)
-with tempfile.TemporaryDirectory(prefix="rmx3834-run13-") as tmp:
-    stock_root = os.path.join(tmp, "root")
-    os.mkdir(stock_root)
-    prepare_recovery.prepare(
-        stock_root,
-        cpio_path=os.path.join(device_dir, "prebuilt", "vendor_ramdisk00.lz4"),
-        overlay_path=os.path.join(tmp, "no-overlay"),
+def parse_overrides():
+    overrides = {}
+    raw_overrides = getattr(
+        prepare_recovery, "KEYMINT_PATCHLEVEL_OVERRIDES", None
     )
-    stock = parse_props(os.path.join(stock_root, "prop.default"))
+    if not isinstance(raw_overrides, dict):
+        return None
+    for key, value in raw_overrides.items():
+        if not isinstance(key, bytes) or not isinstance(value, bytes):
+            return None
+        overrides[key.decode("utf-8", "replace")] = value.decode(
+            "utf-8", "replace"
+        )
+    return overrides
+
 
 errors = []
-for key in KEYS:
-    stock_values = [value for value in stock.get(key, []) if value]
-    if not stock_values:
-        errors.append("stock %s is missing or empty" % key)
-        continue
-    expected = stock_values[0]
+overrides = parse_overrides()
+if overrides != EXPECTED:
+    errors.append(
+        "KEYMINT_PATCHLEVEL_OVERRIDES %r does not match required overrides %r"
+        % (overrides, EXPECTED)
+    )
+
+generated = parse_props(prop_path)
+for key, expected in EXPECTED.items():
     generated_values = generated.get(key, [])
     if not generated_values:
         errors.append("prepared prop.default is missing %s" % key)
@@ -649,19 +649,19 @@ for key in KEYS:
         errors.append("prepared %s has an empty value" % key)
     elif any(value != expected for value in generated_values):
         errors.append(
-            "prepared %s values %r do not match stock %r"
+            "prepared %s values %r do not match required override %r"
             % (key, generated_values, expected)
         )
 if errors:
     print(
-        "ERROR: run-13 patchlevel verification failed: %s"
+        "ERROR: run-14 patchlevel verification failed: %s"
         % "; ".join(errors),
         file=sys.stderr,
     )
     sys.exit(1)
 print(
-    "run-13 patchlevel properties match stock: %s"
-    % ", ".join("%s=%s" % (key, generated[key][0]) for key in KEYS)
+    "run-14 patchlevel properties match required overrides: %s"
+    % ", ".join("%s=%s" % (key, EXPECTED[key]) for key in EXPECTED)
 )
 PY
 }
@@ -786,11 +786,26 @@ normal recovery: VINTF processing, keystore2 and KeyMint 2.0 started and
 the OrangeFox UI was reached, but /data decryption failed with KeyMint
 ErrorCode(-33) INVALID_KEY_BLOB (stale/empty recovery security_patch
 properties versus stock 2026-05-01), and the gatekeeper Trusty TA TIPC
-err=110 timeout remains unresolved. Run-13 overrides the two
-stock-authoritative KeyMint patchlevel properties from the stock vendor
-ramdisk in the generated recovery prop.default; run-13 has not been built
-or hardware-tested. Fastboot-path DRM/touch/torch/vibrator retests remain
-deferred (the existing fastboot-path log is from the run-10 build).
+err=110 timeout remains unresolved. Run-13 (commit 123b7b2; GitLab
+pipeline 3260181594, build job 19387572599) was built and hardware-tested
+on normal recovery (active slot _b): the OrangeFox UI was reached, the
+KeyMint patchlevel-format warning disappeared and KeyMint started
+(KmVersion 200), but /data metadata decryption still failed with KeyMint
+ErrorCode(-33) INVALID_KEY_BLOB. The installed Android 17 keyblob
+(/metadata/vold/metadata_encryption/key/keymaster_key_blob) carries tags
+OS 202611, vendor 20260701 and boot 20260701, while run-13 props were
+OS 202605 and vendor 20260501; active vbmeta_b has
+com.android.build.boot.security_patch=2026-07-01, so the boot patchlevel
+already matched. Run-14 overrides ro.build.version.security_patch to
+2026-11-01 and ro.vendor.build.security_patch to 2026-07-01 in the
+prepared recovery prop.default; run-14 awaits hardware testing. The
+gatekeeper err=110 remains separate and unresolved: trustos shows
+tam_load_request failed to load com.android.trusty.gatekeeper and
+handle_conn_req failed (-2) sending the response because /odm is
+unmounted in recovery, so /odm/firmware/gatekeeper.elf is absent and no
+tsupplicant is available. Fastboot-path DRM/touch/torch/vibrator retests
+remain deferred (the existing fastboot-path log is from the run-10
+build).
 
 Note: minuitwrp/graphics_drm.cpp is patched in CI by
 tools/patch_graphics_drm.py with the audited RMX3834 run-8 DRM fix
@@ -802,16 +817,20 @@ redraws. The legacy issue_atomic/graphics_drm.cpp is intentionally not
 applied. The device tree also carries the run-11 VINTF, SELinux/init
 targeted restorecon and ueventd overlay fixes, the run-12 linker config,
 vendor-first keymint/gatekeeper environment/SELinux and disabled boot
-AIDL service fixes, and run-13's stock-authoritative KeyMint patchlevel
-property override in tools/prepare_recovery.py. Diagnostic misc slots
+AIDL service fixes, and run-14's KEYMINT_PATCHLEVEL_OVERRIDES KeyMint
+patchlevel alignment in tools/prepare_recovery.py. Diagnostic misc slots
 cover 0x20000 (boot), 0x40000/0x60000 (heartbeats), 0x80000 (klog),
 0xA0000 (adbd) and 0xC0000/0xE0000 (adbd-late); the payload is
 diagnostic-only. Run-11 and run-12 were hardware-tested on normal
 recovery (run-11 reached UI/DRM rendering then stalled at decryption;
 run-12 reached UI and started KeyMint/keystore2, but /data decryption
 failed with KeyMint ErrorCode(-33) INVALID_KEY_BLOB and gatekeeper
-err=110 remained unresolved; see caution above), and run-13 has not yet
-been built or tested on device.
+err=110 remained unresolved; see caution above). Run-13 was built and
+hardware-tested (UI reached, patchlevel-format warning gone, KeyMint
+started, /data still failed -33 due to the newer installed keyblob,
+gatekeeper err=110 unresolved because /odm is not mounted), and run-14
+targets the remaining OS/vendor patchlevel mismatch pending hardware
+testing.
 EOF
   local reference_requested="not requested"
   if [ "$HAS_REFERENCE" = "true" ]; then
@@ -917,8 +936,8 @@ EOF
     echo "drm_blank_state_guard: ${drm_blank_guard}"
     echo "run11_vintf_selinux_ueventd_overlay: ${run11_overlay}"
     echo "run12_linkerconfig_env_selinux_boot_overlay: ${run12_overlay}"
-    echo "run13_patchlevel_prop_override: present (validated by ci/validate_static.py)"
-    echo "run13_patchlevel_prop_override_verify: ${RUN13_RESULT}"
+    echo "run14_patchlevel_prop_override: present (validated by ci/validate_static.py)"
+    echo "run14_patchlevel_prop_override_verify: ${RUN14_RESULT}"
     echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
     echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
     echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"
@@ -1060,18 +1079,18 @@ main() {
 
   if [ "$BUILD_STATUS" -eq 0 ]; then
     set +e
-    ( set -euo pipefail; verify_run13_stage )
-    RUN13_STATUS=$?
+    ( set -euo pipefail; verify_run14_stage )
+    RUN14_STATUS=$?
     set -e
-    if [ "$RUN13_STATUS" -eq 0 ]; then
-      RUN13_RESULT="passed (prepared prop.default patchlevels match stock)"
+    if [ "$RUN14_STATUS" -eq 0 ]; then
+      RUN14_RESULT="passed (prepared prop.default matches required 2026-11-01/2026-07-01 overrides)"
     else
-      RUN13_RESULT="failed (exit ${RUN13_STATUS})"
-      echo "ERROR: run-13 patchlevel property verification failed" >&2
+      RUN14_RESULT="failed (exit ${RUN14_STATUS})"
+      echo "ERROR: run-14 patchlevel property verification failed" >&2
     fi
   else
-    RUN13_STATUS=0
-    RUN13_RESULT="skipped (build failed)"
+    RUN14_STATUS=0
+    RUN14_RESULT="skipped (build failed)"
   fi
 
   set +e
@@ -1084,14 +1103,14 @@ main() {
   if [ "$BUILD_STATUS" -ne 0 ] \
     || [ "$VERIFY_REF_STATUS" -ne 0 ] \
     || [ "$DIAG_STATUS" -ne 0 ] \
-    || [ "$RUN13_STATUS" -ne 0 ] \
+    || [ "$RUN14_STATUS" -ne 0 ] \
     || [ "$FINALIZE_STATUS" -ne 0 ]; then
     overall=1
   fi
   if [ "$overall" -eq 0 ]; then
     echo "== Build job succeeded: OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT} =="
   else
-    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run13_verify=${RUN13_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
+    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
   fi
   exit "$overall"
 }

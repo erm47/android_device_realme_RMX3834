@@ -17,19 +17,23 @@ Design / merge order
    parent path is never traversed and fails the run.
 3. Stock properties are merged into the generated ``prop.default``:
    ordinary stock ``key=value`` lines whose key is not already present are
-   appended, so generated values win.  Exception: a small explicit
-   stock-authoritative allowlist (the KeyMint security patchlevels
-   ``ro.build.version.security_patch`` and
-   ``ro.vendor.build.security_patch``) overrides existing generated values
-   when the stock value is non-empty, including when the generated value is
-   empty.  KeyMint stores the OS/vendor patchlevels in key blobs and
-   rejects a blob whose stored patchlevel is newer than the configured value
-   (``KM_ERROR_INVALID_KEY_BLOB`` / -33), so recovery must inherit the stock
-   patchlevels instead of stale/empty generated defaults.  Both override
-   and append are idempotent (a second run changes/appends nothing).  If the
-   generated ``prop.default`` is absent, the stock file is copied and noted.
-   ``default.prop`` is preserved if present; if absent a
-   ``default.prop -> prop.default`` symlink is created.
+   appended, so generated values win.  Exception: the explicit
+   ``KEYMINT_PATCHLEVEL_OVERRIDES`` mapping always sets the recovery KeyMint
+   patchlevels to the installed Android 17 ROM values that own ``/data``:
+   ``ro.build.version.security_patch=2026-11-01`` and
+   ``ro.vendor.build.security_patch=2026-07-01``.  These two keys end up
+   with the override values regardless of generated or stock values
+   (including stale, mismatched, or empty values and the older stock ramdisk
+   values ``2026-05-01``): existing lines are replaced in place and missing
+   keys are appended.  KeyMint stores the OS/vendor patchlevels in key blobs
+   and rejects a blob whose stored patchlevel is newer than the configured
+   value (``KM_ERROR_INVALID_KEY_BLOB`` / -33), so recovery must match the
+   installed ROM's real keyblob patchlevels instead of stale/empty generated
+   defaults or older stock values.  Both override and append are idempotent
+   (a second run changes/appends nothing).  If the generated
+   ``prop.default`` is absent, the stock file is copied, the same overrides
+   are applied, and this is noted.  ``default.prop`` is preserved if
+   present; if absent a ``default.prop -> prop.default`` symlink is created.
 4. Apply the curated device overlay (default: ``recovery/root``) on top.
    Overlay files/symlinks intentionally replace same-path stock/AOSP files,
    including the device-owned ``system/etc/recovery.fstab`` and
@@ -396,16 +400,17 @@ def _regular_files_equal(parent_fd: int, leaf: str, src_path: str) -> bool:
 # ---------------------------------------------------------------------------
 # Stock property merge
 
-# Stock values for these properties are authoritative for KeyMint key blobs.
-# A blob records the OS/vendor patchlevel it was created with; KeyMint rejects
-# it with KM_ERROR_INVALID_KEY_BLOB (-33) when the configured patchlevel is
-# lower.  The generated recovery prop.default can carry stale/empty values
-# (e.g. 2022-04-05 or empty), while the stock ramdisk carries the current
-# patchlevel (2026-05-01), so non-empty stock values override generated ones.
-STOCK_AUTHORITATIVE_PROPS = (
-    b"ro.build.version.security_patch",
-    b"ro.vendor.build.security_patch",
-)
+# KeyMint binds the OS/vendor patchlevels into key blobs.  Run-13 showed the
+# installed Android 17 ROM that owns /data uses keyblob tags OS patchlevel
+# 202611 and vendor patchlevel 20260701, while the older stock recovery
+# ramdisk carries 2026-05-01 and the generated recovery prop.default can carry
+# stale/empty values.  Recovery must configure these exact real installed-ROM
+# patchlevels or KeyMint rejects the keyblob with KM_ERROR_INVALID_KEY_BLOB
+# (-33).  These values always win over generated and stock property values.
+KEYMINT_PATCHLEVEL_OVERRIDES = {
+    b"ro.build.version.security_patch": b"2026-11-01",
+    b"ro.vendor.build.security_patch": b"2026-07-01",
+}
 
 
 def _parse_prop_line(line: bytes) -> Optional[Tuple[bytes, bytes]]:
@@ -422,90 +427,91 @@ def _parse_prop_line(line: bytes) -> Optional[Tuple[bytes, bytes]]:
     return key, value.strip()
 
 
-def _parse_stock_props(
-    stock_data: bytes,
-) -> Tuple[List[Tuple[bytes, bytes]], Dict[bytes, bytes]]:
+def _parse_stock_props(stock_data: bytes) -> List[Tuple[bytes, bytes]]:
     """Parse stock prop.default safely.
 
-    Returns:
-      * first-occurrence (key, raw_line) pairs in stock order for the
-        existing missing-key append behavior (duplicates are ignored), and
-      * first non-empty stock value for each stock-authoritative key.
-    Blank lines, comments, imports and non-property lines are ignored.
+    Returns first-occurrence (key, raw_line) pairs in stock order for the
+    existing missing-key append behavior (duplicates are ignored).  Blank
+    lines, comments, imports and non-property lines are ignored.
     """
     append_lines: List[Tuple[bytes, bytes]] = []
-    authoritative: Dict[bytes, bytes] = {}
     seen_stock = set()
     for raw_line in stock_data.splitlines():
         line = raw_line.rstrip(b"\r")
         parsed = _parse_prop_line(line)
         if parsed is None:
             continue
-        key, value = parsed
-        if key in STOCK_AUTHORITATIVE_PROPS and value and key not in authoritative:
-            authoritative[key] = value
+        key, _value = parsed
         if key in seen_stock:
             continue
         seen_stock.add(key)
         append_lines.append((key, line))
-    return append_lines, authoritative
+    return append_lines
 
 
 def _merge_prop_data(
     existing: bytes, stock_data: bytes
 ) -> Tuple[bytes, List[str], List[str]]:
-    """Merge stock properties into existing prop.default bytes.
+    """Merge stock properties and KeyMint patchlevel overrides into props.
 
-    Ordinary stock keys only append when missing.  Stock-authoritative keys
-    with a non-empty stock value replace existing values (including empty
-    generated values) in place, preserving line endings and a missing final
-    newline.  Returns (merged_bytes, appended_keys, overridden_keys);
-    merged_bytes is byte-identical to existing when nothing changes.
+    Ordinary stock keys only append when missing.  The two keys in
+    KEYMINT_PATCHLEVEL_OVERRIDES always end up at their override values
+    regardless of generated or stock values (including empty values): existing
+    lines are replaced in place preserving line endings and a missing final
+    newline, and missing keys are appended.  Returns (merged_bytes,
+    appended_keys, overridden_keys); merged_bytes is byte-identical to
+    existing when nothing changes.
     """
-    stock_lines, authoritative = _parse_stock_props(stock_data)
+    stock_lines = _parse_stock_props(stock_data)
     existing_keys = set()
     for raw_line in existing.splitlines():
         parsed = _parse_prop_line(raw_line)
         if parsed is not None:
             existing_keys.add(parsed[0])
 
-    merged = existing
+    out_lines: List[bytes] = []
     overridden_bytes: List[bytes] = []
-    if authoritative:
-        out_lines: List[bytes] = []
-        changed_keys = set()
-        for raw_line in existing.splitlines(keepends=True):
-            body = raw_line
-            ending = b""
-            if body.endswith(b"\r\n"):
-                body, ending = body[:-2], b"\r\n"
-            elif body.endswith(b"\n") or body.endswith(b"\r"):
-                body, ending = body[:-1], body[-1:]
-            parsed = _parse_prop_line(body)
-            if parsed is not None:
-                key, value = parsed
-                new_value = authoritative.get(key)
-                if new_value is not None and value != new_value:
-                    out_lines.append(key + b"=" + new_value + ending)
-                    if key not in changed_keys:
-                        changed_keys.add(key)
-                        overridden_bytes.append(key)
-                    continue
-            out_lines.append(raw_line)
-        merged = b"".join(out_lines)
+    changed_keys = set()
+    for raw_line in existing.splitlines(keepends=True):
+        body = raw_line
+        ending = b""
+        if body.endswith(b"\r\n"):
+            body, ending = body[:-2], b"\r\n"
+        elif body.endswith(b"\n") or body.endswith(b"\r"):
+            body, ending = body[:-1], body[-1:]
+        parsed = _parse_prop_line(body)
+        if parsed is not None:
+            key, value = parsed
+            new_value = KEYMINT_PATCHLEVEL_OVERRIDES.get(key)
+            if new_value is not None and value != new_value:
+                out_lines.append(key + b"=" + new_value + ending)
+                if key not in changed_keys:
+                    changed_keys.add(key)
+                    overridden_bytes.append(key)
+                continue
+        out_lines.append(raw_line)
+    merged = b"".join(out_lines)
 
     missing_lines: List[bytes] = []
     missing_keys: List[str] = []
     for key, line in stock_lines:
-        if key in existing_keys:
+        if key in existing_keys or key in KEYMINT_PATCHLEVEL_OVERRIDES:
             continue
         missing_lines.append(line)
+        missing_keys.append(key.decode("utf-8", "replace"))
+    for key, value in KEYMINT_PATCHLEVEL_OVERRIDES.items():
+        if key in existing_keys:
+            continue
+        missing_lines.append(key + b"=" + value)
         missing_keys.append(key.decode("utf-8", "replace"))
     if missing_lines:
         append = bytearray()
         if merged and not merged.endswith(b"\n"):
             append += b"\n"
-        append += b"# Stock properties merged by prepare_recovery.py (missing keys only)\n"
+        append += (
+            b"# Stock properties merged by prepare_recovery.py "
+            b"(missing keys and KeyMint patchlevel overrides)\n"
+        )
         append += b"\n".join(missing_lines) + b"\n"
         merged += bytes(append)
 
@@ -524,11 +530,25 @@ def _merge_props(
         if prop_st is None:
             if stock_prop is not None:
                 data, mode, mtime_ns = stock_prop
-                _create_file_bytes(pfd, "prop.default", data, mode, mtime_ns)
+                merged, appended, overridden = _merge_prop_data(data, b"")
+                _create_file_bytes(pfd, "prop.default", merged, mode, mtime_ns)
                 report.props_created_from_stock = True
+                report.props_appended = len(appended)
+                report.props_overridden = len(overridden)
                 report.notes.append(
                     "generated prop.default absent; copied stock prop.default"
                 )
+                if appended:
+                    report.notes.append(
+                        "merged %d missing stock property key(s) into "
+                        "prop.default" % len(appended)
+                    )
+                if overridden:
+                    report.notes.append(
+                        "overrode %d KeyMint patchlevel property value(s) in "
+                        "prop.default: %s"
+                        % (len(overridden), ", ".join(overridden))
+                    )
             else:
                 report.notes.append("neither generated nor stock prop.default exists")
         elif stat.S_ISREG(prop_st.st_mode):
@@ -572,7 +592,7 @@ def _merge_props(
                     )
                 if overridden:
                     report.notes.append(
-                        "overrode %d stock-authoritative property value(s) in "
+                        "overrode %d KeyMint patchlevel property value(s) in "
                         "prop.default: %s"
                         % (len(overridden), ", ".join(overridden))
                     )
