@@ -8,10 +8,11 @@ Covers:
   * --dry-run and --check pass/fail behavior;
   * missing/ambiguous anchor failures and file atomicity (unchanged bytes,
     inode, mtime, and no leftover temporary files);
-  * optional temp-copy test against /tmp/rmx3834/ofox_graphics_drm.cpp,
+  * optional temp-copy test against the upstream graphics_drm.cpp reference,
     skipped cleanly when the reference is absent;
-  * optional isolated g++ stub test of plane_prop_takes(), skipped cleanly
-    when g++ is unavailable, plus balanced-delimiter syntax verification.
+  * optional isolated g++ stub tests of plane_prop_takes() and the
+    update_plane_fb() blank-state guard, skipped cleanly when g++ is
+    unavailable, plus balanced-delimiter syntax verification.
 """
 
 from __future__ import annotations
@@ -34,7 +35,18 @@ if TOOLS_DIR not in sys.path:
 import patch_graphics_drm as patcher  # noqa: E402
 
 PATCHER = os.path.join(TOOLS_DIR, "patch_graphics_drm.py")
-UPSTREAM_REFERENCE = "/tmp/rmx3834/ofox_graphics_drm.cpp"
+UPSTREAM_REFERENCE_CANDIDATES = (
+    "/tmp/rmx3834/ofox_graphics_drm.cpp",
+    "/tmp/rmx3834/upstream_graphics_drm.cpp",
+)
+UPSTREAM_REFERENCE = next(
+    (
+        candidate
+        for candidate in UPSTREAM_REFERENCE_CANDIDATES
+        if os.path.isfile(candidate)
+    ),
+    UPSTREAM_REFERENCE_CANDIDATES[0],
+)
 GXX = shutil.which("g++")
 
 if os.path.isdir("/tmp/rmx3834") and os.access("/tmp/rmx3834", os.W_OK):
@@ -66,6 +78,7 @@ static struct Crtc crtc_res;
 static drmModeAtomicReqPtr atomic_req;
 static drmModeCrtc *main_monitor_crtc;
 static uint32_t current_buffer;
+static bool current_blank_state = true;
 static struct Surface *drm_surfaces[2];
 static uint32_t fb_prop_id;
 
@@ -132,6 +145,39 @@ static int atomic_populate_plane(int plane, drmModeAtomicReqPtr atomic_req) {
     return -EINVAL;
 
   return width ? 0 : 0;
+}
+
+static void update_plane_fb() {
+  uint32_t i, prop_id;
+
+  /* Set atomic req */
+  drmModeAtomicReqPtr atomic_req = drmModeAtomicAlloc();
+  if (!atomic_req) {
+     printf("Atomic Alloc failed. Could not update fb_id\\n");
+     return;
+  }
+
+  /* Add conn-crtc association property required
+   * for driver to recognize quadpipe topology.
+   */
+  add_prop(&conn_res, connector, Connector, main_monitor_connector->connector_id,
+           "CRTC_ID", main_monitor_crtc->crtc_id);
+
+  /* Add property */
+  for(i = 0; i < number_of_lms; i++)
+    drmModeAtomicAddProperty(atomic_req, plane_res[i].plane->plane_id,
+                             fb_prop_id, drm_surfaces[current_buffer]->fb_id);
+
+  /* Commit changes */
+  int32_t ret;
+  ret = drmModeAtomicCommit(drm_fd, atomic_req,
+                 DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+
+  drmModeAtomicFree(atomic_req);
+
+  if (ret)
+    printf("Atomic commit failed ret=%d\\n", ret);
+
 }
 
 static void *drm_init(void) {
@@ -220,6 +266,8 @@ REQUIRED_MARKERS = (
     "marker has_mode_properties=present",
     "marker number_of_lms_1=present",
     "marker unconditional_old_zpos_call=absent",
+    "marker flip_blank_guard=present",
+    "marker old_update_plane_fb_anchor=absent",
 )
 
 
@@ -313,13 +361,13 @@ def delimiter_problem(text: str):
     return None
 
 
-def extract_helper(text: str) -> str:
-    start = text.find("static bool plane_prop_takes(")
+def extract_function(text: str, signature: str) -> str:
+    start = text.find(signature)
     if start < 0:
-        raise AssertionError("plane_prop_takes definition not found")
+        raise AssertionError("%s definition not found" % signature)
     brace = text.find("{", start)
     if brace < 0:
-        raise AssertionError("plane_prop_takes opening brace not found")
+        raise AssertionError("%s opening brace not found" % signature)
     depth = 0
     for index in range(brace, len(text)):
         if text[index] == "{":
@@ -328,7 +376,11 @@ def extract_helper(text: str) -> str:
             depth -= 1
             if depth == 0:
                 return text[start:index + 1]
-    raise AssertionError("plane_prop_takes closing brace not found")
+    raise AssertionError("%s closing brace not found" % signature)
+
+
+def extract_helper(text: str) -> str:
+    return extract_function(text, "static bool plane_prop_takes(")
 
 
 GPP_STUB_MAIN = r"""
@@ -390,6 +442,136 @@ int main() {
   if (plane_prop_takes(20, "zpos", 1, NULL)) return 15;
 
   printf("plane_prop_takes stub tests passed\n");
+  return 0;
+}
+"""
+
+GPP_GUARD_PREFIX = r"""
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define NUM_PLANES 2
+#define DRM_MODE_ATOMIC_ALLOW_MODESET 0
+
+struct drmModePlane {
+  uint32_t plane_id;
+};
+
+struct drmModeConnector {
+  uint32_t connector_id;
+};
+
+struct drmModeCrtc {
+  uint32_t crtc_id;
+};
+
+struct drmModeAtomicReq {
+  int dummy;
+};
+typedef struct drmModeAtomicReq *drmModeAtomicReqPtr;
+
+struct Surface {
+  uint32_t fb_id;
+};
+
+struct Plane {
+  drmModePlane *plane;
+};
+
+struct Connector {
+  int dummy;
+};
+
+struct Crtc {
+  int dummy;
+};
+
+static bool current_blank_state = true;
+static int drm_fd = 1;
+static uint32_t number_of_lms = 1;
+static int current_buffer = 0;
+static uint32_t fb_prop_id = 7;
+static struct Plane plane_res[NUM_PLANES];
+static struct Connector conn_res;
+static struct Crtc crtc_res;
+static struct drmModePlane planes[NUM_PLANES] = {{31}, {32}};
+static struct drmModeConnector connector = {9};
+static struct drmModeCrtc crtc = {5};
+static struct drmModeConnector *main_monitor_connector = &connector;
+static struct drmModeCrtc *main_monitor_crtc = &crtc;
+static struct Surface surfaces[2] = {{101}, {102}};
+static struct Surface *drm_surfaces[2] = {&surfaces[0], &surfaces[1]};
+static struct drmModeAtomicReq req_obj = {0};
+
+static int alloc_count = 0;
+static int free_count = 0;
+static int add_prop_count = 0;
+static int plane_fb_calls = 0;
+static int commit_count = 0;
+static uint32_t last_plane_fb_value = 0;
+
+static void track_add_prop(void) { ++add_prop_count; }
+#define add_prop(...) track_add_prop()
+
+static drmModeAtomicReqPtr drmModeAtomicAlloc(void) {
+  ++alloc_count;
+  return &req_obj;
+}
+
+static void drmModeAtomicFree(drmModeAtomicReqPtr req) {
+  (void)req;
+  ++free_count;
+}
+
+static int drmModeAtomicAddProperty(drmModeAtomicReqPtr req, uint32_t obj_id,
+                                    uint32_t prop_id, uint64_t value) {
+  (void)req;
+  (void)obj_id;
+  (void)prop_id;
+  ++plane_fb_calls;
+  last_plane_fb_value = (uint32_t)value;
+  return 0;
+}
+
+static int drmModeAtomicCommit(int fd, drmModeAtomicReqPtr req, uint32_t flags,
+                               void *user_data) {
+  (void)fd;
+  (void)req;
+  (void)flags;
+  (void)user_data;
+  ++commit_count;
+  return 0;
+}
+"""
+
+GPP_GUARD_MAIN = r"""
+int main() {
+  plane_res[0].plane = &planes[0];
+  plane_res[1].plane = &planes[1];
+
+  current_blank_state = true;
+  update_plane_fb();
+  if (alloc_count != 0 || add_prop_count != 0 || plane_fb_calls != 0 ||
+      commit_count != 0 || free_count != 0)
+    return 1;
+
+  current_blank_state = false;
+  current_buffer = 0;
+  update_plane_fb();
+  if (alloc_count != 1 || add_prop_count != 1 || plane_fb_calls != 1 ||
+      commit_count != 1 || free_count != 1 || last_plane_fb_value != 101)
+    return 2;
+
+  current_buffer = 1;
+  update_plane_fb();
+  if (alloc_count != 2 || add_prop_count != 2 || plane_fb_calls != 2 ||
+      commit_count != 2 || free_count != 2 || last_plane_fb_value != 102)
+    return 3;
+
+  printf("update_plane_fb blank guard stub tests passed\n");
   return 0;
 }
 """
@@ -526,9 +708,16 @@ class PatchGraphicsDrmTests(unittest.TestCase):
             "if (number_of_lms < 1 || number_of_lms > NUM_PLANES)", after_text
         )
         self.assertIn('printf("using number_of_lms=%u first_plane_id=%u\\n",', after_text)
+        self.assertIn("if (current_blank_state)", after_text)
+        self.assertEqual(after_text.count("if (current_blank_state)"), 1)
+        self.assertLess(
+            after_text.index("if (current_blank_state)"),
+            after_text.index("/* Set atomic req */"),
+        )
         self.assertNotIn(patcher.OLD_ZPOS_CALL, after_text)
         self.assertNotIn(patcher.OLD_INITIAL_PLANE_CHECK, after_text)
         self.assertNotIn(patcher.OLD_CONNECTOR_BLOCK, after_text)
+        self.assertNotIn(patcher.OLD_UPDATE_PLANE_FB_ANCHOR, after_text)
 
         # zpos calculation is preserved before the conditional zpos write.
         self.assertLess(
@@ -614,6 +803,33 @@ class PatchGraphicsDrmTests(unittest.TestCase):
         self.assertIn("CHECK FAIL:", failed.stderr)
         self.assertIn("missing required marker number_of_lms_1", failed.stderr)
         self.assertEqual(self.snapshot(), drift_snapshot)
+        self.assert_no_temp_leftovers()
+
+    def test_removed_blank_guard_is_partial_drift(self):
+        patched = run_patcher(self.path)
+        self.assertEqual(patched.returncode, 0, patched.stderr)
+        patched_text = self.read_text()
+        unguarded = patched_text.replace(
+            patcher.NEW_UPDATE_PLANE_FB_GUARD,
+            patcher.OLD_UPDATE_PLANE_FB_ANCHOR,
+            1,
+        )
+        self.assertNotEqual(unguarded, patched_text)
+        self.write_fixture(unguarded)
+        before = self.snapshot()
+
+        check = run_patcher("--check", self.path)
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("CHECK FAIL:", check.stderr)
+        self.assertIn("missing required marker flip_blank_guard", check.stderr)
+        self.assertIn("unexpected old code still present: "
+                      "old_update_plane_fb_anchor", check.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+        refused = run_patcher(self.path)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("partial/unknown patch state", refused.stderr)
+        self.assertEqual(self.snapshot(), before)
         self.assert_no_temp_leftovers()
 
     def test_missing_anchors_fail_atomically(self):
@@ -731,7 +947,10 @@ class PatchGraphicsDrmTests(unittest.TestCase):
         self.assertIn("has_mode_properties = true;", patched_text)
         self.assertIn("number_of_lms = 1;", patched_text)
         self.assertIn("Skipping zpos=", patched_text)
+        self.assertIn("if (current_blank_state)", patched_text)
+        self.assertEqual(patched_text.count("if (current_blank_state)"), 1)
         self.assertNotIn(patcher.OLD_ZPOS_CALL, patched_text)
+        self.assertNotIn(patcher.OLD_UPDATE_PLANE_FB_ANCHOR, patched_text)
         self.assertIsNone(delimiter_problem(reference_bytes.decode("utf-8")))
         self.assertIsNone(delimiter_problem(patched_text))
 
@@ -796,6 +1015,62 @@ class PatchGraphicsDrmTests(unittest.TestCase):
             % (run_result.returncode, run_result.stderr),
         )
         self.assertIn("plane_prop_takes stub tests passed", run_result.stdout)
+
+    @unittest.skipUnless(GXX, "g++ compiler unavailable")
+    def test_update_plane_fb_blank_guard_compiles_and_skips_commit(self):
+        patch = run_patcher(self.path)
+        self.assertEqual(patch.returncode, 0, patch.stderr)
+        function = extract_function(
+            self.read_text(), "static void update_plane_fb() {"
+        )
+        source = (
+            GPP_GUARD_PREFIX
+            + "\n"
+            + function
+            + "\n"
+            + GPP_GUARD_MAIN
+        )
+        src_path = os.path.join(self.tmpdir, "guard_stub.cpp")
+        exe_path = os.path.join(self.tmpdir, "guard_stub")
+        with open(src_path, "w", encoding="utf-8") as handle:
+            handle.write(source)
+        compile_result = subprocess.run(
+            [
+                GXX,
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror=address",
+                src_path,
+                "-o",
+                exe_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(
+            compile_result.returncode,
+            0,
+            "g++ failed:\n%s\n%s"
+            % (compile_result.stdout, compile_result.stderr),
+        )
+        run_result = subprocess.run(
+            [exe_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(
+            run_result.returncode,
+            0,
+            "guard stub binary failed rc=%d stdout=%s stderr=%s"
+            % (run_result.returncode, run_result.stdout, run_result.stderr),
+        )
+        self.assertIn(
+            "update_plane_fb blank guard stub tests passed",
+            run_result.stdout,
+        )
 
 
 if __name__ == "__main__":

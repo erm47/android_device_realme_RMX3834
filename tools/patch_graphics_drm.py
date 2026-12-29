@@ -14,7 +14,10 @@ This patch:
   * skips the "zpos" atomic write when plane_prop_takes() rejects it;
   * defaults number_of_lms to 1 when the connector has no "mode_properties"
     and enforces the resulting plane count/range bounds;
-  * logs the selected number_of_lms and first plane_id.
+  * logs the selected number_of_lms and first plane_id;
+  * skips update_plane_fb() while the pipeline is blanked, because
+    teardown_pipeline() cleared the plane CRTC_ID and Linux DRM atomic
+    validation rejects a plane FB update with no CRTC attached (-EINVAL).
 
 Usage:
     python3 tools/patch_graphics_drm.py <path/to/graphics_drm.cpp>
@@ -162,6 +165,27 @@ NEW_PLANE_SETUP_TAIL = (
     "  drmModeFreePlaneResources(plane_options);\n"
 )
 
+OLD_UPDATE_PLANE_FB_ANCHOR = (
+    "static void update_plane_fb() {\n"
+    "  uint32_t i, prop_id;\n"
+    "\n"
+    "  /* Set atomic req */\n"
+)
+
+NEW_UPDATE_PLANE_FB_GUARD = (
+    "static void update_plane_fb() {\n"
+    "  uint32_t i, prop_id;\n"
+    "\n"
+    "  /* A blanked pipeline has no CRTC attached; DRM atomic validation\n"
+    "   * rejects a plane FB update with \"FB set but no CRTC\" (-EINVAL).\n"
+    "   * The next unblank restores the pipeline via setup_pipeline().\n"
+    "   */\n"
+    "  if (current_blank_state)\n"
+    "    return;\n"
+    "\n"
+    "  /* Set atomic req */\n"
+)
+
 # DRM_MODE_PROP_RANGE and DRM_MODE_PROP_IMMUTABLE are defined in
 # libdrm's <drm_mode.h>, which is included by the existing
 # #include <xf86drmMode.h> at the top of upstream graphics_drm.cpp.
@@ -228,6 +252,11 @@ PATCH_TRANSFORMS: Sequence[Tuple[str, str, str]] = (
         NEW_PLANE_SETUP_TAIL,
     ),
     (
+        "update_plane_fb blank state guard",
+        OLD_UPDATE_PLANE_FB_ANCHOR,
+        NEW_UPDATE_PLANE_FB_GUARD,
+    ),
+    (
         "atomic_populate_plane signature (helper insertion point)",
         OLD_HELPER_INSERTION_POINT,
         NEW_HELPER_BLOCK,
@@ -250,12 +279,14 @@ REQUIRED_PRESENT: Sequence[Tuple[str, str]] = (
     ("lm_range_guard", "if (number_of_lms < 1 || number_of_lms > NUM_PLANES)"),
     ("plane_count_guard", "if (plane_options->count_planes < number_of_lms)"),
     ("plane_diag_printf", "using number_of_lms="),
+    ("flip_blank_guard", "if (current_blank_state)"),
 )
 
 REQUIRED_ABSENT: Sequence[Tuple[str, str]] = (
     ("unconditional_old_zpos_call", OLD_ZPOS_CALL),
     ("old_initial_plane_count_check", OLD_INITIAL_PLANE_CHECK),
     ("old_connector_block", OLD_CONNECTOR_BLOCK),
+    ("old_update_plane_fb_anchor", OLD_UPDATE_PLANE_FB_ANCHOR),
 )
 
 # Markers used to detect a partially patched/drifted file before attempting
@@ -267,6 +298,7 @@ PARTIAL_PATCH_MARKERS: Sequence[Tuple[str, str]] = (
     ("number_of_lms = 1", "number_of_lms = 1"),
     ("Skipping zpos=", "Skipping zpos="),
     ("using number_of_lms=", "using number_of_lms="),
+    ("flip blank guard", "if (current_blank_state)"),
 )
 
 
@@ -292,6 +324,12 @@ def check_invariants(text: str) -> Tuple[bool, List[str]]:
         failures.append(
             "expected exactly 1 plane_prop_takes definition, found %d"
             % helper_defs
+        )
+    flip_guards = text.count("if (current_blank_state)")
+    if flip_guards != 1:
+        failures.append(
+            "expected exactly 1 update_plane_fb blank guard, found %d"
+            % flip_guards
         )
     for name, needle in REQUIRED_ABSENT:
         if needle in text:

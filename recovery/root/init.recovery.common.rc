@@ -14,7 +14,7 @@ service create_splloader_dual_slot_byname_path /system/bin/create_splloader_dual
     group root system
     disabled
     oneshot
-    seclabel u:r:create_spl_link_recovery:s0
+    seclabel u:r:recovery:s0
 
 # Run-8 persistent diagnostics.  The script locates misc and streams bounded
 # snapshots into seven 128 KiB slots at 0x20000..0xE0000 (boot, heartbeat
@@ -108,6 +108,18 @@ on post-fs-data
     chmod 0771 /data
     # We restorecon /data in case the userdata partition has been reset.
     restorecon /data
+    # Run-11: relabel only the exact runtime dependency paths used by the
+    # enforcing Trusty/gatekeeper/keymint/tee processes.  Do not recurse over
+    # /system/bin, /system/bin/hw or /vendor/bin/hw: recovery-domain services
+    # (recovery, trusty and the AIDL boot controllers) execute rootfs files.
+    restorecon /system/bin/linker64
+    restorecon_recursive /system/lib64
+    restorecon_recursive /vendor/lib64
+    restorecon_recursive /linkerconfig
+    restorecon /vendor/bin/tee_rpc
+    restorecon /vendor/bin/hw/android.hardware.gatekeeper@1.0-service.trusty
+    restorecon /vendor/bin/hw/android.hardware.security.keymint@2.0-unisoc.service.trusty
+    restorecon /dev/trusty-ipc-dev0
     mkdir /data/misc 01771 system misc
     #mkdir /data/misc/bluedroid 0770 bluetooth net_bt_stack
     mkdir /data/misc/bluetooth 0770 system system

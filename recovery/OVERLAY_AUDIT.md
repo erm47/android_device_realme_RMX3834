@@ -1570,3 +1570,223 @@ were ~94 KiB normal and 118,464 B under synthetic all-caps stress, all
 below the 131,072 B hard bound with END intact. The static validator's
 one failure is the out-of-scope `tools/verify_diag_image.py` stale wording.
 Run-7/run-8 hardware behavior and the freeze root cause remain unproven.
+
+## 14. Run-11 VINTF, SELinux/init and ueventd repair
+
+Run 11 targets normal recovery boot (`adb reboot recovery`) on RMX3834
+OrangeFox so recovery reaches UI/decryption, preserving OrangeFox
+recovery/adbd/su and the hardware-confirmed DRM fix. Only
+`recovery/root/**` and this audit file are edited; there are no commits,
+pushes, downloads, flashes or device changes. All new manifests use
+meta-version `1.0`, matching built `libvintf` AOSP 12.1
+`kMetaVersion=4.0`.
+
+### 14.1 Run-10 failure evidence addressed
+
+- The run-10 live dump showed `libvintf` failing to load a vendor manifest
+  (`/vendor/etc/vintf/manifest_ums9230.xml not found`, then
+  `/vendor/etc/vintf/manifest.xml` missing) and the framework manifest
+  lookup failing for keymaster; `servicemanager` repeatedly reported
+  `Could not find 'aidl/android.system.keystore2.IKeystoreService/default'`.
+- Init service failures in run 10:
+  `vendor.tee_rpc` started then was killed;
+  `vendor.boot-default` failed with
+  `cannot execv('/system/bin/hw/android.hardware.boot-service.default_recovery') Permission denied`;
+  `vendor.sprd.boot-aidl-V1-recovery` failed;
+  `keystore2` received signal 11.
+- `ueventd` rejected two stock `vendor/etc/ueventd.rc` regions:
+  lines 43-44 `Invalid section keyword found`, and lines 200-204
+  `/sys/ lines must have 5 or 6 entries`.
+- Run 10 did not start the enforcing Trusty/gatekeeper/keymint stack with
+  the file labels and device contexts it requires, and the `recovery`
+  split contexts lacked entries for the AIDL boot/trusty services.
+
+### 14.2 New VINTF manifests
+
+- **`vendor/etc/vintf/manifest.xml`** (new, 306 B, SHA-256
+  `4785feec7eeee12d476e65808b071a88d5ed7a9751dd145142c6ba48c3a08070`):
+  main vendor device manifest, `version="1.0" type="device"`, declaring
+  AIDL `android.hardware.boot` / `IBootControl/default` and
+  `vendor.sprd.hardware.boot` / `IUniBootControl/default`. This is the
+  manifest `VintfObject::fetchDeviceHalManifest` loads directly from
+  `/vendor/etc/vintf/manifest.xml`; fragment manifests under
+  `/vendor/etc/vintf/manifest/` are still scanned.
+- **`vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml`** (new,
+  51 B, SHA-256
+  `35a68dbf7f8d08195eb3afc5cd10814de4ad81604e18aae60e14ebc87a268442`):
+  empty `version="1.0" type="device"` manifest with no `<hal>` entries,
+  overlaying the built fragment of the same name to remove the HIDL
+  major-1 conflict with the existing `android.hardware.boot@1.2.xml`
+  fragment while keeping the fragment directory complete.
+- **`system/manifest.xml`** (new, 259 B, SHA-256
+  `edc64051ccd295c0b29fadcf087b6869c8c310657e725868866a424dad679199`):
+  legacy framework manifest, `version="1.0" type="framework"`, declaring
+  AIDL `android.system.keystore2` with interface `IKeystoreService` and
+  instance `default` via `<interface>` tags. Using the legacy
+  `/system/manifest.xml` path avoids loading the stock `version="8.0"`
+  system fragment manifests under `/system/etc/vintf/`, which exceed the
+  built `libvintf` meta-version `4.0`.
+- Existing overlay fragments remain unchanged:
+  `android.hardware.gatekeeper@1.0-service.trusty.xml` (HIDL
+  `IGatekeeper/default`),
+  `android.hardware.security.keymint@2.0-unisoc.service.trusty.xml` (AIDL
+  keymint/secureclock/sharedsecret entries), and `trusty-default.xml`
+  (AIDL `ITrustyClientProvider/default`), all `version="1.0"` and
+  `type="device"`.
+
+### 14.3 Service contexts and service registration
+
+- **`vendor_service_contexts`** (new, 115 lines, 6,897 B, SHA-256
+  `319c63e7d506fffa45115220d0f08685c37ecae72e717c842fcd9aca03452dd9`):
+  copy of the 111-line baseline with two changes:
+  - line 80 remaps
+    `vendor.sprd.hardware.trusty.ITrustyClientProvider/default` from
+    absent type `hal_trustyclientaidl_service` to existing
+    `recovery_service`;
+  - appended lines 113-115 add comment plus
+    `android.hardware.boot.IBootControl/default` and
+    `vendor.sprd.hardware.boot.IUniBootControl/default`, both mapped to
+    `recovery_service`.
+  `recovery_service` exists in the built policy and is a
+  `service_manager_type`.
+- New overlay boot service rc files preserve names, `class early_hal`,
+  `user root`, `group root` and `interface aidl` lines, changing only
+  `seclabel` to `u:r:recovery:s0`:
+  - `system/etc/init/android.hardware.boot-service.default_recovery.rc`
+    (service `vendor.boot-default`, interface
+    `android.hardware.boot.IBootControl/default`; original seclabel
+    `u:r:hal_bootctl_default:s0` expects a `hal_bootctl_default_exec`
+    entrypoint that the `/system/bin/hw/android.hardware.boot-service.default_recovery`
+    binary does not carry).
+  - `system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc`
+    (service `vendor.sprd.boot-aidl-V1-recovery`, interface
+    `vendor.sprd.hardware.boot.IUniBootControl/default`; original
+    seclabel `u:r:hal_bootctrl_aidl_default:s0` is absent from the built
+    policy).
+  - `recovery` is typepermissive in the built policy and the recovery
+    rootfs binaries retain the entrypoint that domain can execute.
+- **`vendor/etc/init/trusty-default.rc`**: added `seclabel u:r:recovery:s0`
+  to service `vendor.sprd.hardware.trusty-service`; class `hal`,
+  `user system`, `group system` and executable path unchanged. This
+  matches the other recovery-ramdisk vendor services and avoids relying
+  on an unlabeled rootfs default transition.
+
+### 14.4 SELinux file contexts and targeted restorecon
+
+- **`vendor_file_contexts`** (new, 100 lines, 12,079 B, SHA-256
+  `008dc227b8df8b8a7748b87982460ea377c90c96619704aaed491a0f26ad1ce2`):
+  first 96 lines are byte-identical to the baseline built
+  `vendor_file_contexts` (`cmp` OK), with four entries appended at lines
+  97-100:
+  - `/(vendor|system/vendor)/bin/tee_rpc` -> `u:object_r:tee_exec:s0`
+  - `/(vendor|system/vendor)/bin/hw/android\.hardware\.gatekeeper@1\.0-service\.trusty`
+    -> `u:object_r:hal_gatekeeper_default_exec:s0`
+  - `/(vendor|system/vendor)/bin/hw/android\.hardware\.security\.keymint@2\.0-unisoc\.service\.trusty`
+    -> `u:object_r:hal_keymint_default_exec:s0`
+  - `/dev/trusty-ipc-dev0` -> `u:object_r:tee_device:s0`
+  Baseline lines 32/70 match only old non-`.trusty` gatekeeper/keymint
+  names, and no baseline `/dev` entry existed; these explicit entries win
+  over generic rules. `tee_rpc.rc` remains unchanged with
+  `seclabel u:r:tee:s0`. Gatekeeper and keymint rc files remain without
+  `seclabel`, relying on built `init -> exec_type -> domain` type
+  transitions and execute allows plus these file labels.
+- **`init.recovery.common.rc`**: line 17 changes invalid
+  `u:r:create_spl_link_recovery:s0` to `u:r:recovery:s0` for
+  `create_splloader_dual_slot_byname_path`. Lines 111-122 add a comment
+  and targeted `restorecon` block in `on post-fs-data` right after
+  `restorecon /data`:
+  - `restorecon /system/bin/linker64`
+  - `restorecon_recursive /system/lib64`
+  - `restorecon_recursive /vendor/lib64`
+  - `restorecon_recursive /linkerconfig`
+  - `restorecon /vendor/bin/tee_rpc`
+  - `restorecon /vendor/bin/hw/android.hardware.gatekeeper@1.0-service.trusty`
+  - `restorecon /vendor/bin/hw/android.hardware.security.keymint@2.0-unisoc.service.trusty`
+  - `restorecon /dev/trusty-ipc-dev0`
+  This covers the dynamic linker, shared libraries, linkerconfig and IPC
+  node needed by enforcing `tee_rpc`/gatekeeper/keymint while avoiding
+  recursive relabeling of `/system/bin`, `/system/bin/hw` or
+  `/vendor/bin/hw`. Files executed by `u:r:recovery:s0` services
+  (`/system/bin/recovery`, `/system/bin/hw/*`,
+  `/vendor/bin/hw/vendor.sprd.hardware.trusty-service` and the AIDL boot
+  binaries) remain labeled `rootfs`; `/vendor/etc/selinux/vendor_file_contexts`
+  is absent from the built root, so root `/plat_file_contexts` +
+  `/vendor_file_contexts` are the active file context sources.
+
+### 14.5 `vendor/etc/ueventd.rc` parse fixes
+
+Baseline file was 15,960 B; updated file is 16,104 B (266 lines, SHA-256
+`94d23b3a6dfe486a1b4943245f080f221fabbf2136422f9dc856c0d694e192a3`).
+Only lines 43-44 and 200-204 differ from stock:
+
+- Lines 43-44: prefixed both invalid `Operator_Bin` paths with `#`
+  (`#/vendor/odm/etc/ncfg_def/Operator_Bin/*`,
+  `#/odm/etc/ncfg_def/Operator_Bin/*`). The built `ueventd` parser only
+  accepts `/dev/` and `/sys/` sections and imports, so these lines
+  produced `Invalid section keyword found`; the stock gopartner
+  `vendor/etc/ueventd.rc` also comments both lines (lines 30-31).
+- Lines 200-204: rewrote the five `/sys/class/modem` entries from
+  4-field path-only lines into 5-token parent/attribute form required by
+  the built parser:
+  - `/sys/class/modem/debug-log channel 0664 system system`
+  - `/sys/class/modem/serdes0 channel 0664 system system`
+  - `/sys/class/modem/serdes1 channel 0664 system system`
+  - `/sys/class/modem/serdes0 freq 0664 system system`
+  - `/sys/class/modem/serdes1 freq 0664 system system`
+  Mode `0664`, owner `system` and group `system` are preserved exactly
+  from the stock 4-field lines; stock gopartner `vendor/etc/ueventd.rc`
+  comments the same five lines (lines 167-171), confirming these
+  modem sysfs attributes are optional/unsupported there, but we keep
+  their intended permissions in valid syntax. All other 261 lines,
+  including `/dev/trusty-ipc-dev0` at lines 99 and 106, are unchanged.
+
+This intentionally supersedes section 4.7's earlier statement that
+`vendor/etc/ueventd.rc` was a byte-identical stock copy; the earlier
+hash table remains the historical stock baseline.
+
+### 14.6 Run-11 changed/new file inventory
+
+| Path under `recovery/root/` | Change | Bytes / lines | SHA-256 |
+| --- | --- | --- | --- |
+| `vendor/etc/vintf/manifest.xml` | new | 306 B | `4785feec7eeee12d476e65808b071a88d5ed7a9751dd145142c6ba48c3a08070` |
+| `vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml` | new | 51 B | `35a68dbf7f8d08195eb3afc5cd10814de4ad81604e18aae60e14ebc87a268442` |
+| `system/manifest.xml` | new | 259 B | `edc64051ccd295c0b29fadcf087b6869c8c310657e725868866a424dad679199` |
+| `vendor_file_contexts` | new | 100 lines / 12,079 B | `008dc227b8df8b8a7748b87982460ea377c90c96619704aaed491a0f26ad1ce2` |
+| `vendor_service_contexts` | new | 115 lines / 6,897 B | `319c63e7d506fffa45115220d0f08685c37ecae72e717c842fcd9aca03452dd9` |
+| `system/etc/init/android.hardware.boot-service.default_recovery.rc` | new | 231 B | `642f5f375a51d058390f33365fb1260bb2cd2e93c0064b082fd91824e02c2b31` |
+| `system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc` | new | 256 B | `b8f0aa58118335fe291ad6f88cbdc54d14a6976cdfa942b8ced1077f2e5b584b` |
+| `vendor/etc/init/trusty-default.rc` | modified | 171 B | `c548aee15460d2d71a3889ddd786cd713d507aae1ed8a0b4eabd0824507e3756` |
+| `init.recovery.common.rc` | modified | 175 lines / 6,992 B | `5c1c540eef966f1d92225a1c9693db4a1959d732f62c4b2eae1696dde0b78875` |
+| `vendor/etc/ueventd.rc` | modified | 266 lines / 16,104 B | `94d23b3a6dfe486a1b4943245f080f221fabbf2136422f9dc856c0d694e192a3` |
+
+### 14.7 Run-11 verification performed
+
+- All six overlay XML files parse with Python `ElementTree`; manifest
+  versions (`1.0`), types (`device`/`framework`) and HAL fqnames were
+  verified.
+- All overlay rc files inspected; `ueventd.rc` token check passed for
+  every active `/dev/`, `/sys/` and non-`/dev`/`/sys` line (five/six
+  tokens for `/sys/` entries; no malformed active lines remain).
+- All 44 files under `recovery/root/` pass
+  `prepare_recovery.overlay_is_protected` as allowed (no protected path
+  is overlaid).
+- Static validator (historical `.github/scripts/validate_static.py`
+  extracted from commit `5c05eeb~1`, because the current tree removed
+  `.github`):
+  `PYTHONDONTWRITEBYTECODE=1 python3 /tmp/rmx3834/validate_static.py --root .`
+  -> `66 passed, 3 failed, 1 warning`. All overlay/XML/init-rc sanity
+  checks passed; the only three failures are the expected missing
+  out-of-scope `.github/workflows/validate.yml`,
+  `.github/workflows/build-orangefox.yml` and
+  `.github/scripts/validate_static.py` required-file checks.
+- Ramdisk tests:
+  `PYTHONDONTWRITEBYTECODE=1 python3 tests/test_ramdisk_tools.py`
+  -> `Ran 19 tests in 4.4s` / `OK (skipped=2)`.
+
+### 14.8 Open limitations
+
+No build, flashing or device test was performed. Run-11 hardware behavior
+(UI/decryption reachability, enforcing Trusty/gatekeeper/keymint startup,
+VINTF matching and the DRM fix preservation) remains unverified on the
+device; the three static-validator failures are solely the intentionally
+removed `.github` files and outside owned scope.

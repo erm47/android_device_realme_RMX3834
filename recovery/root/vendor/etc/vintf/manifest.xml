@@ -1,0 +1,10 @@
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.boot</name>
+        <fqname>IBootControl/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.sprd.hardware.boot</name>
+        <fqname>IUniBootControl/default</fqname>
+    </hal>
+</manifest>

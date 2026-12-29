@@ -1,0 +1,3060 @@
+#!/usr/bin/env python3
+"""Static validation for the RMX3834 OrangeFox device tree.
+
+This script is deliberately stdlib-only and works with Python 3.8+ so it can
+run in the lightweight GitLab CI validate job without installing packages.
+It checks repository structure, prebuilt integrity, locked BoardConfig values,
+stale/unsafe reference leftovers, recovery fstab/flags, XML/JSON parsing and
+basic init .rc sanity.
+
+It does NOT build Android or test the recovery on a device.  Where the stock
+ramdisk export shows up in an import, that import is treated as known stock
+content rather than a missing overlay file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
+
+# ---------------------------------------------------------------------------
+# Expected device tree data
+
+PREBUILTS: Tuple[Tuple[str, int, str], ...] = (
+    (
+        "prebuilt/kernel",
+        49789440,
+        "4b5ada58b94859957b53ef27f26954aca4fd3d2d4f27127ee7a9d69778685382",
+    ),
+    (
+        "prebuilt/dtb/ums9230_hulk.dtb",
+        134558,
+        "44903d3728064d3953a8c41e1ad93202b28ad61896a5270b5fb1bbf6a28268bb",
+    ),
+    (
+        "prebuilt/dtbo.img",
+        2397623,
+        "890089e188e141477e9e2b077b70c8428ef9ee97b6447d2722f477c5f10ff0cb",
+    ),
+    (
+        "prebuilt/vendor_ramdisk00.lz4",
+        36105869,
+        "2f87cd4f82742386470f790d9f2b9a4d74c2b7221ad421d5286be9e9af58053c",
+    ),
+)
+
+REQUIRED_FILES: Tuple[str, ...] = (
+    "AndroidProducts.mk",
+    "Android.mk",
+    "BoardConfig.mk",
+    "device.mk",
+    "twrp_RMX3834.mk",
+    "fox_RMX3834.mk",
+    "vendorsetup.sh",
+    "system.prop",
+    "prebuilt/kernel",
+    "prebuilt/dtb/ums9230_hulk.dtb",
+    "prebuilt/dtbo.img",
+    "prebuilt/vendor_ramdisk00.lz4",
+    "tools/lz4_legacy.py",
+    "tools/extract_ramdisk.py",
+    "tools/prepare_recovery.py",
+    "tools/prepare_recovery.sh",
+    "recovery/root/system/etc/recovery.fstab",
+    "recovery/root/system/etc/twrp.flags",
+    ".gitlab-ci.yml",
+    "ci/validate_static.py",
+    "ci/build_orangefox.sh",
+    "README.md",
+)
+
+# The tree is expected to carry these too, but a guarded CI workflow tolerates
+# their absence.  Report them as warnings instead of hard errors.
+EXPECTED_OPTIONAL_FILES: Tuple[str, ...] = (
+    "Android.bp",
+    "issue_atomic/graphics_drm.cpp",
+    "proprietary-files.txt",
+)
+
+# Stock logical partitions in the recovery ramdisk's stock AOSP fstab (and
+# therefore in the overlay fstab/twrp.flags).  Stock metadata has all seven.
+LOGICAL_PARTITIONS: Tuple[str, ...] = (
+    "system",
+    "system_ext",
+    "vendor",
+    "odm",
+    "product",
+    "vendor_dlkm",
+    "system_dlkm",
+)
+
+# AOSP 12.1 build/make/core/config.mk valid_super_partition_list.  system_dlkm
+# is a stock partition, but AOSP 12.1 hard-errors if it is listed in
+# BOARD_<GROUP>_PARTITION_LIST; it is intentionally excluded from the fox_12.1
+# dynamic-partition group list.  Future AOSP 15/crDroid work can include it.
+AOSP121_VALID_SUPER_PARTITION_LIST: Set[str] = {
+    "system",
+    "vendor",
+    "product",
+    "system_ext",
+    "odm",
+    "vendor_dlkm",
+    "odm_dlkm",
+}
+
+# The six stock logical partitions that fox_12.1's super group must cover.
+# odm_dlkm is accepted as an optional AOSP 12.1-valid token; system_dlkm is not.
+FOX121_REQUIRED_GROUP_PARTITIONS: Tuple[str, ...] = (
+    "system",
+    "system_ext",
+    "vendor",
+    "odm",
+    "product",
+    "vendor_dlkm",
+)
+
+# Imports that exist in the stock RMX3834 recovery ramdisk (or in the stock
+# ueventd.rc, whose vendor/odm imports are intentionally not present in the
+# ramdisk).  Overlay imports additionally resolve against recovery/root.
+KNOWN_STOCK_IMPORTS: Set[str] = {
+    "/init.recovery.common.rc",
+    "/system/etc/ueventd.rc",
+    "/system/etc/init/hw/init.rc",
+    "/system/etc/init/android.hardware.boot-service.default_recovery.rc",
+    "/system/etc/init/servicemanager.recovery.rc",
+    "/system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc",
+    "/vendor/etc/ueventd.rc",
+    "/odm/etc/ueventd.rc",
+    # Stock top-level board ueventd files.
+    "/ueventd.uis7863_6h10_go.rc",
+    "/ueventd.uis7863_6h10.rc",
+    "/ueventd.uis7865_6h10_go.rc",
+    "/ueventd.uis7865_6h10.rc",
+    "/ueventd.ums9230_14c10_go.rc",
+    "/ueventd.ums9230_1h10_go.rc",
+    "/ueventd.ums9230_1h10.rc",
+    "/ueventd.ums9230_4h10_go.rc",
+    "/ueventd.ums9230_4h10.rc",
+    "/ueventd.ums9230_6h10_go.rc",
+    "/ueventd.ums9230_6h10.rc",
+    "/ueventd.ums9230_dhaka_go.rc",
+    "/ueventd.ums9230_dhaka.rc",
+    "/ueventd.ums9230_hulk.rc",
+    "/ueventd.ums9230_hulkU.rc",
+    "/ueventd.ums9230_latte.rc",
+}
+
+# Banned/stale tokens.  These are only searched in build and overlay files
+# after comments have been stripped; README/HANDOFF/docs are intentionally not
+# scanned so explanations of old reference values remain allowed.
+BANNED_PATTERNS: Tuple[Tuple[str, re.Pattern, str], ...] = (
+    (
+        "9126805504",
+        re.compile(r"9126805504"),
+        "stale super size 9126805504 (stock RMX3834 super is 8388608000)",
+    ),
+    (
+        "9126611200",
+        re.compile(r"9126611200"),
+        "stale dynamic-partition group size 9126611200",
+    ),
+    (
+        "BOARD_PAGE_SIZE",
+        re.compile(r"\bBOARD_PAGE_SIZE\b"),
+        "stale BOARD_PAGE_SIZE (AOSP uses BOARD_KERNEL_PAGESIZE)",
+    ),
+    (
+        "dtbo_idx=15",
+        re.compile(r"(?i)\bdtbo_idx\s*=\s*15\b"),
+        "stale dtbo_idx=15 (locked bootconfig uses dtbo_idx=0)",
+    ),
+    (
+        "04E8",
+        re.compile(r"(?i)04e8"),
+        "stale Samsung-style 04E8 USB ID",
+    ),
+    (
+        "OF_DEFAULT_*",
+        re.compile(r"\bOF_DEFAULT_[A-Za-z0-9_]*"),
+        "unverified OF_DEFAULT_* OrangeFox variable",
+    ),
+)
+
+MAKE_ASSIGN_RE = re.compile(
+    r"^\s*(?:(?:export|override|private)\s+)*"
+    r"([A-Za-z0-9_.-]+)\s*(:::=|::=|:=|\+=|\?=|=)\s*(.*)$"
+)
+SERVICE_RE = re.compile(r"^\s*service\s+(\S+)(?:\s+(.*))?$")
+IMPORT_RE = re.compile(r"^\s*import\s+(.*)$")
+SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]*$")
+
+
+class Report:
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failures: List[str] = []
+        self.warnings: List[str] = []
+
+    def ok(self, message: str) -> None:
+        self.passed += 1
+        print("[PASS] %s" % message)
+
+    def fail(self, message: str) -> None:
+        self.failures.append(message)
+        print("[FAIL] %s" % message)
+
+    def warn(self, message: str) -> None:
+        self.warnings.append(message)
+        print("[WARN] %s" % message)
+
+    def info(self, message: str) -> None:
+        print("[INFO] %s" % message)
+
+    def check(self, condition: bool, ok_message: str, fail_message: str) -> bool:
+        if condition:
+            self.ok(ok_message)
+            return True
+        self.fail(fail_message)
+        return False
+
+
+class VarAssignment:
+    def __init__(self, name: str, op: str, value: str, rel: str, line: int) -> None:
+        self.name = name
+        self.op = op
+        self.value = value
+        self.rel = rel
+        self.line = line
+
+    def where(self) -> str:
+        return "%s:%d" % (self.rel, self.line)
+
+    def clean_value(self) -> str:
+        return clean_value(self.value)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_text_safe(path: Path) -> Optional[str]:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in data[:8192]:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace")
+
+
+def clean_value(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value
+
+
+def parse_int_value(value: str) -> Optional[int]:
+    text = clean_value(value).replace("_", "")
+    if not text or "$" in text:
+        return None
+    try:
+        return int(text, 0)
+    except ValueError:
+        try:
+            return int(text, 10)
+        except ValueError:
+            return None
+
+
+def strip_line_comment(line: str, make_style: bool) -> str:
+    """Remove a comment from one line while respecting quotes for shell/rc."""
+    if make_style:
+        # Make comments start at an unescaped '#' anywhere on the line.
+        out: List[str] = []
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if ch == "\\" and i + 1 < len(line) and line[i + 1] == "#":
+                out.append("#")
+                i += 2
+                continue
+            if ch == "#":
+                break
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    out = []
+    quote: Optional[str] = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+                out.append(ch)
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                break
+            else:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def scan_lines(path: Path, make_style: bool) -> Iterator[Tuple[int, str]]:
+    text = read_text_safe(path)
+    if text is None:
+        return
+    for number, raw in enumerate(text.splitlines(), 1):
+        yield number, strip_line_comment(raw, make_style)
+
+
+def make_logical_lines(text: str) -> Iterator[Tuple[int, str]]:
+    """Yield (starting line number, comment-stripped logical make line)."""
+    buffer = ""
+    start_line = 0
+    for number, raw in enumerate(text.splitlines(), 1):
+        stripped = strip_line_comment(raw, True).rstrip()
+        if not buffer:
+            start_line = number
+        if stripped.endswith("\\"):
+            buffer += stripped[:-1] + " "
+            continue
+        buffer += stripped
+        if buffer.strip():
+            yield start_line, buffer
+        buffer = ""
+    if buffer.strip():
+        yield start_line, buffer
+
+
+def parse_make_files(root: Path) -> Tuple[Dict[str, List[VarAssignment]], List[str]]:
+    assignments: Dict[str, List[VarAssignment]] = {}
+    files: List[str] = []
+    make_files = sorted(root.glob("*.mk"))
+    for path in make_files:
+        text = read_text_safe(path)
+        if text is None:
+            continue
+        rel = path.name
+        files.append(rel)
+        for line_no, line in make_logical_lines(text):
+            match = MAKE_ASSIGN_RE.match(line)
+            if not match:
+                continue
+            name, op, value = match.group(1), match.group(2), match.group(3).strip()
+            assignments.setdefault(name, []).append(
+                VarAssignment(name, op, value, rel, line_no)
+            )
+    return assignments, files
+
+
+def values_of(
+    assignments: Dict[str, List[VarAssignment]], name: str
+) -> List[VarAssignment]:
+    return assignments.get(name, [])
+
+
+def describe_values(entries: Sequence[VarAssignment]) -> str:
+    if not entries:
+        return "<unset>"
+    return ", ".join(
+        "%s=%r (%s)" % (entry.name, entry.clean_value(), entry.where())
+        for entry in entries
+    )
+
+
+def check_expected_literal(
+    report: Report,
+    assignments: Dict[str, List[VarAssignment]],
+    name: str,
+    expected: str,
+    description: str,
+    *,
+    require_all_literals: bool = True,
+) -> None:
+    entries = values_of(assignments, name)
+    if not entries:
+        report.fail("%s: %s is not set in root makefiles" % (description, name))
+        return
+    literals = [e for e in entries if "$" not in e.clean_value()]
+    if not literals:
+        report.fail(
+            "%s: %s has no literal assignment (%s)"
+            % (description, name, describe_values(entries))
+        )
+        return
+    matches = [e for e in literals if e.clean_value() == expected]
+    mismatches = [e for e in literals if e.clean_value() != expected]
+    if mismatches and require_all_literals:
+        report.fail(
+            "%s: %s expected %r, found %s"
+            % (description, name, expected, describe_values(entries))
+        )
+    elif not matches:
+        report.fail(
+            "%s: %s expected %r, found %s"
+            % (description, name, expected, describe_values(entries))
+        )
+    else:
+        report.ok("%s: %s := %s" % (description, name, expected))
+
+
+def check_numeric_var(
+    report: Report,
+    assignments: Dict[str, List[VarAssignment]],
+    name: str,
+    expected: Optional[int],
+    description: str,
+    *,
+    require: bool = True,
+    max_value: Optional[int] = None,
+) -> None:
+    entries = values_of(assignments, name)
+    if not entries:
+        if require:
+            report.fail("%s: %s is not set in root makefiles" % (description, name))
+        return
+    parsed: List[Tuple[VarAssignment, Optional[int]]] = [
+        (entry, parse_int_value(entry.value)) for entry in entries
+    ]
+    unresolved = [entry for entry, value in parsed if value is None]
+    if unresolved and all(value is None for _, value in parsed):
+        report.fail(
+            "%s: %s has no numeric literal (%s)"
+            % (description, name, describe_values(entries))
+        )
+        return
+    bad: List[str] = []
+    good = False
+    for entry, value in parsed:
+        if value is None:
+            continue
+        if max_value is not None and value > max_value:
+            bad.append("%d > %d" % (value, max_value))
+            continue
+        if expected is not None and value != expected:
+            bad.append(str(value))
+            continue
+        good = True
+    if bad:
+        report.fail(
+            "%s: %s has unexpected value(s) %s (expected %s)"
+            % (
+                description,
+                name,
+                ", ".join(bad),
+                "<= %d" % max_value if expected is None and max_value else str(expected),
+            )
+        )
+    elif not good:
+        report.fail(
+            "%s: %s missing expected numeric value (%s)"
+            % (description, name, describe_values(entries))
+        )
+    else:
+        report.ok("%s: %s matches locked value" % (description, name))
+
+
+# ---------------------------------------------------------------------------
+# Checks
+
+
+def check_required_files(root: Path, report: Report) -> None:
+    missing = [rel for rel in REQUIRED_FILES if not (root / rel).is_file()]
+    if missing:
+        report.fail(
+            "required file(s) missing: %s (%d of %d)"
+            % (", ".join(missing), len(missing), len(REQUIRED_FILES))
+        )
+    else:
+        report.ok("all %d required files exist" % len(REQUIRED_FILES))
+
+    for rel in EXPECTED_OPTIONAL_FILES:
+        if (root / rel).is_file():
+            report.ok("expected optional file present: %s" % rel)
+        else:
+            report.warn("expected optional file absent: %s" % rel)
+
+    tests = sorted((root / "tests").glob("test*.py"))
+    if tests:
+        report.ok(
+            "test suite files found: %s" % ", ".join(p.name for p in tests)
+        )
+    else:
+        report.fail("no tests/test*.py files found")
+
+    if (root / "recovery" / "root").is_dir():
+        rc_files = sorted(
+            p for p in (root / "recovery" / "root").rglob("*.rc") if p.is_file()
+        )
+        if rc_files:
+            report.ok(
+                "%d overlay init .rc file(s) present" % len(rc_files)
+            )
+        else:
+            report.warn("no .rc files under recovery/root (stock merge still supplies stock rc files)")
+    else:
+        report.fail("recovery/root directory is missing")
+
+
+def check_gitlab_ci_config(root: Path, report: Report) -> None:
+    """Validate .gitlab-ci.yml wiring and manual-build safety defaults."""
+    ci_path = root / ".gitlab-ci.yml"
+    text = read_text_safe(ci_path)
+    if text is None:
+        report.fail(".gitlab-ci.yml is missing or unreadable")
+        return
+    active = "\n".join(
+        strip_line_comment(raw, False) for raw in text.splitlines()
+    )
+    if "ci/validate_static.py" in active:
+        report.ok(".gitlab-ci.yml runs ci/validate_static.py")
+    else:
+        report.fail(".gitlab-ci.yml must run ci/validate_static.py")
+    if "ci/build_orangefox.sh" in active:
+        report.ok(".gitlab-ci.yml invokes ci/build_orangefox.sh for the manual build")
+    else:
+        report.fail(".gitlab-ci.yml must invoke ci/build_orangefox.sh")
+    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?11["\']?\s*$', text):
+        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "11"')
+    else:
+        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "11"')
+    if re.search(r"(?m)^\s*when:\s*manual\s*$", active):
+        report.ok(".gitlab-ci.yml keeps the OrangeFox build job manual-only")
+    else:
+        report.fail(
+            ".gitlab-ci.yml must keep the OrangeFox build job manual-only "
+            "(when: manual)"
+        )
+    if re.search(r"(?m)^\s*allow_failure:\s*true\s*$", active):
+        report.ok(".gitlab-ci.yml marks the manual build job allow_failure: true")
+    else:
+        report.fail(
+            ".gitlab-ci.yml must mark the manual build job allow_failure: true"
+        )
+    if (
+        re.search(r"(?m)^\s*expire_in:\s*14\s+days\s*$", active)
+        and re.search(r"(?m)^\s*-\s*artifacts/?\s*$", active)
+    ):
+        report.ok(".gitlab-ci.yml publishes artifacts/ with 14-day retention")
+    else:
+        report.fail(".gitlab-ci.yml must publish artifacts/ with expire_in: 14 days")
+    if re.search(r"\$\{\{|\bgithub\.|\bactions/", active):
+        report.fail(".gitlab-ci.yml contains GitHub Actions-only syntax")
+    else:
+        report.ok(".gitlab-ci.yml contains no GitHub Actions-only syntax")
+
+
+def check_prebuilts(root: Path, report: Report) -> None:
+    for rel, expected_size, expected_sha in PREBUILTS:
+        path = root / rel
+        if not path.is_file():
+            report.fail("prebuilt missing: %s" % rel)
+            continue
+        size = path.stat().st_size
+        if size != expected_size:
+            report.fail(
+                "prebuilt %s size %d != expected %d" % (rel, size, expected_size)
+            )
+            continue
+        digest = sha256_file(path)
+        if digest != expected_sha:
+            report.fail(
+                "prebuilt %s SHA256 %s != expected %s"
+                % (rel, digest, expected_sha)
+            )
+            continue
+        report.ok(
+            "prebuilt %s size=%d sha256=%s" % (rel, size, digest)
+        )
+
+    dtb_dir = root / "prebuilt" / "dtb"
+    if dtb_dir.is_dir():
+        dtbs = sorted(p.name for p in dtb_dir.glob("*.dtb") if p.is_file())
+        if dtbs == ["ums9230_hulk.dtb"]:
+            report.ok("prebuilt/dtb contains only ums9230_hulk.dtb")
+        else:
+            report.fail(
+                "prebuilt/dtb .dtb set is %r, expected ['ums9230_hulk.dtb']"
+                % (dtbs,)
+            )
+
+
+def check_build_config(
+    root: Path, assignments: Dict[str, List[VarAssignment]], report: Report
+) -> None:
+    # Product identity / OrangeFox derivation.
+    product_entries = values_of(assignments, "PRODUCT_NAME")
+    if not product_entries:
+        report.fail("PRODUCT_NAME is not set in root makefiles")
+    else:
+        bad = [
+            e
+            for e in product_entries
+            if e.clean_value() != "twrp_RMX3834"
+        ]
+        if bad:
+            report.fail(
+                "PRODUCT_NAME must be twrp_RMX3834; found %s"
+                % describe_values(product_entries)
+            )
+        else:
+            report.ok("PRODUCT_NAME := twrp_RMX3834")
+
+    device_entries = values_of(assignments, "PRODUCT_DEVICE")
+    if not device_entries:
+        report.fail("PRODUCT_DEVICE is not set in root makefiles")
+    else:
+        if all(e.clean_value() == "RMX3834" for e in device_entries):
+            report.ok("PRODUCT_DEVICE := RMX3834")
+        else:
+            report.fail(
+                "PRODUCT_DEVICE must be RMX3834; found %s"
+                % describe_values(device_entries)
+            )
+
+    products = read_text_safe(root / "AndroidProducts.mk") or ""
+    if "twrp_RMX3834.mk" in products:
+        report.ok("AndroidProducts.mk references twrp_RMX3834.mk")
+    else:
+        report.fail("AndroidProducts.mk does not reference twrp_RMX3834.mk")
+    if re.search(r"COMMON_LUNCH_CHOICES\s*[:+?]?=", products):
+        if "twrp_RMX3834-eng" in products:
+            report.ok("AndroidProducts.mk exposes twrp_RMX3834-eng lunch choice")
+        else:
+            report.fail(
+                "AndroidProducts.mk defines COMMON_LUNCH_CHOICES without twrp_RMX3834-eng"
+            )
+    else:
+        report.warn(
+            "COMMON_LUNCH_CHOICES not set in AndroidProducts.mk; verify lunch twrp_RMX3834-eng resolves"
+        )
+
+    vendorsetup = read_text_safe(root / "vendorsetup.sh") or ""
+    vendor_code_lines = [
+        line
+        for _, line in scan_lines(root / "vendorsetup.sh", make_style=False)
+    ]
+    # scan_lines yields nothing when the file is missing; vendorsetup already
+    # checked by required files.  Rebuild text from stripped lines for checks.
+    vendor_code = "\n".join(vendor_code_lines)
+    export_pattern = re.compile(
+        r"(?:^|[;\n])\s*export\s+FOX_VENDOR_BOOT_RECOVERY=(?:\"1\"|'1'|1)(?:\s|;|$)"
+    )
+    assign_export_pattern = re.compile(
+        r"FOX_VENDOR_BOOT_RECOVERY=(?:\"1\"|'1'|1)(?:\s*;\s*export\s+FOX_VENDOR_BOOT_RECOVERY)?(?:\s|$)"
+    )
+    separate_export = bool(
+        re.search(
+            r"(?m)^\s*export\s+FOX_VENDOR_BOOT_RECOVERY\s*$", vendor_code
+        )
+    )
+    exported_one = bool(export_pattern.search(vendor_code)) or (
+        bool(assign_export_pattern.search(vendor_code))
+        and (
+            re.search(r"export\s+FOX_VENDOR_BOOT_RECOVERY\b", vendor_code)
+            is not None
+        )
+    )
+    if exported_one:
+        report.ok("vendorsetup.sh exports FOX_VENDOR_BOOT_RECOVERY=1")
+    else:
+        report.fail(
+            "vendorsetup.sh must export FOX_VENDOR_BOOT_RECOVERY=1 (see file: %s)"
+            % ("present" if vendorsetup else "missing")
+        )
+    if re.search(
+        r"FOX_VENDOR_BOOT_RECOVERY=(?:\"0\"|'0'|0)(?:\s|;|$)", vendor_code
+    ):
+        report.fail("vendorsetup.sh sets FOX_VENDOR_BOOT_RECOVERY=0")
+
+    # Recovery build shape.
+    check_expected_literal(
+        report,
+        assignments,
+        "TARGET_NO_KERNEL",
+        "true",
+        "recovery-mode shape",
+        require_all_literals=False,
+    )
+    check_expected_literal(
+        report,
+        assignments,
+        "PRODUCT_BUILD_VENDOR_BOOT_IMAGE",
+        "true",
+        "recovery-mode shape",
+    )
+    check_numeric_var(
+        report,
+        assignments,
+        "BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE",
+        104857600,
+        "vendor_boot partition",
+    )
+    rec_entries = values_of(assignments, "BOARD_RECOVERYIMAGE_PARTITION_SIZE")
+    if rec_entries and any(e.clean_value() for e in rec_entries):
+        report.fail(
+            "BOARD_RECOVERYIMAGE_PARTITION_SIZE must be omitted in vendor_boot recovery mode; found %s"
+            % describe_values(rec_entries)
+        )
+    elif rec_entries:
+        report.warn(
+            "BOARD_RECOVERYIMAGE_PARTITION_SIZE is assigned empty; prefer omitting it"
+        )
+    else:
+        report.ok("BOARD_RECOVERYIMAGE_PARTITION_SIZE is omitted")
+
+    # Locked vendor_boot header v4 packaging.
+    check_expected_literal(
+        report, assignments, "BOARD_BOOT_HEADER_VERSION", "4", "header v4"
+    )
+    check_numeric_var(
+        report, assignments, "BOARD_KERNEL_PAGESIZE", 4096, "header v4"
+    )
+    commands_spec = (
+        ("BOARD_USES_GENERIC_KERNEL_IMAGE", "header v4"),
+        ("BOARD_EXCLUDE_KERNEL_FROM_RECOVERY_IMAGE", "header v4"),
+        ("BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT", "header v4"),
+        ("BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT", "header v4"),
+        ("BOARD_RAMDISK_USE_LZ4", "header v4"),
+        ("BOARD_INCLUDE_DTB_IN_BOOTIMG", "header v4"),
+    )
+    for var, desc in commands_spec:
+        check_expected_literal(report, assignments, var, "true", desc)
+
+    numeric_header_vars = (
+        ("BOARD_KERNEL_BASE", 0x00000000, "header v4 load addresses"),
+        ("BOARD_KERNEL_OFFSET", 0x00008000, "header v4 load addresses"),
+        ("BOARD_RAMDISK_OFFSET", 0x05400000, "header v4 load addresses"),
+        ("BOARD_TAGS_OFFSET", 0x00000100, "header v4 load addresses"),
+        ("BOARD_DTB_OFFSET", 0x01F00000, "header v4 load addresses"),
+    )
+    for var, expected, desc in numeric_header_vars:
+        check_numeric_var(report, assignments, var, expected, desc)
+
+    cmdline_entries = values_of(assignments, "BOARD_KERNEL_CMDLINE")
+    if not cmdline_entries:
+        report.fail(
+            "BOARD_KERNEL_CMDLINE is not set (expected "
+            "console=ttyS1,115200n8 ignore_loglevel)"
+        )
+    else:
+        normalized = [
+            " ".join(e.clean_value().split()) for e in cmdline_entries
+        ]
+        expected_tokens = {"console=ttyS1,115200n8", "ignore_loglevel"}
+        token_lists = [v.split() for v in normalized]
+        if all(
+            sorted(tokens) == sorted(expected_tokens)
+            and "loglevel=7" not in tokens
+            for tokens in token_lists
+        ):
+            report.ok(
+                "BOARD_KERNEL_CMDLINE includes locked console=ttyS1,115200n8 "
+                "and ignore_loglevel (no loglevel=7; no manual bootconfig)"
+            )
+        else:
+            report.fail(
+                "BOARD_KERNEL_CMDLINE must be exactly "
+                "'console=ttyS1,115200n8 ignore_loglevel' (run-8 diagnostic "
+                "console/pstore logging via ignore_loglevel; must not rely on "
+                "loglevel=7 and must not append bootconfig manually); found %s"
+                % describe_values(cmdline_entries)
+            )
+
+    bootconfig_entries = values_of(assignments, "BOARD_BOOTCONFIG")
+    expected_bootconfig = "androidboot.hardware=ums9230_hulk androidboot.dtbo_idx=0"
+    if not bootconfig_entries:
+        report.fail("BOARD_BOOTCONFIG is not set (expected %r)" % expected_bootconfig)
+    else:
+        normalized = [
+            " ".join(e.clean_value().split()) for e in bootconfig_entries
+        ]
+        if all(v == expected_bootconfig for v in normalized):
+            report.ok("BOARD_BOOTCONFIG := %s" % expected_bootconfig)
+        else:
+            report.fail(
+                "BOARD_BOOTCONFIG must be %r; found %s"
+                % (expected_bootconfig, describe_values(bootconfig_entries))
+            )
+
+    dtb_entries = values_of(assignments, "BOARD_PREBUILT_DTBIMAGE_DIR")
+    if not dtb_entries:
+        report.fail("BOARD_PREBUILT_DTBIMAGE_DIR is not set (expected $(DEVICE_PATH)/prebuilt/dtb)")
+    else:
+        def dtb_ok(value: str) -> bool:
+            value = clean_value(value)
+            return value.endswith("/prebuilt/dtb") or value == "prebuilt/dtb"
+
+        if all(dtb_ok(e.value) for e in dtb_entries):
+            report.ok(
+                "BOARD_PREBUILT_DTBIMAGE_DIR points at prebuilt/dtb (%s)"
+                % describe_values(dtb_entries)
+            )
+        else:
+            report.fail(
+                "BOARD_PREBUILT_DTBIMAGE_DIR must point to $(DEVICE_PATH)/prebuilt/dtb; found %s"
+                % describe_values(dtb_entries)
+            )
+
+    # Manual mkbootimg flags that duplicate AOSP-provided args.
+    mk_args_entries = values_of(assignments, "BOARD_MKBOOTIMG_ARGS")
+    bad_flags: List[str] = []
+    for entry in mk_args_entries:
+        value = entry.value
+        for flag in ("--dtb", "--vendor_cmdline", "--pagesize"):
+            if re.search(
+                r"(?<![A-Za-z0-9_-])" + re.escape(flag) + r"(?==|\s|$)",
+                value,
+            ):
+                bad_flags.append("%s in %s" % (flag, entry.where()))
+    if bad_flags:
+        report.fail(
+            "BOARD_MKBOOTIMG_ARGS must not pass manual --dtb/--vendor_cmdline/--pagesize: %s"
+            % "; ".join(bad_flags)
+        )
+    else:
+        report.ok(
+            "BOARD_MKBOOTIMG_ARGS has no manual --dtb/--vendor_cmdline/--pagesize"
+        )
+
+    # Extra reference-only knobs: warn (the explicit role checks above already
+    # enforce the locked BoardConfig values).
+    for unverified in ("BOARD_VENDOR_CMDLINE", "BOARD_RAMDISK_BOOTCONFIG"):
+        if values_of(assignments, unverified):
+            report.warn(
+                "%s is set; verify against the actual synced AOSP tree (not part of locked config)"
+                % unverified
+            )
+    if values_of(assignments, "TARGET_PREBUILT_DTB"):
+        report.warn(
+            "TARGET_PREBUILT_DTB is set; locked config uses BOARD_PREBUILT_DTBIMAGE_DIR"
+        )
+
+    # Super partition / dynamic group metadata.
+    check_numeric_var(
+        report, assignments, "BOARD_SUPER_PARTITION_SIZE", 8388608000, "dynamic super"
+    )
+    group_entries = values_of(assignments, "BOARD_SUPER_PARTITION_GROUPS")
+    if not group_entries:
+        report.fail("BOARD_SUPER_PARTITION_GROUPS is not set")
+    else:
+        groups: List[str] = []
+        for entry in group_entries:
+            for token in clean_value(entry.value).split():
+                if token and token not in groups:
+                    groups.append(token)
+        if not groups:
+            report.fail("BOARD_SUPER_PARTITION_GROUPS is empty")
+        else:
+            covered: Set[str] = set()
+            group_problem = False
+            if values_of(assignments, "BOARD_SUPER_PARTITION_PARTITION_LIST"):
+                report.fail(
+                    "BOARD_SUPER_PARTITION_PARTITION_LIST must not be defined; "
+                    "AOSP 12.1 computes it from BOARD_<GROUP>_PARTITION_LIST"
+                )
+                group_problem = True
+            for group in groups:
+                if "$" in group:
+                    report.fail(
+                        "BOARD_SUPER_PARTITION_GROUPS contains unresolved token %r" % group
+                    )
+                    group_problem = True
+                    continue
+                upper = re.sub(r"[^A-Za-z0-9]", "_", group).upper()
+                # AOSP 12.1 core/config.mk names (to-upper applied to group):
+                #   BOARD_<UPPER>_SIZE
+                #   BOARD_<UPPER>_PARTITION_LIST
+                list_name = "BOARD_%s_PARTITION_LIST" % upper
+                size_name = "BOARD_%s_SIZE" % upper
+                legacy_list_name = "BOARD_%s_DYNAMIC_PARTITIONS_PARTITION_LIST" % upper
+                legacy_size_name = "BOARD_%s_DYNAMIC_PARTITIONS_SIZE" % upper
+                if values_of(assignments, legacy_list_name) or values_of(
+                    assignments, legacy_size_name
+                ):
+                    report.fail(
+                        "dynamic group %r uses non-AOSP-12.1 variable name(s); "
+                        "use %s / %s instead of %s / %s"
+                        % (
+                            group,
+                            list_name,
+                            size_name,
+                            legacy_list_name,
+                            legacy_size_name,
+                        )
+                    )
+                    group_problem = True
+                list_entries = values_of(assignments, list_name)
+                if not list_entries:
+                    report.fail(
+                        "dynamic group %r has no %s" % (group, list_name)
+                    )
+                    group_problem = True
+                else:
+                    tokens: Set[str] = set()
+                    for entry in list_entries:
+                        tokens.update(clean_value(entry.value).split())
+                    if not tokens:
+                        report.fail("%s is empty" % list_name)
+                        group_problem = True
+                    invalid = sorted(
+                        tokens - AOSP121_VALID_SUPER_PARTITION_LIST
+                    )
+                    if invalid:
+                        if "system_dlkm" in invalid:
+                            report.fail(
+                                "%s must not list system_dlkm on fox_12.1: "
+                                "AOSP 12.1 valid_super_partition_list is %s "
+                                "and config.mk hard-errors on system_dlkm "
+                                "(documented exclusion; future AOSP 15 may include it)"
+                                % (
+                                    list_name,
+                                    " ".join(sorted(AOSP121_VALID_SUPER_PARTITION_LIST)),
+                                )
+                            )
+                        other_invalid = [
+                            token for token in invalid if token != "system_dlkm"
+                        ]
+                        if other_invalid:
+                            report.fail(
+                                "%s contains partition(s) invalid on AOSP 12.1: %s "
+                                "(valid: %s)"
+                                % (
+                                    list_name,
+                                    ", ".join(other_invalid),
+                                    " ".join(sorted(AOSP121_VALID_SUPER_PARTITION_LIST)),
+                                )
+                            )
+                        group_problem = True
+                    covered.update(
+                        tokens.intersection(FOX121_REQUIRED_GROUP_PARTITIONS)
+                    )
+                    if "odm_dlkm" in tokens:
+                        report.info(
+                            "%s includes optional AOSP 12.1 token odm_dlkm "
+                            "(not in stock RMX3834 logical partition list)"
+                            % list_name
+                        )
+                size_entries = values_of(assignments, size_name)
+                if not size_entries:
+                    report.fail(
+                        "dynamic group %r has no %s" % (group, size_name)
+                    )
+                    group_problem = True
+                else:
+                    parsed_sizes = [
+                        (entry, parse_int_value(entry.value))
+                        for entry in size_entries
+                    ]
+                    numeric = [
+                        (entry, value)
+                        for entry, value in parsed_sizes
+                        if value is not None
+                    ]
+                    if not numeric:
+                        report.fail(
+                            "%s has no numeric literal (%s)"
+                            % (size_name, describe_values(size_entries))
+                        )
+                        group_problem = True
+                    else:
+                        for entry, value in numeric:
+                            if value <= 0 or value > 8388608000:
+                                report.fail(
+                                    "%s value %d is out of range 1..8388608000 (%s)"
+                                    % (size_name, value, entry.where())
+                                )
+                                group_problem = True
+                        report.info(
+                            "dynamic group %r (%s) size=%s"
+                            % (
+                                group,
+                                size_name,
+                                ", ".join(
+                                    "%s (%s)" % (value, entry.where())
+                                    for entry, value in numeric
+                                ),
+                            )
+                        )
+            missing_union = [
+                p for p in FOX121_REQUIRED_GROUP_PARTITIONS if p not in covered
+            ]
+            if missing_union:
+                report.fail(
+                    "dynamic partition group partition lists are missing required "
+                    "fox_12.1 partition(s): %s (system_dlkm is excluded on AOSP 12.1)"
+                    % ", ".join(missing_union)
+                )
+                group_problem = True
+            if not group_problem:
+                report.ok(
+                    "dynamic partition group(s) %s use AOSP 12.1 variable names and "
+                    "cover the six fox_12.1 super partitions; system_dlkm excluded"
+                    % ", ".join(groups)
+                )
+
+    for var, expected, desc in (
+        ("BOARD_BOOTIMAGE_PARTITION_SIZE", 67108864, "future full-ROM boot size"),
+        ("BOARD_INIT_BOOT_IMAGE_PARTITION_SIZE", 8388608, "future full-ROM init_boot size"),
+        ("BOARD_DTBOIMG_PARTITION_SIZE", 8388608, "future full-ROM dtbo size"),
+    ):
+        if values_of(assignments, var):
+            check_numeric_var(report, assignments, var, expected, desc)
+
+    # Recovery prepare script / fstab / flags wiring.
+    prep_entries = values_of(assignments, "BOARD_RECOVERY_IMAGE_PREPARE")
+    if not prep_entries:
+        report.fail("BOARD_RECOVERY_IMAGE_PREPARE is not set")
+    else:
+        bad = [
+            e
+            for e in prep_entries
+            if "tools/prepare_recovery.sh" not in e.clean_value()
+            or "TARGET_RECOVERY_ROOT_OUT" not in e.clean_value()
+        ]
+        if bad:
+            report.fail(
+                "BOARD_RECOVERY_IMAGE_PREPARE must invoke tools/prepare_recovery.sh with TARGET_RECOVERY_ROOT_OUT; found %s"
+                % describe_values(prep_entries)
+            )
+        else:
+            report.ok(
+                "BOARD_RECOVERY_IMAGE_PREPARE -> tools/prepare_recovery.sh with TARGET_RECOVERY_ROOT_OUT"
+            )
+
+    for var, suffix in (
+        ("TARGET_RECOVERY_FSTAB", "recovery/root/system/etc/recovery.fstab"),
+        ("TARGET_RECOVERY_FLAGS", "recovery/root/system/etc/twrp.flags"),
+    ):
+        entries = values_of(assignments, var)
+        if not entries:
+            report.fail("%s is not set (expected under %s)" % (var, suffix))
+        elif not any(suffix in e.clean_value() for e in entries):
+            report.fail(
+                "%s must point to %s; found %s"
+                % (var, suffix, describe_values(entries))
+            )
+        else:
+            report.ok("%s points to %s" % (var, suffix))
+
+
+def check_banned_tokens(root: Path, report: Report) -> None:
+    """Scan build and overlay text files for stale tokens, ignoring comments."""
+    files: List[Tuple[Path, bool]] = []
+    for path in sorted(root.iterdir()):
+        if not path.is_file():
+            continue
+        if path.suffix == ".mk" or path.name in (
+            "vendorsetup.sh",
+            "system.prop",
+            "bootconfig",
+        ):
+            files.append((path, path.suffix == ".mk"))
+        elif path.name == "Android.bp":
+            files.append((path, False))
+
+    overlay = root / "recovery" / "root"
+    if overlay.is_dir():
+        for path in sorted(overlay.rglob("*")):
+            if not path.is_file():
+                continue
+            if path.suffix in (".xml", ".json"):
+                continue
+            try:
+                if path.stat().st_size > 1_000_000:
+                    continue
+            except OSError:
+                continue
+            data = path.read_bytes() if path.exists() else b""
+            if b"\x00" in data[:8192]:
+                continue
+            files.append((path, False))
+
+    hits: List[str] = []
+    scanned = 0
+    for path, make_style in files:
+        rel = path.relative_to(root).as_posix()
+        text = read_text_safe(path)
+        if text is None:
+            continue
+        scanned += 1
+        for number, raw in enumerate(text.splitlines(), 1):
+            code = strip_line_comment(raw, make_style)
+            if not code:
+                continue
+            for label, pattern, explanation in BANNED_PATTERNS:
+                if pattern.search(code):
+                    hits.append(
+                        "%s:%d: %s [%s]"
+                        % (rel, number, explanation, label)
+                    )
+    if hits:
+        report.fail(
+            "banned/stale token(s) found in build/overlay files: %s"
+            % "; ".join(hits)
+        )
+    else:
+        report.ok(
+            "no banned/stale tokens in %d scanned build/overlay file(s)" % scanned
+        )
+
+
+def check_fstab_and_flags(root: Path, report: Report) -> None:
+    fstab = root / "recovery" / "root" / "system" / "etc" / "recovery.fstab"
+    flags = root / "recovery" / "root" / "system" / "etc" / "twrp.flags"
+
+    def code_lines(path: Path) -> List[Tuple[int, str]]:
+        text = read_text_safe(path)
+        if text is None:
+            return []
+        result: List[Tuple[int, str]] = []
+        for number, raw in enumerate(text.splitlines(), 1):
+            code = strip_line_comment(raw, False).strip()
+            if code:
+                result.append((number, code))
+        return result
+
+    if not fstab.is_file():
+        report.fail("recovery.fstab is missing")
+    else:
+        lines = code_lines(fstab)
+        if not lines:
+            report.fail("recovery.fstab has no non-comment entries")
+        else:
+            logical_re = re.compile(r"(?:^|[,\s;])logical(?:[,\s;]|$)")
+
+            def find_logical(partition: str) -> Optional[Tuple[int, str]]:
+                for number, line in lines:
+                    tokens = line.split()
+                    if "/" + partition not in tokens:
+                        continue
+                    has_part = partition in tokens or any(
+                        tok.endswith("/" + partition) for tok in tokens
+                    )
+                    if has_part and logical_re.search(line):
+                        return number, line
+                return None
+
+            missing: List[str] = []
+            for partition in LOGICAL_PARTITIONS:
+                if find_logical(partition) is None:
+                    missing.append(partition)
+            if missing:
+                report.fail(
+                    "recovery.fstab missing logical entry for: %s"
+                    % ", ".join(missing)
+                )
+            else:
+                report.ok(
+                    "recovery.fstab has logical entries for all stock logical partitions"
+                )
+
+            vb_line = None
+            for number, line in lines:
+                tokens = line.split()
+                has_mount = "/vendor_boot" in tokens
+                has_source = "vendor_boot" in tokens or any(
+                    tok.endswith("/vendor_boot") for tok in tokens
+                )
+                if has_mount and has_source:
+                    vb_line = (number, line)
+                    break
+            if vb_line is None:
+                report.fail(
+                    "recovery.fstab has no /vendor_boot entry (expected /dev/block/by-name/vendor_boot /vendor_boot ...)"
+                )
+            else:
+                if "slotselect" not in vb_line[1]:
+                    report.warn(
+                        "recovery.fstab vendor_boot entry lacks slotselect: line %d: %s"
+                        % vb_line
+                    )
+                report.ok(
+                    "recovery.fstab has vendor_boot entry at line %d" % vb_line[0]
+                )
+
+    if not flags.is_file():
+        report.fail("twrp.flags is missing")
+    else:
+        lines = code_lines(flags)
+        if not lines:
+            report.fail("twrp.flags has no non-comment entries")
+        else:
+            missing: List[str] = []
+            missing_logical_flag: List[str] = []
+            for partition in LOGICAL_PARTITIONS:
+                mount = "/" + partition
+                found: Optional[Tuple[int, str]] = None
+                for number, line in lines:
+                    tokens = line.split()
+                    if mount in tokens:
+                        found = (number, line)
+                        break
+                if found is None:
+                    missing.append(partition)
+                elif "logical" not in found[1]:
+                    missing_logical_flag.append(partition)
+            if missing:
+                report.fail(
+                    "twrp.flags missing entry for logical partition(s): %s"
+                    % ", ".join(missing)
+                )
+            elif missing_logical_flag:
+                report.warn(
+                    "twrp.flags entries missing 'logical' marker for: %s"
+                    % ", ".join(missing_logical_flag)
+                )
+            else:
+                report.ok(
+                    "twrp.flags has logical entries for all stock logical partitions"
+                )
+
+            for label, token in (
+                ("external_sd", "/external_sd"),
+                ("usb_otg", "/usb_otg"),
+            ):
+                present = any(
+                    token in line.split() or label in line.split()
+                    for _, line in lines
+                )
+                if present:
+                    report.ok("twrp.flags has %s entry" % label)
+                else:
+                    report.fail(
+                        "twrp.flags is missing %s entry (expected mount %s)"
+                        % (label, token)
+                    )
+
+
+def check_xml_json(root: Path, report: Report) -> None:
+    xml_files = sorted(
+        p for p in root.rglob("*.xml") if p.is_file() and ".git" not in p.parts
+    )
+    xml_errors: List[str] = []
+    for path in xml_files:
+        try:
+            ET.parse(str(path))
+        except Exception as exc:  # ElementTree raises ParseError/OSError
+            xml_errors.append(
+                "%s: %s" % (path.relative_to(root).as_posix(), exc)
+            )
+    if xml_errors:
+        report.fail("XML parse error(s): %s" % "; ".join(xml_errors))
+    elif xml_files:
+        report.ok("parsed %d XML file(s) with ElementTree" % len(xml_files))
+    else:
+        report.warn("no XML files found to parse")
+
+    json_files = sorted(
+        p for p in root.rglob("*.json") if p.is_file() and ".git" not in p.parts
+    )
+    json_errors: List[str] = []
+    for path in json_files:
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                json.load(handle)
+        except Exception as exc:
+            json_errors.append(
+                "%s: %s" % (path.relative_to(root).as_posix(), exc)
+            )
+    if json_errors:
+        report.fail("JSON parse error(s): %s" % "; ".join(json_errors))
+    elif json_files:
+        report.ok("parsed %d JSON file(s)" % len(json_files))
+    elif (root / "recovery" / "root" / "system" / "etc" / "cgroups.json").is_file():
+        report.ok("JSON parsing check completed")
+    else:
+        report.info("no JSON files present to parse")
+
+
+def check_init_rc(root: Path, report: Report) -> None:
+    overlay = root / "recovery" / "root"
+    rc_files = sorted(p for p in overlay.rglob("*.rc") if p.is_file())
+    if not rc_files:
+        return
+
+    overlay_root = overlay
+    errors: List[str] = []
+    service_count = 0
+    import_count = 0
+
+    for rc_path in rc_files:
+        rel = rc_path.relative_to(root).as_posix()
+        rc_rel = rc_path.relative_to(overlay).as_posix()
+        text = read_text_safe(rc_path)
+        if text is None:
+            errors.append("%s: unreadable or binary" % rel)
+            continue
+        if b"\x00" in rc_path.read_bytes():
+            errors.append("%s: contains NUL byte" % rel)
+            continue
+
+        for number, raw in enumerate(text.splitlines(), 1):
+            stripped = raw.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            # Quote / comment state machine for one logical line.
+            quote: Optional[str] = None
+            out: List[str] = []
+            i = 0
+            while i < len(raw):
+                ch = raw[i]
+                if quote is not None:
+                    out.append(ch)
+                    if ch == "\\" and quote == '"' and i + 1 < len(raw):
+                        out.append(raw[i + 1])
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = None
+                else:
+                    if ch in ("'", '"'):
+                        quote = ch
+                        out.append(ch)
+                    elif ch == "#" and (i == 0 or raw[i - 1].isspace()):
+                        break
+                    else:
+                        out.append(ch)
+                i += 1
+            if quote is not None:
+                errors.append(
+                    "%s:%d: unbalanced %s quote" % (rel, number, quote)
+                )
+                continue
+            code = "".join(out).strip()
+            if not code:
+                continue
+
+            match = SERVICE_RE.match(code)
+            if match:
+                service_count += 1
+                name = match.group(1)
+                command = (match.group(2) or "").strip()
+                if not SERVICE_NAME_RE.match(name):
+                    errors.append(
+                        "%s:%d: invalid service name %r"
+                        % (rel, number, name)
+                    )
+                if not command:
+                    errors.append(
+                        "%s:%d: service %r has no command"
+                        % (rel, number, name)
+                    )
+                continue
+
+            match = IMPORT_RE.match(code)
+            if match:
+                import_count += 1
+                target = match.group(1).strip()
+                if not target:
+                    errors.append("%s:%d: empty import" % (rel, number))
+                    continue
+                # Only one argument is valid for import.
+                if " " in target or "\t" in target:
+                    errors.append(
+                        "%s:%d: malformed import %r"
+                        % (rel, number, target)
+                    )
+                    continue
+                target = target.strip('"\'')
+                if target.startswith("/"):
+                    normalized = target
+                    rel_target = target.lstrip("/")
+                else:
+                    import posixpath
+
+                    rel_target = posixpath.normpath(
+                        posixpath.join(posixpath.dirname(rc_rel), target)
+                    )
+                    if rel_target == ".." or rel_target.startswith("../"):
+                        errors.append(
+                            "%s:%d: import escapes ramdisk root: %s"
+                            % (rel, number, target)
+                        )
+                        continue
+                    normalized = "/" + rel_target
+                if rel_target.startswith(".."):
+                    errors.append(
+                        "%s:%d: import escapes ramdisk root: %s"
+                        % (rel, number, target)
+                    )
+                    continue
+                in_overlay = (overlay_root / rel_target).is_file()
+                if not in_overlay and normalized not in KNOWN_STOCK_IMPORTS:
+                    errors.append(
+                        "%s:%d: import target does not resolve to overlay or known stock ramdisk: %s"
+                        % (rel, number, target)
+                    )
+                continue
+
+    if errors:
+        report.fail("init rc sanity errors: %s" % "; ".join(errors))
+    else:
+        report.ok(
+            "init rc sanity: %d file(s), %d service line(s), %d import(s), quotes balanced"
+            % (len(rc_files), service_count, import_count)
+        )
+
+
+def _has_slot_offset(text: str, hex_digits: str, decimal: str) -> bool:
+    hex_digits = hex_digits.lstrip("0") or "0"
+    patterns = (
+        r"(?<![0-9A-Za-z_])0[xX]0*%s(?![0-9A-Za-z_])" % hex_digits,
+        r"(?<![0-9A-Za-z_])%s(?![0-9A-Za-z_])" % decimal,
+    )
+    return any(re.search(pattern, text, re.IGNORECASE) for pattern in patterns)
+
+
+def check_run8_diag_wiring(root: Path, report: Report) -> None:
+    """Validate run-8 diagnostic script, init rc wiring and CI invocation."""
+    overlay = root / "recovery" / "root"
+    diag_script = overlay / "system" / "bin" / "rmx3834-diag.sh"
+    if not diag_script.is_file():
+        report.fail(
+            "run-8 diagnostic script missing: "
+            "recovery/root/system/bin/rmx3834-diag.sh"
+        )
+    else:
+        try:
+            mode = diag_script.stat().st_mode & 0o777
+        except OSError as exc:
+            report.fail(
+                "could not stat recovery/root/system/bin/rmx3834-diag.sh: %s"
+                % exc
+            )
+        else:
+            if mode & 0o111:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh is executable "
+                    "(mode %04o)" % mode
+                )
+            else:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh must have "
+                    "executable mode bits (found %04o)" % mode
+                )
+
+        script_text = read_text_safe(diag_script)
+        if script_text is None:
+            report.fail(
+                "recovery/root/system/bin/rmx3834-diag.sh is unreadable or binary"
+            )
+        else:
+            missing_markers = [
+                marker
+                for marker in ("RMX3834_DIAG_BEGIN", "RMX3834_DIAG_END")
+                if marker not in script_text
+            ]
+            if missing_markers:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh missing marker(s): %s"
+                    % ", ".join(missing_markers)
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh contains "
+                    "RMX3834_DIAG_BEGIN and RMX3834_DIAG_END"
+                )
+
+            code_text = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in script_text.splitlines()
+            )
+            slot_checks = (
+                ("0x20000", "20000", "131072"),
+                ("0x40000", "40000", "262144"),
+                ("0x60000", "60000", "393216"),
+                ("0x80000", "80000", "524288"),
+                ("0xA0000", "a0000", "655360"),
+                ("0xC0000", "c0000", "786432"),
+                ("0xE0000", "e0000", "917504"),
+            )
+            missing_slots = [
+                label
+                for label, hex_digits, decimal in slot_checks
+                if not _has_slot_offset(code_text, hex_digits, decimal)
+            ]
+            if missing_slots:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh missing run-8 "
+                    "misc slot offset constant(s) (hex or decimal): %s"
+                    % ", ".join(missing_slots)
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh defines misc slot "
+                    "offsets 0x20000/0x40000/0x60000/0x80000/0xA0000/0xC0000/0xE0000 "
+                    "(hex or decimal constants)"
+                )
+
+            required_tokens = (
+                (
+                    "kind klog",
+                    r"(?<![A-Za-z0-9_.-])klog(?![A-Za-z0-9_-])",
+                ),
+                (
+                    "kind adbd",
+                    r"(?<![A-Za-z0-9_.-])adbd(?![A-Za-z0-9_-])",
+                ),
+                (
+                    "kind adbd-late",
+                    r"(?<![A-Za-z0-9_.-])adbd-late(?![A-Za-z0-9_-])",
+                ),
+                ("logcat", r"\blogcat\b"),
+                ("init.svc.adbd", r"init\.svc\.adbd"),
+                ("/sys/class/udc", r"/sys/class/udc"),
+            )
+            missing_tokens = [
+                label
+                for label, pattern in required_tokens
+                if re.search(pattern, code_text) is None
+            ]
+            if missing_tokens:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh missing run-8 "
+                    "diagnostic token(s): %s" % ", ".join(missing_tokens)
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh includes kinds "
+                    "klog/adbd/adbd-late, logcat, init.svc.adbd and /sys/class/udc"
+                )
+
+            if "^[^=]*$" in code_text:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh still contains "
+                    "the stale getprop regex ^[^=]*$"
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh does not contain "
+                    "the stale getprop regex ^[^=]*$"
+                )
+
+            if "/config/usb_gadget/g1/state" in code_text:
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh still reads "
+                    "nonexistent /config/usb_gadget/g1/state"
+                )
+            else:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh does not reference "
+                    "/config/usb_gadget/g1/state"
+                )
+
+        try:
+            result = subprocess.run(
+                ["bash", "-n", str(diag_script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=15,
+            )
+        except OSError as exc:
+            report.warn("could not run bash -n on rmx3834-diag.sh: %s" % exc)
+        except subprocess.SubprocessError as exc:
+            report.fail("could not complete bash -n on rmx3834-diag.sh: %s" % exc)
+        else:
+            if result.returncode == 0:
+                report.ok(
+                    "recovery/root/system/bin/rmx3834-diag.sh passes bash -n"
+                )
+            else:
+                detail = (result.stderr or result.stdout).strip()
+                report.fail(
+                    "recovery/root/system/bin/rmx3834-diag.sh fails bash -n: %s"
+                    % detail.replace("\n", "; ")
+                )
+
+    common = overlay / "init.recovery.common.rc"
+    if not common.is_file():
+        report.fail("recovery/root/init.recovery.common.rc is missing")
+    else:
+        text = read_text_safe(common)
+        if text is None:
+            report.fail("recovery/root/init.recovery.common.rc is unreadable or binary")
+        else:
+            code_lines = []
+            for raw in text.splitlines():
+                code = strip_line_comment(raw, False).rstrip()
+                if code.strip():
+                    code_lines.append(code)
+
+            service_idx = None
+            for idx, line in enumerate(code_lines):
+                if re.match(r"^\s*service\s+rmx3834-diag(?:\s|$)", line):
+                    service_idx = idx
+                    break
+            if service_idx is None:
+                report.fail(
+                    "init.recovery.common.rc is missing 'service rmx3834-diag'"
+                )
+            else:
+                block = []
+                for line in code_lines[service_idx + 1:]:
+                    if line[:1].isspace():
+                        block.append(line.strip())
+                    else:
+                        break
+                has_seclabel = any(
+                    re.match(r"^seclabel\s+u:r:recovery:s0$", option)
+                    for option in block
+                )
+                if has_seclabel:
+                    report.ok(
+                        "init.recovery.common.rc defines service rmx3834-diag "
+                        "with seclabel u:r:recovery:s0"
+                    )
+                else:
+                    report.fail(
+                        "init.recovery.common.rc service rmx3834-diag lacks "
+                        "seclabel u:r:recovery:s0"
+                    )
+
+            if any(
+                re.match(r"^\s*start\s+rmx3834-diag(?:\s|$)", line)
+                for line in code_lines
+            ):
+                report.ok("init.recovery.common.rc starts rmx3834-diag")
+            else:
+                report.fail(
+                    "init.recovery.common.rc is missing 'start rmx3834-diag'"
+                )
+
+            code_text = "\n".join(code_lines)
+            missing_configfs = []
+            if not re.search(r"(?m)^\s*mount\s+configfs(?:\s|$)", code_text):
+                missing_configfs.append("mount configfs")
+            if not re.search(r"\bsys\.usb\.configfs\s+1\b", code_text):
+                missing_configfs.append("sys.usb.configfs 1")
+            if not re.search(r"/functions/ffs\.adb\b", code_text):
+                missing_configfs.append("functions/ffs.adb")
+            if missing_configfs:
+                report.fail(
+                    "init.recovery.common.rc configfs gadget setup missing: %s"
+                    % ", ".join(missing_configfs)
+                )
+            else:
+                report.ok(
+                    "init.recovery.common.rc retains configfs gadget setup "
+                    "(mount configfs, sys.usb.configfs 1, functions/ffs.adb)"
+                )
+
+    usb_rc = overlay / "init.recovery.usb.rc"
+    if not usb_rc.is_file():
+        report.fail("recovery/root/init.recovery.usb.rc is missing")
+    else:
+        text = read_text_safe(usb_rc)
+        if text is None:
+            report.fail("recovery/root/init.recovery.usb.rc is unreadable or binary")
+        else:
+            active = "\n".join(
+                strip_line_comment(raw, False) for raw in text.splitlines()
+            )
+            if "/sys/class/android_usb" in active:
+                report.fail(
+                    "init.recovery.usb.rc must not reference legacy "
+                    "/sys/class/android_usb in active configuration"
+                )
+            else:
+                report.ok(
+                    "init.recovery.usb.rc has no active legacy "
+                    "/sys/class/android_usb references"
+                )
+
+    ciscript = root / "ci" / "build_orangefox.sh"
+    ci_yml = root / ".gitlab-ci.yml"
+    text = read_text_safe(ciscript)
+    ci_text = read_text_safe(ci_yml) or ""
+    if text is None:
+        report.fail("ci/build_orangefox.sh is missing or unreadable")
+    else:
+        active = "\n".join(
+            strip_line_comment(raw, False) for raw in text.splitlines()
+        )
+        if "tools/verify_diag_image.py" in active:
+            report.ok("ci/build_orangefox.sh invokes tools/verify_diag_image.py")
+        else:
+            report.fail(
+                "ci/build_orangefox.sh must invoke tools/verify_diag_image.py "
+                "for run-8 diagnostic payload verification"
+            )
+        if "run-7" in text.lower() or "run-7" in ci_text.lower():
+            report.fail(
+                ".gitlab-ci.yml / ci/build_orangefox.sh still contain stale "
+                "run-7 wording"
+            )
+        else:
+            report.ok(
+                ".gitlab-ci.yml and ci/build_orangefox.sh have no stale "
+                "run-7 wording"
+            )
+        if "Verify run-8 diagnostic payload in vendor_boot.img" in active:
+            report.ok(
+                "ci/build_orangefox.sh names the run-8 diagnostic verification step"
+            )
+        else:
+            report.fail(
+                "ci/build_orangefox.sh step must be named "
+                "'Verify run-8 diagnostic payload in vendor_boot.img'"
+            )
+
+    verify_tool = root / "tools" / "verify_diag_image.py"
+    if not verify_tool.is_file():
+        report.fail("run-8 diagnostic verifier missing: tools/verify_diag_image.py")
+    else:
+        verify_text = read_text_safe(verify_tool)
+        if verify_text is None:
+            report.fail("tools/verify_diag_image.py is unreadable or binary")
+        else:
+            try:
+                compile(verify_text, str(verify_tool), "exec")
+            except SyntaxError as exc:
+                report.fail(
+                    "tools/verify_diag_image.py has a Python syntax error: %s" % exc
+                )
+            else:
+                report.ok(
+                    "tools/verify_diag_image.py is present and parses as Python"
+                )
+            if (
+                "Verify the run-7" in verify_text
+                or "RMX3834 run-7 diagnostic" in verify_text
+            ):
+                report.fail("tools/verify_diag_image.py still contains stale run-7 wording")
+            else:
+                report.ok("tools/verify_diag_image.py has no stale run-7 wording")
+            if "run-8" in verify_text.lower():
+                report.ok("tools/verify_diag_image.py uses run-8 diagnostic wording")
+            else:
+                report.fail("tools/verify_diag_image.py must use run-8 diagnostic wording")
+
+
+def check_graphics_drm_patch(root: Path, report: Report) -> None:
+    """Validate the audited run-8 graphics_drm.cpp patch tool and CI wiring."""
+    patch_tool = root / "tools" / "patch_graphics_drm.py"
+    if not patch_tool.is_file():
+        report.fail("graphics DRM patch tool missing: tools/patch_graphics_drm.py")
+    else:
+        patch_text = read_text_safe(patch_tool)
+        if patch_text is None:
+            report.fail("tools/patch_graphics_drm.py is unreadable or binary")
+        else:
+            try:
+                compile(patch_text, str(patch_tool), "exec")
+            except SyntaxError as exc:
+                report.fail(
+                    "tools/patch_graphics_drm.py has a Python syntax error: %s" % exc
+                )
+            else:
+                report.ok(
+                    "tools/patch_graphics_drm.py is present and parses as Python"
+                )
+
+    ciscript = root / "ci" / "build_orangefox.sh"
+    ci_yml = root / ".gitlab-ci.yml"
+    text = read_text_safe(ciscript)
+    ci_text = read_text_safe(ci_yml) or ""
+    if text is None:
+        report.fail("ci/build_orangefox.sh is missing or unreadable")
+        return
+    active = "\n".join(
+        strip_line_comment(raw, False) for raw in text.splitlines()
+    )
+    combined_active = active + "\n" + "\n".join(
+        strip_line_comment(raw, False) for raw in ci_text.splitlines()
+    )
+    combined_text = text + "\n" + ci_text
+    if (
+        "tools/patch_graphics_drm.py" in combined_active
+        and 'python3 "$patch_tool" "$upstream"' in combined_active
+    ):
+        report.ok(
+            "GitLab CI build configuration resolves and invokes "
+            "tools/patch_graphics_drm.py on graphics_drm.cpp"
+        )
+    else:
+        report.fail(
+            "GitLab CI build configuration must resolve tools/patch_graphics_drm.py "
+            "(workspace or checked-out device tree) and run "
+            'python3 "$patch_tool" "$upstream"'
+        )
+
+    markers = (
+        "plane_prop_takes",
+        "DRM_MODE_PROP_IMMUTABLE",
+        "has_mode_properties",
+        "number_of_lms = 1",
+    )
+    missing_markers = [marker for marker in markers if marker not in active]
+    if missing_markers:
+        report.fail(
+            "GitLab CI build configuration does not verify patched graphics_drm.cpp "
+            "marker(s): %s" % ", ".join(missing_markers)
+        )
+    else:
+        report.ok(
+            "GitLab CI build configuration verifies patched graphics_drm.cpp markers "
+            "plane_prop_takes, DRM_MODE_PROP_IMMUTABLE, has_mode_properties "
+            "and number_of_lms = 1"
+        )
+
+    if (
+        "old unconditional zpos add" in active
+        and 'if "plane_prop_takes" not in prefix:' in active
+        and "sys.exit(0)" in active
+        and "sys.exit(1)" in active
+    ):
+        report.ok("GitLab CI build configuration rejects the old unconditional zpos add pattern")
+    else:
+        report.fail(
+            "GitLab CI build configuration must reject the old unconditional zpos add pattern"
+        )
+
+    if "GRAPHICS_DRM_PATCHED.txt" in active:
+        report.ok("GitLab CI build configuration writes artifacts/GRAPHICS_DRM_PATCHED.txt")
+    else:
+        report.fail(
+            "GitLab CI build configuration must write artifacts/GRAPHICS_DRM_PATCHED.txt "
+            "with before/after hashes and marker lines"
+        )
+
+    if "Keep upstream OrangeFox graphics_drm.cpp" in combined_text:
+        report.fail(
+            "GitLab CI build configuration still contains stale step "
+            "'Keep upstream OrangeFox graphics_drm.cpp'"
+        )
+    else:
+        report.ok(
+            "GitLab CI build configuration stale 'Keep upstream OrangeFox "
+            "graphics_drm.cpp' step is gone"
+        )
+
+    if re.search(
+        r"upstream.{0,200}?used\s+as-is", combined_text, re.IGNORECASE | re.DOTALL
+    ):
+        report.fail(
+            "GitLab CI build configuration still says upstream "
+            "graphics_drm.cpp is used as-is"
+        )
+    else:
+        report.ok(
+            "GitLab CI build configuration stale 'upstream ... used as-is' "
+            "note is gone"
+        )
+
+    legacy_copy_lines = [
+        line
+        for line in active.splitlines()
+        if "issue_atomic" in line
+        and re.search(r"\b(?:cp|mv|install|rsync|ln)\b", line)
+    ]
+    if legacy_copy_lines:
+        report.fail(
+            "GitLab CI build configuration must not invoke a legacy "
+            "issue_atomic/graphics_drm.cpp copy: %s"
+            % legacy_copy_lines[0].strip()
+        )
+    else:
+        report.ok(
+            "GitLab CI build configuration does not invoke a legacy "
+            "issue_atomic/graphics_drm.cpp copy"
+        )
+
+    if re.search(
+        r"(?:^|[^A-Za-z0-9_])WARNING:[^\n]*issue_atomic/graphics_drm\.cpp",
+        combined_active,
+    ):
+        report.ok(
+            "GitLab CI build configuration warns if legacy "
+            "issue_atomic/graphics_drm.cpp exists"
+        )
+    else:
+        report.fail(
+            "GitLab CI build configuration must warn if legacy "
+            "issue_atomic/graphics_drm.cpp exists without copying it"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Run-11 checks
+
+
+def _active_code_lines(path: Path) -> Optional[List[Tuple[int, str]]]:
+    text = read_text_safe(path)
+    if text is None:
+        return None
+    result: List[Tuple[int, str]] = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        code = strip_line_comment(raw, False).strip()
+        if code:
+            result.append((number, code))
+    return result
+
+
+def _parse_rc_sections(text: str) -> List[Dict[str, object]]:
+    sections: List[Dict[str, object]] = []
+    current: Optional[Dict[str, object]] = None
+    for number, raw in enumerate(text.splitlines(), 1):
+        code_raw = strip_line_comment(raw, False).rstrip()
+        if not code_raw.strip():
+            continue
+        if not code_raw[:1].isspace():
+            header = code_raw.strip()
+            kind = header.split(None, 1)[0]
+            current = {
+                "kind": kind,
+                "header": header,
+                "line": number,
+                "commands": [],
+            }
+            sections.append(current)
+        elif current is not None:
+            commands = current["commands"]
+            assert isinstance(commands, list)
+            commands.append((number, code_raw.strip()))
+    return sections
+
+
+def _service_blocks(text: str) -> Dict[str, List[Dict[str, object]]]:
+    services: Dict[str, List[Dict[str, object]]] = {}
+    for section in _parse_rc_sections(text):
+        if section["kind"] != "service":
+            continue
+        header = str(section["header"])
+        parts = header.split(None, 2)
+        if len(parts) < 2:
+            continue
+        services.setdefault(parts[1], []).append(section)
+    return services
+
+
+def _section_command_texts(section: Dict[str, object]) -> List[str]:
+    commands = section.get("commands", [])
+    assert isinstance(commands, list)
+    return [" ".join(str(item[1]).split()) for item in commands]
+
+
+def _aidl_fqnames(hal: ET.Element) -> Set[str]:
+    result: Set[str] = set()
+    for fqname in hal.findall("fqname"):
+        value = (fqname.text or "").strip()
+        if value:
+            result.add(value)
+    for interface in hal.findall("interface"):
+        name_el = interface.find("name")
+        instance_el = interface.find("instance")
+        name = (name_el.text or "").strip() if name_el is not None else ""
+        instance = (
+            (instance_el.text or "").strip()
+            if instance_el is not None
+            else ""
+        )
+        if name and instance:
+            result.add("%s/%s" % (name, instance))
+        elif name:
+            result.add(name)
+    return result
+
+
+def check_run11_vintf(root: Path, report: Report) -> None:
+    """Validate run-11 VINTF manifests and fragment consistency."""
+    overlay = root / "recovery" / "root"
+    vintf_dir = overlay / "vendor" / "etc" / "vintf"
+    main_manifest = vintf_dir / "manifest.xml"
+    fragment_dir = vintf_dir / "manifest"
+    boot_override = fragment_dir / "android.hardware.boot@1.1.xml"
+    framework_manifest = overlay / "system" / "manifest.xml"
+
+    required = (
+        main_manifest,
+        framework_manifest,
+        boot_override,
+    )
+    missing = [
+        p.relative_to(root).as_posix() for p in required if not p.is_file()
+    ]
+    if missing:
+        report.fail(
+            "run-11 VINTF required manifest(s) missing: %s"
+            % ", ".join(missing)
+        )
+    else:
+        report.ok(
+            "run-11 VINTF required manifests exist: vendor/etc/vintf/manifest.xml, "
+            "system/manifest.xml, vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml"
+        )
+
+    fragment_files = (
+        sorted(p for p in fragment_dir.glob("*.xml") if p.is_file())
+        if fragment_dir.is_dir()
+        else []
+    )
+    manifest_files: List[Tuple[str, Path, Optional[str]]] = []
+    if main_manifest.is_file():
+        manifest_files.append(("vendor main manifest", main_manifest, "device"))
+    if framework_manifest.is_file():
+        manifest_files.append(("framework manifest", framework_manifest, "framework"))
+    for fragment in fragment_files:
+        manifest_files.append(
+            ("fragment %s" % fragment.name, fragment, "device")
+        )
+
+    parsed: Dict[Path, ET.Element] = {}
+    manifest_errors: List[str] = []
+    for label, path, expected_type in manifest_files:
+        try:
+            element = ET.parse(str(path)).getroot()
+        except Exception as exc:
+            manifest_errors.append(
+                "%s (%s): XML parse error: %s"
+                % (label, path.relative_to(root).as_posix(), exc)
+            )
+            continue
+        parsed[path] = element
+        if element.tag != "manifest":
+            manifest_errors.append(
+                "%s: root element is <%s>, expected <manifest>"
+                % (label, element.tag)
+            )
+        version = (element.get("version") or "").strip()
+        version_match = re.match(r"^(\d+)\.(\d+)$", version)
+        if not version_match:
+            manifest_errors.append(
+                "%s: missing/invalid manifest version %r" % (label, version)
+            )
+        else:
+            version_tuple = (
+                int(version_match.group(1)),
+                int(version_match.group(2)),
+            )
+            if version_tuple > (4, 0):
+                manifest_errors.append(
+                    "%s: manifest version %s exceeds built libvintf meta-version 4.0"
+                    % (label, version)
+                )
+        manifest_type = (element.get("type") or "").strip()
+        if expected_type and manifest_type != expected_type:
+            manifest_errors.append(
+                "%s: type is %r, expected %r"
+                % (label, manifest_type, expected_type)
+            )
+
+    if manifest_errors:
+        report.fail("run-11 VINTF manifest errors: %s" % "; ".join(manifest_errors))
+    elif not manifest_files:
+        report.fail("run-11 VINTF: no manifest files parsed")
+    else:
+        report.ok(
+            "run-11 VINTF parsed %d manifest(s): version <= 4.0 and expected types"
+            % len(manifest_files)
+        )
+
+    framework_root = parsed.get(framework_manifest)
+    if framework_root is not None:
+        version = (framework_root.get("version") or "").strip()
+        if version != "1.0":
+            report.fail(
+                "run-11 VINTF system/manifest.xml must be legacy version 1.0 "
+                "(found %r)" % version
+            )
+        elif (framework_root.get("type") or "").strip() != "framework":
+            report.fail(
+                "run-11 VINTF system/manifest.xml must have type=\"framework\""
+            )
+        else:
+            framework_ok = False
+            wrong_keystore_format = False
+            for hal in framework_root.findall("hal"):
+                if (hal.get("format") or "").strip() != "aidl":
+                    continue
+                name_el = hal.find("name")
+                name = (name_el.text or "").strip() if name_el is not None else ""
+                if name != "android.system.keystore2":
+                    continue
+                for interface in hal.findall("interface"):
+                    iname_el = interface.find("name")
+                    inst_el = interface.find("instance")
+                    iname = (
+                        (iname_el.text or "").strip()
+                        if iname_el is not None
+                        else ""
+                    )
+                    inst = (
+                        (inst_el.text or "").strip()
+                        if inst_el is not None
+                        else ""
+                    )
+                    if iname == "IKeystoreService" and inst == "default":
+                        framework_ok = True
+                if not framework_ok:
+                    wrong_keystore_format = True
+            if framework_ok:
+                report.ok(
+                    "run-11 VINTF system/manifest.xml declares AIDL "
+                    "android.system.keystore2.IKeystoreService/default"
+                )
+            else:
+                detail = (
+                    " (android.system.keystore2 present without expected "
+                    "<interface> tags)"
+                    if wrong_keystore_format
+                    else ""
+                )
+                report.fail(
+                    "run-11 VINTF system/manifest.xml missing AIDL "
+                    "android.system.keystore2.IKeystoreService/default%s" % detail
+                )
+
+    main_root = parsed.get(main_manifest)
+    if main_root is not None:
+        expected_boot = {
+            ("android.hardware.boot", "IBootControl/default"),
+            ("vendor.sprd.hardware.boot", "IUniBootControl/default"),
+        }
+        found_boot: Set[Tuple[str, str]] = set()
+        for hal in main_root.findall("hal"):
+            if (hal.get("format") or "").strip() != "aidl":
+                continue
+            name_el = hal.find("name")
+            name = (name_el.text or "").strip() if name_el is not None else ""
+            for fqname in _aidl_fqnames(hal):
+                found_boot.add((name, fqname))
+        missing_boot = sorted(
+            "%s.%s" % item for item in expected_boot if item not in found_boot
+        )
+        if missing_boot:
+            report.fail(
+                "run-11 VINTF vendor/etc/vintf/manifest.xml missing AIDL "
+                "declaration(s): %s" % ", ".join(missing_boot)
+            )
+        else:
+            report.ok(
+                "run-11 VINTF vendor/etc/vintf/manifest.xml declares AIDL "
+                "android.hardware.boot.IBootControl/default and "
+                "vendor.sprd.hardware.boot.IUniBootControl/default"
+            )
+
+    boot_root = parsed.get(boot_override)
+    if boot_root is not None:
+        hal_children = boot_root.findall("hal")
+        all_children = list(boot_root)
+        if hal_children or all_children:
+            report.fail(
+                "run-11 VINTF android.hardware.boot@1.1.xml must be an empty "
+                "device override (found %d child element(s))"
+                % len(all_children)
+            )
+        elif (boot_root.get("version") or "").strip() != "1.0":
+            report.fail(
+                "run-11 VINTF android.hardware.boot@1.1.xml must have version 1.0"
+            )
+        else:
+            report.ok(
+                "run-11 VINTF android.hardware.boot@1.1.xml is an empty version 1.0 "
+                "device override"
+            )
+
+    conflict_errors: List[str] = []
+    if fragment_dir.is_dir():
+        seen_names: Dict[str, str] = {}
+        for fragment in fragment_files:
+            folded = fragment.name.casefold()
+            if folded in seen_names:
+                conflict_errors.append(
+                    "identically-named/case-colliding fragments: %s and %s"
+                    % (seen_names[folded], fragment.name)
+                )
+            else:
+                seen_names[folded] = fragment.name
+            if (
+                folded.startswith("android.hardware.boot")
+                and fragment.name != boot_override.name
+            ):
+                conflict_errors.append(
+                    "conflicting/extra boot fragment introduced: %s" % fragment.name
+                )
+
+    declarations: Dict[Tuple[str, ...], List[str]] = {}
+    for label, path, _expected_type in manifest_files:
+        element = parsed.get(path)
+        if element is None:
+            continue
+        for hal in element.findall("hal"):
+            fmt = (hal.get("format") or "").strip()
+            name_el = hal.find("name")
+            name = (name_el.text or "").strip() if name_el is not None else ""
+            if fmt == "hidl" and name in (
+                "android.hardware.boot",
+                "vendor.sprd.hardware.boot",
+            ):
+                conflict_errors.append(
+                    "%s declares conflicting HIDL %s HAL" % (label, name)
+                )
+            version_el = hal.find("version")
+            version = (
+                (version_el.text or "").strip()
+                if version_el is not None
+                else ""
+            )
+            if fmt == "aidl":
+                for fqname in _aidl_fqnames(hal):
+                    declarations.setdefault(
+                        ("aidl", name, fqname), []
+                    ).append(label)
+            elif fmt == "hidl":
+                interfaces = []
+                for interface in hal.findall("interface"):
+                    iname_el = interface.find("name")
+                    inst_el = interface.find("instance")
+                    iname = (
+                        (iname_el.text or "").strip()
+                        if iname_el is not None
+                        else ""
+                    )
+                    inst = (
+                        (inst_el.text or "").strip()
+                        if inst_el is not None
+                        else ""
+                    )
+                    interfaces.append("%s/%s" % (iname, inst))
+                if not interfaces:
+                    interfaces.append("")
+                for interface in interfaces:
+                    declarations.setdefault(
+                        ("hidl", name, version, interface), []
+                    ).append(label)
+
+    for key, locations in sorted(declarations.items()):
+        if len(locations) > 1:
+            conflict_errors.append(
+                "duplicate HAL declaration %s in %s"
+                % (".".join(key), ", ".join(sorted(set(locations))))
+            )
+
+    if conflict_errors:
+        report.fail(
+            "run-11 VINTF fragment conflict(s): %s"
+            % "; ".join(conflict_errors)
+        )
+    else:
+        report.ok(
+            "run-11 VINTF has no duplicate/conflicting fragments or HAL "
+            "declarations (%d fragment(s) checked)" % len(fragment_files)
+        )
+
+
+def check_run11_selinux_init(root: Path, report: Report) -> None:
+    """Validate run-11 SELinux contexts, init labels/restorecon and overrides."""
+    overlay = root / "recovery" / "root"
+
+    file_contexts = overlay / "vendor_file_contexts"
+    expected_file_contexts = (
+        (
+            r"/(vendor|system/vendor)/bin/tee_rpc",
+            "u:object_r:tee_exec:s0",
+        ),
+        (
+            r"/(vendor|system/vendor)/bin/hw/android\.hardware\.gatekeeper@1\.0-service\.trusty",
+            "u:object_r:hal_gatekeeper_default_exec:s0",
+        ),
+        (
+            r"/(vendor|system/vendor)/bin/hw/android\.hardware\.security\.keymint@2\.0-unisoc\.service\.trusty",
+            "u:object_r:hal_keymint_default_exec:s0",
+        ),
+        (
+            "/dev/trusty-ipc-dev0",
+            "u:object_r:tee_device:s0",
+        ),
+    )
+    if not file_contexts.is_file():
+        report.fail("run-11 SELinux file contexts missing: recovery/root/vendor_file_contexts")
+    else:
+        lines = _active_code_lines(file_contexts)
+        if lines is None:
+            report.fail("recovery/root/vendor_file_contexts is unreadable or binary")
+        else:
+            by_path: Dict[str, List[Tuple[int, List[str]]]] = {}
+            for number, code in lines:
+                tokens = code.split()
+                by_path.setdefault(tokens[0], []).append((number, tokens))
+            problems: List[str] = []
+            for path_regex, expected_context in expected_file_contexts:
+                entries = by_path.get(path_regex, [])
+                if not entries:
+                    problems.append("missing %s" % path_regex)
+                    continue
+                if len(entries) > 1:
+                    problems.append(
+                        "%s appears %d times" % (path_regex, len(entries))
+                    )
+                    continue
+                number, tokens = entries[0]
+                if len(tokens) != 2 or tokens[1] != expected_context:
+                    problems.append(
+                        "line %d maps %s to %r, expected %r"
+                        % (
+                            number,
+                            path_regex,
+                            " ".join(tokens[1:]),
+                            expected_context,
+                        )
+                    )
+            if problems:
+                report.fail(
+                    "run-11 SELinux vendor_file_contexts labels invalid: %s"
+                    % "; ".join(problems)
+                )
+            else:
+                report.ok(
+                    "run-11 SELinux vendor_file_contexts has the four exact "
+                    "targeted labels (tee_exec, gatekeeper/keymint exec, tee_device)"
+                )
+
+    service_contexts = overlay / "vendor_service_contexts"
+    expected_service_contexts = (
+        "vendor.sprd.hardware.trusty.ITrustyClientProvider/default",
+        "android.hardware.boot.IBootControl/default",
+        "vendor.sprd.hardware.boot.IUniBootControl/default",
+    )
+    if not service_contexts.is_file():
+        report.fail(
+            "run-11 SELinux service contexts missing: recovery/root/vendor_service_contexts"
+        )
+    else:
+        lines = _active_code_lines(service_contexts)
+        if lines is None:
+            report.fail(
+                "recovery/root/vendor_service_contexts is unreadable or binary"
+            )
+        else:
+            by_service: Dict[str, List[Tuple[int, List[str]]]] = {}
+            for number, code in lines:
+                tokens = code.split()
+                by_service.setdefault(tokens[0], []).append((number, tokens))
+            problems = []
+            for service in expected_service_contexts:
+                entries = by_service.get(service, [])
+                if not entries:
+                    problems.append("missing %s" % service)
+                    continue
+                if len(entries) > 1:
+                    problems.append("%s appears %d times" % (service, len(entries)))
+                    continue
+                number, tokens = entries[0]
+                if (
+                    len(tokens) != 2
+                    or tokens[1] != "u:object_r:recovery_service:s0"
+                ):
+                    problems.append(
+                        "line %d maps %s to %r, expected recovery_service"
+                        % (number, service, " ".join(tokens[1:]))
+                    )
+            if problems:
+                report.fail(
+                    "run-11 SELinux vendor_service_contexts mappings invalid: %s"
+                    % "; ".join(problems)
+                )
+            else:
+                report.ok(
+                    "run-11 SELinux vendor_service_contexts maps trusty and both "
+                    "boot AIDL services to recovery_service"
+                )
+
+    common = overlay / "init.recovery.common.rc"
+    common_sections: List[Dict[str, object]] = []
+    common_text: Optional[str] = None
+    if not common.is_file():
+        report.fail("run-11 init missing: recovery/root/init.recovery.common.rc")
+    else:
+        common_text = read_text_safe(common)
+        if common_text is None:
+            report.fail("recovery/root/init.recovery.common.rc is unreadable or binary")
+        else:
+            common_sections = _parse_rc_sections(common_text)
+            services = _service_blocks(common_text)
+            service_problems: List[str] = []
+            for service_name in (
+                "create_splloader_dual_slot_byname_path",
+                "rmx3834-diag",
+            ):
+                blocks = services.get(service_name, [])
+                if not blocks:
+                    service_problems.append("missing service %s" % service_name)
+                    continue
+                if len(blocks) != 1:
+                    service_problems.append(
+                        "service %s defined %d times"
+                        % (service_name, len(blocks))
+                    )
+                    continue
+                options = _section_command_texts(blocks[0])
+                seclabels = [
+                    option for option in options if option.startswith("seclabel ")
+                ]
+                if seclabels != ["seclabel u:r:recovery:s0"]:
+                    service_problems.append(
+                        "%s seclabel options are %r, expected only "
+                        "'seclabel u:r:recovery:s0'"
+                        % (service_name, seclabels)
+                    )
+            active_common = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in common_text.splitlines()
+            )
+            if "u:r:create_spl_link_recovery:s0" in active_common:
+                service_problems.append(
+                    "stale invalid seclabel u:r:create_spl_link_recovery:s0 remains"
+                )
+            if service_problems:
+                report.fail(
+                    "run-11 init common service seclabel error(s): %s"
+                    % "; ".join(service_problems)
+                )
+            else:
+                report.ok(
+                    "run-11 init.recovery.common.rc sets seclabel "
+                    "u:r:recovery:s0 on create_splloader_dual_slot_byname_path "
+                    "and rmx3834-diag"
+                )
+
+            post_sections = [
+                section
+                for section in common_sections
+                if section["kind"] == "on"
+                and " ".join(str(section["header"]).split()) == "on post-fs-data"
+            ]
+            expected_restorecon = (
+                "restorecon /system/bin/linker64",
+                "restorecon_recursive /system/lib64",
+                "restorecon_recursive /vendor/lib64",
+                "restorecon_recursive /linkerconfig",
+                "restorecon /vendor/bin/tee_rpc",
+                "restorecon /vendor/bin/hw/android.hardware.gatekeeper@1.0-service.trusty",
+                "restorecon /vendor/bin/hw/android.hardware.security.keymint@2.0-unisoc.service.trusty",
+                "restorecon /dev/trusty-ipc-dev0",
+            )
+            if not post_sections:
+                report.fail(
+                    "run-11 init.recovery.common.rc lacks 'on post-fs-data' section"
+                )
+            else:
+                commands = []
+                for section in post_sections:
+                    commands.extend(_section_command_texts(section))
+                command_set = set(commands)
+                missing_restorecon = [
+                    command
+                    for command in expected_restorecon
+                    if command not in command_set
+                ]
+                if missing_restorecon:
+                    report.fail(
+                        "run-11 init.recovery.common.rc on post-fs-data missing "
+                        "targeted restorecon command(s): %s"
+                        % "; ".join(missing_restorecon)
+                    )
+                else:
+                    report.ok(
+                        "run-11 init.recovery.common.rc on post-fs-data has all "
+                        "8 targeted restorecon commands"
+                    )
+
+    forbidden_recursive: List[str] = []
+    forbidden_bases = ("/system/bin", "/system/bin/hw", "/vendor/bin/hw")
+    for rc_path in sorted(overlay.rglob("*.rc")):
+        lines = _active_code_lines(rc_path)
+        if lines is None:
+            continue
+        rel = rc_path.relative_to(root).as_posix()
+        for number, code in lines:
+            tokens = code.split()
+            if not tokens or tokens[0] != "restorecon_recursive":
+                continue
+            for arg in tokens[1:]:
+                path_arg = arg.strip("\"'")
+                for base in forbidden_bases:
+                    if (
+                        path_arg == base
+                        or path_arg.startswith(base + "/")
+                        or path_arg.startswith(base + "*")
+                    ):
+                        forbidden_recursive.append(
+                            "%s:%d: %s" % (rel, number, code)
+                        )
+                        break
+    if forbidden_recursive:
+        report.fail(
+            "run-11 init forbids restorecon_recursive over /system/bin, "
+            "/system/bin/hw or /vendor/bin/hw: %s"
+            % "; ".join(forbidden_recursive)
+        )
+    else:
+        report.ok(
+            "run-11 init has no restorecon_recursive over /system/bin, "
+            "/system/bin/hw or /vendor/bin/hw"
+        )
+
+    hulk_rc = overlay / "init.recovery.ums9230_hulk.rc"
+    ordering_errors: List[str] = []
+    if not hulk_rc.is_file():
+        ordering_errors.append("missing recovery/root/init.recovery.ums9230_hulk.rc")
+    else:
+        hulk_text = read_text_safe(hulk_rc)
+        if hulk_text is None:
+            ordering_errors.append(
+                "recovery/root/init.recovery.ums9230_hulk.rc unreadable/binary"
+            )
+        else:
+            hulk_sections = _parse_rc_sections(hulk_text)
+            import_line: Optional[int] = None
+            for section in hulk_sections:
+                if section["kind"] != "import":
+                    continue
+                header = " ".join(str(section["header"]).split())
+                parts = header.split(None, 1)
+                if len(parts) == 2 and parts[1].strip("\"'") == "/init.recovery.common.rc":
+                    import_line = int(section["line"])
+                    break
+            boot_sections = [
+                section
+                for section in hulk_sections
+                if section["kind"] == "on"
+                and " ".join(str(section["header"]).split()) == "on boot"
+            ]
+            boot_with_starts = []
+            for section in boot_sections:
+                commands = _section_command_texts(section)
+                if (
+                    "class_start hal" in commands
+                    or "class_start early_hal" in commands
+                ):
+                    boot_with_starts.append((section, commands))
+            if import_line is None:
+                ordering_errors.append(
+                    "init.recovery.ums9230_hulk.rc does not import "
+                    "/init.recovery.common.rc"
+                )
+            elif not boot_with_starts:
+                ordering_errors.append(
+                    "init.recovery.ums9230_hulk.rc has no on boot "
+                    "class_start hal/early_hal section"
+                )
+            else:
+                for section, commands in boot_with_starts:
+                    boot_line = int(section["line"])
+                    if import_line >= boot_line:
+                        ordering_errors.append(
+                            "import /init.recovery.common.rc (line %d) must "
+                            "precede on boot class_start hal/early_hal (line %d)"
+                            % (import_line, boot_line)
+                        )
+                    for needed in ("class_start hal", "class_start early_hal"):
+                        if needed not in commands:
+                            ordering_errors.append(
+                                "on boot section at line %d lacks %s"
+                                % (boot_line, needed)
+                            )
+            for rc_path in sorted(overlay.rglob("*.rc")):
+                lines = _active_code_lines(rc_path)
+                if lines is None:
+                    continue
+                for number, code in lines:
+                    if re.match(
+                        r"^class_start\s+(?:hal|early_hal)(?:\s|$)", code
+                    ):
+                        # This concise check catches class_start outside an on
+                        # boot block; boot ordering itself is checked above.
+                        sections = _parse_rc_sections(
+                            read_text_safe(rc_path) or ""
+                        )
+                        in_boot = any(
+                            section["kind"] == "on"
+                            and " ".join(str(section["header"]).split()) == "on boot"
+                            and any(
+                                cmd_line == number and cmd == code
+                                for cmd_line, cmd in section["commands"]  # type: ignore[misc]
+                            )
+                            for section in sections
+                        )
+                        if not in_boot:
+                            ordering_errors.append(
+                                "%s:%d: %s is outside an on boot section"
+                                % (
+                                    rc_path.relative_to(root).as_posix(),
+                                    number,
+                                    code,
+                                )
+                            )
+    if ordering_errors:
+        report.fail(
+            "run-11 init restorecon/class_start ordering error(s): %s"
+            % "; ".join(ordering_errors)
+        )
+    else:
+        report.ok(
+            "run-11 init restorecon ordering: common import precedes on boot "
+            "class_start hal/early_hal and post-fs-data restorecon is registered"
+        )
+
+    rc_expectations = (
+        (
+            "vendor/etc/init/trusty-default.rc",
+            "vendor.sprd.hardware.trusty-service",
+            None,
+        ),
+        (
+            "system/etc/init/android.hardware.boot-service.default_recovery.rc",
+            "vendor.boot-default",
+            "interface aidl android.hardware.boot.IBootControl/default",
+        ),
+        (
+            "system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc",
+            "vendor.sprd.boot-aidl-V1-recovery",
+            "interface aidl vendor.sprd.hardware.boot.IUniBootControl/default",
+        ),
+    )
+    for rel, service_name, interface_line in rc_expectations:
+        rc_path = overlay / rel
+        if not rc_path.is_file():
+            report.fail("run-11 rc override missing: recovery/root/%s" % rel)
+            continue
+        rc_text = read_text_safe(rc_path)
+        if rc_text is None:
+            report.fail("recovery/root/%s is unreadable or binary" % rel)
+            continue
+        services = _service_blocks(rc_text)
+        blocks = services.get(service_name, [])
+        problems: List[str] = []
+        if len(blocks) != 1:
+            problems.append(
+                "expected exactly one service %s, found %d"
+                % (service_name, len(blocks))
+            )
+        else:
+            options = _section_command_texts(blocks[0])
+            seclabels = [
+                option for option in options if option.startswith("seclabel ")
+            ]
+            if seclabels != ["seclabel u:r:recovery:s0"]:
+                problems.append(
+                    "seclabel options %r, expected only "
+                    "'seclabel u:r:recovery:s0'" % (seclabels,)
+                )
+            if interface_line is not None and interface_line not in options:
+                problems.append("missing '%s'" % interface_line)
+        if problems:
+            report.fail(
+                "run-11 rc override recovery/root/%s invalid: %s"
+                % (rel, "; ".join(problems))
+            )
+        else:
+            if interface_line is None:
+                report.ok(
+                    "run-11 rc override recovery/root/%s uses seclabel "
+                    "u:r:recovery:s0" % rel
+                )
+            else:
+                report.ok(
+                    "run-11 rc override recovery/root/%s uses seclabel "
+                    "u:r:recovery:s0 and '%s'" % (rel, interface_line)
+                )
+
+    policy_errors: List[str] = []
+    allowed_selinux_files = {"vendor_file_contexts", "vendor_service_contexts"}
+    forbidden_names = {
+        "file_contexts",
+        "plat_file_contexts",
+        "plat_service_contexts",
+        "plat_property_contexts",
+        "property_contexts",
+        "service_contexts",
+        "seapp_contexts",
+        "selinux_version",
+        "mac_permissions.xml",
+        "sepolicy",
+    }
+    if overlay.is_dir():
+        for path in sorted(overlay.rglob("*")):
+            rel = path.relative_to(overlay).as_posix()
+            parts = rel.split("/")
+            lower_name = path.name.lower()
+            if "selinux" in [part.lower() for part in parts[:-1]]:
+                if rel not in allowed_selinux_files:
+                    policy_errors.append(
+                        "forbidden SELinux config overlay path: %s" % rel
+                    )
+                    continue
+            if rel in allowed_selinux_files:
+                continue
+            if (
+                lower_name in forbidden_names
+                or lower_name.endswith(".cil")
+                or lower_name.startswith("sepolicy")
+                or lower_name.endswith("_sepolicy")
+            ):
+                policy_errors.append(
+                    "forbidden stock sepolicy replacement/merge artifact: %s"
+                    % rel
+                )
+    build_script = root / "ci" / "build_orangefox.sh"
+    if build_script.is_file():
+        script_lines = _active_code_lines(build_script)
+        if script_lines is not None:
+            for number, code in script_lines:
+                policy_config_ref = re.search(
+                    r"(?i)(?:\bsepolicy\b|/etc/selinux\b|plat_file_contexts|"
+                    r"file_contexts|service_contexts|property_contexts|"
+                    r"seapp_contexts|\b[A-Za-z0-9_.-]+\.cil\b)",
+                    code,
+                )
+                manipulation = re.search(
+                    r"(?:\b(?:cp|mv|install|rsync|ln|sed|tee|cat|tar|unzip|dd)\b|"
+                    r">|python3?\b)",
+                    code,
+                )
+                selinux_file_op = (
+                    re.search(r"(?i)\bselinux\b", code) and manipulation
+                )
+                if (policy_config_ref and manipulation) or selinux_file_op:
+                    # The build script must not copy, write or merge stock
+                    # SELinux policy/config; the overlay rules are static.
+                    policy_errors.append(
+                        "ci/build_orangefox.sh:%d manipulates SELinux config: %s"
+                        % (number, code)
+                    )
+    if policy_errors:
+        report.fail(
+            "run-11 SELinux stock sepolicy replacement/merge guard failed: %s"
+            % "; ".join(policy_errors)
+        )
+    else:
+        report.ok(
+            "run-11 SELinux has no stock sepolicy replacement/merge config in "
+            "overlay or build script"
+        )
+
+
+def check_run11_ueventd(root: Path, report: Report) -> None:
+    """Validate run-11 ueventd.rc Operator_Bin and modem sysfs syntax fixes."""
+    ueventd = root / "recovery" / "root" / "vendor" / "etc" / "ueventd.rc"
+    if not ueventd.is_file():
+        report.fail(
+            "run-11 ueventd missing: recovery/root/vendor/etc/ueventd.rc"
+        )
+        return
+    lines = _active_code_lines(ueventd)
+    if lines is None:
+        report.fail(
+            "recovery/root/vendor/etc/ueventd.rc is unreadable or binary"
+        )
+        return
+
+    active_operator: List[str] = []
+    malformed_sys: List[str] = []
+    malformed_dev: List[str] = []
+    malformed_modem: List[str] = []
+    active_modem: Dict[str, int] = {}
+    sys_count = 0
+    for number, code in lines:
+        if "Operator_Bin" in code:
+            active_operator.append("line %d: %s" % (number, code))
+        tokens = code.split()
+        if tokens[0].startswith("/sys/"):
+            sys_count += 1
+            if len(tokens) not in (5, 6):
+                malformed_sys.append(
+                    "line %d (%d tokens): %s" % (number, len(tokens), code)
+                )
+            if tokens[0].startswith("/sys/class/modem/"):
+                active_modem[" ".join(tokens)] = number
+                if len(tokens) != 5:
+                    malformed_modem.append(
+                        "line %d (%d tokens): %s"
+                        % (number, len(tokens), code)
+                    )
+        elif tokens[0].startswith("/dev/") and len(tokens) != 4:
+            malformed_dev.append(
+                "line %d (%d tokens): %s" % (number, len(tokens), code)
+            )
+
+    if active_operator:
+        report.fail(
+            "run-11 ueventd.rc still has active Operator_Bin line(s): %s"
+            % "; ".join(active_operator)
+        )
+    else:
+        report.ok(
+            "run-11 ueventd.rc has no active Operator_Bin entries "
+            "(removed/commented)"
+        )
+
+    expected_modem = (
+        "/sys/class/modem/debug-log channel 0664 system system",
+        "/sys/class/modem/serdes0 channel 0664 system system",
+        "/sys/class/modem/serdes1 channel 0664 system system",
+        "/sys/class/modem/serdes0 freq 0664 system system",
+        "/sys/class/modem/serdes1 freq 0664 system system",
+    )
+    missing_modem = [
+        line for line in expected_modem if line not in active_modem
+    ]
+    if malformed_sys or malformed_dev or malformed_modem:
+        details: List[str] = []
+        if malformed_sys:
+            details.append("malformed /sys entries: " + "; ".join(malformed_sys))
+        if malformed_dev:
+            details.append("malformed /dev entries: " + "; ".join(malformed_dev))
+        if malformed_modem:
+            details.append(
+                "malformed /sys/class/modem entries: " + "; ".join(malformed_modem)
+            )
+        report.fail("run-11 ueventd.rc syntax errors: %s" % "; ".join(details))
+    elif missing_modem:
+        report.fail(
+            "run-11 ueventd.rc missing expected 5-token modem entries: %s"
+            % "; ".join(missing_modem)
+        )
+    else:
+        report.ok(
+            "run-11 ueventd.rc has all 5 /sys/class/modem entries in valid "
+            "5-token form and %d active /sys entries valid (5/6 tokens)"
+            % sys_count
+        )
+
+
+def check_run11_drm_guard(root: Path, report: Report) -> None:
+    """Validate the run-11 DRM audit and blank-state guard coverage."""
+    audit = root / "recovery" / "DRM_UI_AUDIT.md"
+    if not audit.is_file():
+        report.fail("run-11 DRM audit missing: recovery/DRM_UI_AUDIT.md")
+    else:
+        audit_text = read_text_safe(audit)
+        if audit_text is None or not audit_text.strip():
+            report.fail("recovery/DRM_UI_AUDIT.md is empty or unreadable")
+        else:
+            report.ok(
+                "run-11 DRM audit recovery/DRM_UI_AUDIT.md exists and is "
+                "non-empty (%d bytes)" % audit.stat().st_size
+            )
+
+    patch_tool = root / "tools" / "patch_graphics_drm.py"
+    if not patch_tool.is_file():
+        report.fail("run-11 DRM patch tool missing: tools/patch_graphics_drm.py")
+    else:
+        patch_text = read_text_safe(patch_tool)
+        if patch_text is None:
+            report.fail("tools/patch_graphics_drm.py is unreadable or binary")
+        else:
+            try:
+                tree = ast.parse(patch_text, filename=str(patch_tool))
+            except SyntaxError as exc:
+                report.fail(
+                    "tools/patch_graphics_drm.py has a Python syntax error: %s"
+                    % exc
+                )
+            else:
+                run8_markers = (
+                    "plane_prop_takes",
+                    "DRM_MODE_PROP_IMMUTABLE",
+                    "has_mode_properties",
+                    "number_of_lms = 1",
+                )
+                missing_run8 = [
+                    marker for marker in run8_markers if marker not in patch_text
+                ]
+                string_constants = [
+                    node.value
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                ]
+                guard_constant = any(
+                    "update_plane_fb" in value
+                    and re.search(
+                        r"if\s*\(\s*current_blank_state\s*\)\s*"
+                        r"(?:\{\s*)?\n?\s*return\s*;",
+                        value,
+                    )
+                    is not None
+                    for value in string_constants
+                )
+                if missing_run8 or not guard_constant:
+                    details = []
+                    if missing_run8:
+                        details.append(
+                            "missing run-8 marker(s): %s"
+                            % ", ".join(missing_run8)
+                        )
+                    if not guard_constant:
+                        details.append(
+                            "missing update_plane_fb() blank-state guard "
+                            "'if (current_blank_state) return;'"
+                        )
+                    report.fail(
+                        "tools/patch_graphics_drm.py run-11 DRM markers invalid: %s"
+                        % "; ".join(details)
+                    )
+                else:
+                    report.ok(
+                        "tools/patch_graphics_drm.py retains run-8 markers and "
+                        "has the update_plane_fb() current_blank_state guard"
+                    )
+
+    test_file = root / "tests" / "test_patch_graphics_drm.py"
+    if not test_file.is_file():
+        report.fail(
+            "run-11 DRM guard tests missing: tests/test_patch_graphics_drm.py"
+        )
+    else:
+        test_text = read_text_safe(test_file)
+        if test_text is None:
+            report.fail("tests/test_patch_graphics_drm.py is unreadable or binary")
+        else:
+            missing_coverage: List[str] = []
+            if "current_blank_state" not in test_text:
+                missing_coverage.append("current_blank_state")
+            if "update_plane_fb" not in test_text:
+                missing_coverage.append("update_plane_fb")
+            if not re.search(
+                r"def\s+test_[A-Za-z0-9_]*blank[A-Za-z0-9_]*guard[A-Za-z0-9_]*\s*\(",
+                test_text,
+            ):
+                missing_coverage.append("blank-state guard test method")
+            if missing_coverage:
+                report.fail(
+                    "tests/test_patch_graphics_drm.py lacks run-11 guard "
+                    "coverage marker(s): %s" % ", ".join(missing_coverage)
+                )
+            else:
+                report.ok(
+                    "tests/test_patch_graphics_drm.py includes run-11 "
+                    "update_plane_fb() blank-state guard coverage"
+                )
+
+    build_script = root / "ci" / "build_orangefox.sh"
+    if not build_script.is_file():
+        report.fail(
+            "run-11 DRM guard CI wiring missing: ci/build_orangefox.sh"
+        )
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            report.fail("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            missing_wiring: List[str] = []
+            if "if (current_blank_state)" not in build_active:
+                missing_wiring.append(
+                    "patched graphics_drm.cpp marker 'if (current_blank_state)'"
+                )
+            for marker in (
+                "drm_blank_state_guard",
+                "run11_vintf_selinux_ueventd_overlay",
+                "GRAPHICS_DRM_PATCHED.txt",
+            ):
+                if marker not in build_active:
+                    missing_wiring.append("summary/artifact marker %s" % marker)
+            if missing_wiring:
+                report.fail(
+                    "ci/build_orangefox.sh lacks run-11 DRM/overlay wiring: %s"
+                    % ", ".join(missing_wiring)
+                )
+            else:
+                report.ok(
+                    "ci/build_orangefox.sh requires the run-11 blank-state guard "
+                    "marker and records DRM/overlay summary markers"
+                )
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Static validation for the RMX3834 OrangeFox device tree."
+    )
+    parser.add_argument(
+        "--root",
+        default=None,
+        help="device tree root (default: parent of ci/)",
+    )
+    args = parser.parse_args(argv)
+    root = (
+        Path(args.root).resolve()
+        if args.root
+        else Path(__file__).resolve().parents[1]
+    )
+    if not root.is_dir():
+        print("validate_static: root directory not found: %s" % root)
+        return 2
+
+    report = Report()
+    print("Validating RMX3834 device tree at %s" % root)
+
+    check_required_files(root, report)
+    check_gitlab_ci_config(root, report)
+    check_prebuilts(root, report)
+    assignments, _make_files = parse_make_files(root)
+    check_build_config(root, assignments, report)
+    check_banned_tokens(root, report)
+    check_fstab_and_flags(root, report)
+    check_xml_json(root, report)
+    check_init_rc(root, report)
+    check_run8_diag_wiring(root, report)
+    check_graphics_drm_patch(root, report)
+    check_run11_vintf(root, report)
+    check_run11_selinux_init(root, report)
+    check_run11_ueventd(root, report)
+    check_run11_drm_guard(root, report)
+
+    print(
+        "\nSummary: %d passed, %d failed, %d warning(s)"
+        % (report.passed, len(report.failures), len(report.warnings))
+    )
+    if report.failures:
+        print("RESULT: FAIL")
+        return 1
+    print("RESULT: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

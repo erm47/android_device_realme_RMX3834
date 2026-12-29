@@ -40,8 +40,8 @@
 /dev/block/by-name/l_agdsp*       0660     system      system
 /dev/block/by-name/calinv        0660     system      system
 /dev/block/by-name/pm_sys*       0660     system      system
-/vendor/odm/etc/ncfg_def/Operator_Bin/*       0660     system      system
-/odm/etc/ncfg_def/Operator_Bin/*       0660     system      system
+#/vendor/odm/etc/ncfg_def/Operator_Bin/*       0660     system      system
+#/odm/etc/ncfg_def/Operator_Bin/*       0660     system      system
 /dev/block/by-name/common_rs1_b  0660     system      system
 # device/sprd/vnd_mpool/module/vendor/sensor/main.ueventd.rc
 # SPDX-FileCopyrightText: 2016-2023 Unisoc (Shanghai) Technologies Co., Ltd
@@ -197,11 +197,11 @@
 /dev/rpmb0           0660     system      system
 /dev/tmc_etb         0660     system      system
 
-/sys/class/modem/debug-log/channel 0664    system    system
-/sys/class/modem/serdes0/channel   0664    system    system
-/sys/class/modem/serdes1/channel   0664    system    system
-/sys/class/modem/serdes0/freq	   0664    system    system
-/sys/class/modem/serdes1/freq      0664    system    system
+/sys/class/modem/debug-log            channel              0664    system        system
+/sys/class/modem/serdes0              channel              0664    system        system
+/sys/class/modem/serdes1              channel              0664    system        system
+/sys/class/modem/serdes0              freq                 0664    system        system
+/sys/class/modem/serdes1              freq                 0664    system        system
 
 /dev/dmc_mpu       0660     system     system
 /sys/class/display/dphy0              hop                  0660    system        system

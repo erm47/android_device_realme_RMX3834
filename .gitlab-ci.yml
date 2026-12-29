@@ -1,0 +1,91 @@
+# GitLab CI for the RMX3834 OrangeFox device tree.
+#
+# validate          lightweight checks on pushes to orangefox/main, merge
+#                   requests and web pipelines: unit tests, py_compile, bash -n
+#                   and ci/validate_static.py.  Uses python:3.11-slim; no AOSP
+#                   sync, compilation or downloads.
+# build-orangefox   manual-only OrangeFox fox_12.1 build (never automatic on
+#                   push or merge request).  Start it from the pipeline UI once
+#                   validate passes.  It reproduces the former GitHub Actions
+#                   build job with GitLab CI variables; see ci/build_orangefox.sh
+#                   and README.md for runner requirements and safety markers.
+#
+# Shared runner caveat: a full fox_12.1 sync/build needs at least 45 GiB free
+# disk for the sync alone (300 GB recommended for a full build environment),
+# ~32 GB RAM and many hours.  GitLab.com shared runners normally cannot satisfy
+# that; the fail-closed capacity check in ci/build_orangefox.sh stops before
+# syncing when the floor is not met.  Use a larger self-managed runner and add
+# matching tags below for real builds.
+
+stages:
+  - validate
+  - build
+
+variables:
+  # Internal build numbering carried over from the former GitHub Actions
+  # run_number/run_attempt pair.  Override with pipeline variables (or update
+  # here) when starting the next run; see README.md.
+  RUN_NUMBER: "11"
+  RUN_ATTEMPT: "1"
+  # REFERENCE_VENDOR_BOOT_URL and OF_DEFAULT_KEYMASTER_VERSION are intentionally
+  # unset by default.  Supply them as pipeline variables for a manual build.
+  PYTHONDONTWRITEBYTECODE: "1"
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == "orangefox" || $CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+
+validate:
+  stage: validate
+  image: python:3.11-slim
+  timeout: 30 minutes
+  interruptible: true
+  variables:
+    # The 75 MB stock CPIO fixture and /opt/rmx3834 are only present on the
+    # maintainer workstation; stock-fixture tests skip cleanly on CI.  Synthetic
+    # CPIO/LZ4 tests and checked-in prebuilt checks still run.
+    RMX3834_SKIP_STOCK_TESTS: "1"
+  script:
+    - |
+      set -euo pipefail
+      python3 -m unittest discover -s tests -p 'test*.py' -v
+    - |
+      set -euo pipefail
+      find . -path ./.git -prune -o -name '*.py' -print0 \
+        | xargs -0 -r -n 1 python3 -m py_compile
+    - |
+      set -euo pipefail
+      find . -path ./.git -prune -o -name '*.sh' -print0 \
+        | xargs -0 -r -n 1 bash -n
+    - |
+      set -euo pipefail
+      python3 ci/validate_static.py
+
+build-orangefox:
+  stage: build
+  image: ubuntu:22.04
+  timeout: 6h
+  interruptible: false
+  # Serialize builds per ref, mirroring the old concurrency group; never cancel
+  # an in-progress build.  Lightweight cleanup/apt install only happens inside
+  # this ephemeral container (not on shell runners).
+  resource_group: build-orangefox-$CI_COMMIT_REF_SLUG
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "orangefox" || $CI_COMMIT_BRANCH == "main"'
+      when: manual
+      allow_failure: true
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+      when: manual
+      allow_failure: true
+  artifacts:
+    name: "OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT}"
+    paths:
+      - artifacts/
+    expire_in: 14 days
+    when: always
+  script:
+    - bash ci/build_orangefox.sh

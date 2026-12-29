@@ -4,20 +4,28 @@ OrangeFox Recovery `fox_12.1` (R12.0) device tree for the **Realme Note 50**
 (`RMX3834` / model `RE5C9F` / board `ums9230_hulk`, Unisoc UMS9230 / Tiger
 T612).
 
-- Repository: <https://github.com/erm47/android_device_realme_RMX3834>
+- Repository: <https://gitlab.com/erm471/android_device_realme_RMX3834>
+  (formerly <https://github.com/erm47/android_device_realme_RMX3834>; CI
+  migrated to GitLab CI in `.gitlab-ci.yml`).
 - Branch/status: `orangefox` is the repository default branch (initial push
-  `bda1959`; the CI build ran on commit `d8112cf`); the `wip` snapshot remains.
-- Build/validation status: **Run-8 is prepared but has not been built or
-  tested on RMX3834 hardware yet.** The next manual `build-orangefox.yml`
-  dispatch applies the audited run-8 `minuitwrp/graphics_drm.cpp` patch
-  (`tools/patch_graphics_drm.py`) in CI and ships the expanded diagnostic
-  payload (misc slots `0x80000`–`0xE0000`); see
+  `bda1959`; the historical GitHub Actions build ran on commit `d8112cf`);
+  the `wip` snapshot remains.
+- Build/validation status: **Run-11 is prepared but has not been built or
+  tested on RMX3834 hardware yet.** The next manual `build-orangefox` GitLab
+  CI job (`ci/build_orangefox.sh`) applies the audited run-8
+  `minuitwrp/graphics_drm.cpp` patch (`tools/patch_graphics_drm.py`, with the
+  run-11 `update_plane_fb()` blank-state guard), ships the expanded diagnostic
+  payload (misc slots `0x80000`–`0xE0000`) and includes the run-11
+  VINTF/SELinux/init/ueventd overlay fixes; see
+  [Run-11 VINTF, SELinux/init, ueventd and DRM guard](#run-11-vintf-selinuxinit-ueventd-and-drm-guard)
+  and
   [Run-8 graphics DRM patch and diagnostics](#run-8-graphics-drm-patch-and-diagnostics).
-  Run-7 build `52072117086` (commit `4afbb04`) completed
-  2026-12-27T07:58:10Z and its artifact `OrangeFox-RMX3834-fox_12.1-run-7-1`
-  was uploaded; run-7 was then tested on hardware and reached userspace, but
-  recovery display failed with DRM `-EINVAL` (`-22`) and `adbd` kept
-  restarting (see [Run-7 hardware findings](#run-7-hardware-findings)).
+  Historical GitHub Actions run-7 build `52072117086` (commit `4afbb04`)
+  completed 2026-12-27T07:58:10Z and its artifact
+  `OrangeFox-RMX3834-fox_12.1-run-7-1` was uploaded; run-7 was then tested on
+  hardware and reached userspace, but recovery display failed with DRM
+  `-EINVAL` (`-22`) and `adbd` kept restarting (see
+  [Run-7 hardware findings](#run-7-hardware-findings)).
   (A repacked stock `vendor_boot` booted recovery on 2026-12-27.) Whole built
   `vendor_boot` images remain diagnostic-only; AVB uses the AOSP test key and
   bootloader acceptance is unverified.
@@ -103,19 +111,26 @@ device/realme/RMX3834/
 │   └── vendor_ramdisk00.lz4
 ├── recovery/
 │   ├── OVERLAY_AUDIT.md       # provenance, hashes, rationale, verification
-│   └── root/                  # curated 35-file recovery overlay (merged into ramdisk)
+│   └── root/                  # curated 44-file recovery overlay (merged into ramdisk)
+├── .gitlab-ci.yml             # GitLab CI: validate + manual OrangeFox build
+├── AGENTS.md                  # agent/working notes
+├── ci/
+│   ├── build_orangefox.sh     # manual OrangeFox fox_12.1 build script
+│   ├── summarize_vendor_boot.py # vendor_boot header/fragment summary
+│   ├── validate_static.py     # static device-tree validator
+│   └── verify_reference_merge.py # reference-repack marker verifier
 ├── tests/
-│   └── test_ramdisk_tools.py  # unit tests for the Python ramdisk tools
+│   ├── test_patch_graphics_drm.py # graphics DRM patch tests
+│   ├── test_ramdisk_tools.py  # unit tests for the Python ramdisk tools
+│   ├── test_validate_static.py # run-11 static validator tests
+│   └── test_verify_diag_image.py # run-8 diag verifier tests
 ├── tools/
 │   ├── extract_ramdisk.py     # safe newc CPIO parser/extractor
 │   ├── lz4_legacy.py          # LZ4 legacy-frame decoder (ctypes + pure Python fallback)
+│   ├── patch_graphics_drm.py  # audited run-8 patch + run-11 blank-state guard
 │   ├── prepare_recovery.py    # stock vendor ramdisk merge + overlay application
-│   └── prepare_recovery.sh    # BOARD_RECOVERY_IMAGE_PREPARE wrapper
-└── .github/
-    ├── scripts/validate_static.py
-    └── workflows/
-        ├── validate.yml
-        └── build-orangefox.yml
+│   ├── prepare_recovery.sh    # BOARD_RECOVERY_IMAGE_PREPARE wrapper
+│   └── verify_diag_image.py   # run-8 diagnostic payload verifier
 ```
 
 `recovery/OVERLAY_AUDIT.md` is intentionally outside `recovery/root/` so it
@@ -127,7 +142,7 @@ empty; see [Graphics DRM decision](#graphics-drm-decision).
 All stock-derived files were extracted locally from the read-only stock
 Android 15 dump. No files were downloaded, and no complete system, vendor or
 super partition image is committed here. Sizes and SHA-256 hashes (verified by
-`.github/scripts/validate_static.py`):
+`ci/validate_static.py`):
 
 | File | Size | SHA-256 | Source / role |
 | --- | ---: | --- | --- |
@@ -139,10 +154,11 @@ super partition image is committed here. Sizes and SHA-256 hashes (verified by
 The recovery overlay is curated and audited in
 [`recovery/OVERLAY_AUDIT.md`](recovery/OVERLAY_AUDIT.md):
 
-- `recovery/root/` contains **35 files, 2,552,284 bytes**:
-  - 13 curated configuration/rc/VINTF/fstab/flags files (30,804 bytes), and
+- `recovery/root/` contains **44 files, 2,590,149 bytes**:
+  - 22 curated configuration/rc/VINTF/SELinux/ueventd/fstab/flags/diagnostic
+    files (68,669 bytes), and
   - 22 byte-identical stock vendor-partition closure binaries/libraries
-    (2,521,480 bytes) for KeyMint, Gatekeeper and Trusty.
+    (2,521,480 bytes) for KeyMint, Gatekeeper, Trusty and `tee_rpc`.
 - The full stock closure is 36 files / 8,823,648 bytes. The 14 shared
   libraries already present in the stock recovery ramdisk `system/lib64/`
   (`libc.so`, `libm.so`, `libbase.so`, `libc++.so`, `libbinder.so`,
@@ -161,12 +177,15 @@ The recovery overlay is curated and audited in
 
 ### Overlay contents summary
 
-- `init.recovery.common.rc` (curated from the 218-line stock file to 128 lines;
-  4,631 bytes): removes nonexistent services/paths (`healthd`, `mlogservice`,
-  `bt_stack.conf`), removes the stock Unisoc configfs USB gadget setup that
-  conflicts with OrangeFox (`sys.usb.configfs 0`, OrangeFox USB init), removes
-  the stock `recovery` service class start, and keeps stock
-  `create_splloader_dual_slot_byname_path` and other benign operations.
+- `init.recovery.common.rc` (175 lines, 6,992 bytes): curated from the 218-line
+  stock file to remove nonexistent services/paths (`healthd`, `mlogservice`,
+  `bt_stack.conf`), remove the stock Unisoc configfs USB gadget setup that
+  conflicts with OrangeFox (`sys.usb.configfs 0`, OrangeFox USB init), remove
+  the stock `recovery` service class start, and keep stock
+  `create_splloader_dual_slot_byname_path` and other benign operations. Run-11
+  adds `seclabel u:r:recovery:s0` on the splloader and `rmx3834-diag` services
+  and a targeted `on post-fs-data` restorecon block (see
+  [Run-11 VINTF, SELinux/init, ueventd and DRM guard](#run-11-vintf-selinuxinit-ueventd-and-drm-guard)).
 - `init.recovery.ums9230_hulk.rc` (14 lines): imports
   `/init.recovery.common.rc` and starts `core`, `hal` and `early_hal` on boot
   (OrangeFox's `init.rc` starts only `default`).
@@ -185,17 +204,26 @@ The recovery overlay is curated and audited in
   `/external_sd` and `/usb_otg`. No TWRP `partition.cpp` /
   `partitionmanager.cpp` patch is claimed or needed; OrangeFox's built-in
   `Prepare_Super_Volume` / logical partition handling is relied upon.
-- `vendor/etc/ueventd.rc` (15,960 bytes): byte-identical copy of stock
-  `vendor_a/etc/ueventd.rc` supplying device-node rules such as
+- `vendor/etc/ueventd.rc` (16,104 bytes, 266 lines): based on stock
+  `vendor_a/etc/ueventd.rc` with run-11 parse fixes — both `Operator_Bin` lines
+  commented out and the five `/sys/class/modem/*` entries rewritten to valid
+  5-token form — while supplying device-node rules such as
   `/dev/trusty-ipc-dev0` (`0660 system system`), `/dev/input/event*`
   (`0660 system input`) and backlight/panel sysfs attributes.
 - Four stock vendor services with exact stock binaries/rc/VINTF:
   `vendor.gatekeeper-1-0`, `vendor.keymint-unisoc-2.0` (AIDL KeyMint 2.0),
-  the trusty service (`vendor.sprd.hardware.trusty-service`) and
-  `vendor.tee_rpc` (`seclabel u:r:tee:s0`). The stock KeyMint VINTF manifest is
-  AIDL `android.hardware.security.keymint` v2 with `secureclock` and
+  the trusty service (`vendor.sprd.hardware.trusty-service`, run-11
+  `seclabel u:r:recovery:s0`) and `vendor.tee_rpc` (`seclabel u:r:tee:s0`).
+  The stock KeyMint VINTF manifest is AIDL
+  `android.hardware.security.keymint` v2 with `secureclock` and
   `sharedsecret`; there is **no** `android.hardware.keymaster` manifest in the
   stock vendor tree.
+- Run-11 overlay additions: `vendor/etc/vintf/manifest.xml`,
+  `vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml` (empty override),
+  `system/manifest.xml`, `vendor_file_contexts`, `vendor_service_contexts`,
+  the two boot AIDL rc overrides under `system/etc/init/`, and the
+  `seclabel`/restorecon updates described in
+  [Run-11 VINTF, SELinux/init, ueventd and DRM guard](#run-11-vintf-selinuxinit-ueventd-and-drm-guard).
 
 ## Recovery ramdisk merge and protected files
 
@@ -504,13 +532,14 @@ BOARD_AVB_VENDOR_BOOT_ROLLBACK_INDEX_LOCATION := 0
    Sourcing `build/envsetup.sh` picks up `vendorsetup.sh`, which exports
    `FOX_BUILD_DEVICE=RMX3834`, `FOX_AB_DEVICE=1`,
    `FOX_VIRTUAL_AB_DEVICE=1`, `FOX_VENDOR_BOOT_RECOVERY=1` and
-   `FOX_VANILLA_BUILD=1`. The workflow additionally exports
+   `FOX_VANILLA_BUILD=1`. The CI build script (`ci/build_orangefox.sh`)
+additionally exports
    `ALLOW_MISSING_DEPENDENCIES=true`, `LC_ALL=C`, `LANG=C`; it exports
    `OF_DEFAULT_KEYMASTER_VERSION` and `FOX_REFERENCE_VENDOR_BOOT_IMAGE` only
    when provided non-empty.
 3. The recovery build target is `vendorbootimage`, **not** `recoveryimage`.
    Expected outputs under `out/target/product/RMX3834/` include
-   `vendor_boot.img`; if OrangeFox tooling produces them, the workflow also
+   `vendor_boot.img`; if OrangeFox tooling produces them, the CI build also
    collects `OrangeFox*.img`, `OrangeFox*.zip` and `OrangeFox*.md5`.
 
 OrangeFox v4 ZIP installer behavior (documented upstream defaults, not yet
@@ -522,11 +551,11 @@ whole-image flashing and is unsafe here. See
 [Critical flashing warning](#critical-flashing-warning).
 
 Full AOSP builds are heavy: OrangeFox documents at least 45 GB free disk for a
-sync and recommends a 300 GB / 32 GB RAM build environment (the workflow
-enforces a 45 GiB free-disk floor). The local maintainer host has no `make`,
-`gcc`, `mkbootfs` or `mkfs.erofs`, so no local AOSP build was run; the manual
-CI workflow build did succeed on `ubuntu-latest` (see
-[GitHub Actions workflows](#github-actions-workflows)).
+sync and recommends a 300 GB / 32 GB RAM build environment (the GitLab CI
+build enforces a 45 GiB free-disk floor and fails closed). The local maintainer
+host has no `make`, `gcc`, `mkbootfs` or `mkfs.erofs`, so no local AOSP build
+was run; the historical manual GitHub Actions build did succeed on
+`ubuntu-latest` (see [GitLab CI](#gitlab-ci)).
 
 ## Critical flashing warning
 
@@ -542,7 +571,7 @@ containing it) as-is.**
   `BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT=true` produces a **4-byte
   empty PLATFORM fragment** plus a separate RECOVERY fragment
   (`vendor_ramdisk01`, name `recovery`, type `0x2`).
-- The completed CI run
+- The completed historical GitHub Actions CI run
   [51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
   confirms this: its `vendor_boot.img` and
   `OrangeFox-R12.0-Unofficial-RMX3834.img` (both 104,857,600 bytes, SHA-256
@@ -574,17 +603,18 @@ Safe deployment options (none validated on physical RMX3834):
    process_reference_vendor_boot_image()` only replaces a recovery fragment
    that already exists in the reference image. Stock RMX3834 `vendor_boot_a/b`
    unpack to a single PLATFORM file and have no recovery fragment, so the
-   repack silently does nothing for a PLATFORM-only stock reference. The CI
-   workflow therefore fails closed when PLATFORM is still empty and writes
-   `DO_NOT_FLASH_WHOLE.txt`. The current OrangeFox repack cannot preserve the
-   stock PLATFORM from these stock images.
+   repack silently does nothing for a PLATFORM-only stock reference. The
+   GitLab CI build (`ci/build_orangefox.sh`) therefore fails closed when
+   PLATFORM is still empty and writes `DO_NOT_FLASH_WHOLE.txt`. The current
+   OrangeFox repack cannot preserve the stock PLATFORM from these stock
+   images.
 
 Before any flashing:
 
 - Verify stock `vendor_boot_a` **and** `vendor_boot_b` backups and their
   checksums first (do not assume the slots are identical).
 - Inspect any built image with `unpack_bootimg` and `avbtool`.
-- Review workflow artifact markers:
+- Review CI artifact markers:
   - `DO_NOT_FLASH_WHOLE.txt` present -> do not whole-flash any image;
   - `REFERENCE_MERGE_UNVERIFIED.txt` present -> reference merge could not be
     verified;
@@ -610,13 +640,14 @@ Run-7 adds a diagnostic payload to the recovery ramdisk for hardware bring-up:
   `misc` slot `0x20000`, plus a heartbeat ring at `0x40000`/`0x60000`. Each
   region is at most 128 KiB and is framed by `RMX3834_DIAG_BEGIN` /
   `RMX3834_DIAG_END`; stock `misc` data at `0x800`/`0x8000` is untouched.
-- CI runs `tools/verify_diag_image.py` against the built image and writes
+- GitLab CI (`ci/build_orangefox.sh`) runs `tools/verify_diag_image.py`
+  against the built image and writes
   `DIAG_PAYLOAD_VERIFIED.txt`; see the run-7 build result below.
 
 ### Run-7 build result (52072117086)
 
-Run-7 build `52072117086` (commit `4afbb04`) completed
-`2026-12-27T07:58:10Z`. The build step succeeded and artifact
+Historical GitHub Actions run-7 build `52072117086` (commit `4afbb04`)
+completed `2026-12-27T07:58:10Z`. The build step succeeded and artifact
 `OrangeFox-RMX3834-fox_12.1-run-7-1` was uploaded (ZIP SHA-256
 `b9f37c3d5e8dd262f057376abbea38ee8cc5876fadac289695737ba9df3e9167`; extracted
 artifact ready at `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/`).
@@ -632,7 +663,8 @@ artifact ready at `/opt/rmx3834/rmx3834-artifacts/run-7/extracted/`).
   inner `vendor_ramdisk_recovery.cpio` SHA-256
   `fc1b63cfe080b7217755d09448f23b7fb50a5fad1fe2a28a041d615d0db4d42f`
   matches the RECOVERY fragment.
-- CI step `Verify run-7 diagnostic payload in vendor_boot.img` failed only
+- Former GitHub Actions CI step `Verify run-7 diagnostic payload in
+  vendor_boot.img` failed only
   because `tools/verify_diag_image.py` wrongly expected `sbin/recovery`
   instead of `system/bin/recovery` (a verifier path bug, not a build/payload
   failure). The bug is fixed in `tools/verify_diag_image.py` and
@@ -674,13 +706,18 @@ preserved stock VBMeta/footer reproduced stock `vendor_boot_b` and
 The local stock repack is byte-identical to stock and the repack tooling is
 cleared; this does **not** prove the freeze root cause. Run-7 was subsequently
 tested on hardware and reached userspace, with the remaining failures isolated
-to DRM display (`-EINVAL`) and restarting `adbd`; run-8 targets those findings
-and remains diagnostic-only and untested on device.
+to DRM display (`-EINVAL`) and restarting `adbd`; run-8 targeted those findings
+and run-10 confirmed the DRM startup fix while exposing the failures addressed
+by run-11. Built images remain diagnostic-only.
 
 ## Run-8 graphics DRM patch and diagnostics
 
-Run-8 responds to the run-7 hardware findings. It has **not been built or
-tested on RMX3834 hardware yet**.
+Run-8 responds to the run-7 hardware findings. Run-10 hardware testing
+confirmed the run-8 DRM startup fixes (single-LM fallback and immutable
+`zpos` skip), but exposed the blanked-fastboot `-22` failure and
+normal-recovery VINTF/SELinux/init/ueventd failures addressed by run-11
+(see
+[Run-11 VINTF, SELinux/init, ueventd and DRM guard](#run-11-vintf-selinuxinit-ueventd-and-drm-guard)).
 
 ### Audited `graphics_drm.cpp` patch
 
@@ -693,15 +730,17 @@ tested on RMX3834 hardware yet**.
   `has_mode_properties` and sets `number_of_lms = 1` when `sprd-drm` exposes no
   `mode_properties` connector property, moves the plane-count check after
   connector discovery, and logs the selected LM count and first plane id.
-- The workflow step `Apply audited RMX3834 run-8 graphics_drm.cpp patch`
-  resolves `tools/patch_graphics_drm.py` from the checked-out device tree,
+- The GitLab CI build step `Apply audited RMX3834 run-8 graphics_drm.cpp
+  patch` (in `ci/build_orangefox.sh`) resolves `tools/patch_graphics_drm.py`
+  from the repository or checked-out device tree,
   records SHA-256 before/after, runs `python3 "$patch_tool" "$upstream"`,
   requires the patched markers (`plane_prop_takes`, `DRM_MODE_PROP_IMMUTABLE`,
   `has_mode_properties`, `number_of_lms = 1`), rejects the old unconditional
   zpos-add pattern, and writes `artifacts/GRAPHICS_DRM_PATCHED.txt`. It still
   warns if a legacy `issue_atomic/graphics_drm.cpp` exists, without copying it.
 - The patch tool supports `--check` and is covered by the static validator;
-  the patched display path remains unverified until run-8 boots on hardware.
+  run-10 confirmed the run-8 startup path, while the run-11 blank-state
+  guard remains unverified until run-11 boots on hardware.
 
 ### Expanded diagnostic payload
 
@@ -718,187 +757,319 @@ tested on RMX3834 hardware yet**.
   `^[^=]*$` pattern, adbd process capture, `logcat -d`, targeted dmesg, and
   `/sys/class/udc` state without the nonexistent
   `/config/usb_gadget/g1/state` path.
-- CI step `Verify run-8 diagnostic payload in vendor_boot.img` runs
-  `tools/verify_diag_image.py` against the built image and writes
+- GitLab CI build step `Verify run-8 diagnostic payload in vendor_boot.img`
+  (in `ci/build_orangefox.sh`) runs `tools/verify_diag_image.py` against the
+  built image and writes
   `DIAG_PAYLOAD_VERIFIED.txt`. The payload is diagnostic-only and untested on
   device.
 
 These whole `vendor_boot.img` images remain **diagnostic-only**. Do not flash
 them whole; no flashing commands are provided.
 
-## GitHub Actions workflows
+## Run-11 VINTF, SELinux/init, ueventd and DRM guard
 
-Both workflow files are present and have run on GitHub Actions.
-`validate.yml` succeeded on the `orangefox` push (run
-[51718033505](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51718033505))
-and again on commit `d8112cf` (run #6), completing all steps (unit tests,
-`py_compile`, `bash -n`, `validate_static.py`). The manual-dispatch
-`build-orangefox.yml` workflow succeeded in run
-[51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
-on commit `d8112cf` (`ubuntu-latest`); that run-5 build was not separately
-tested on hardware. Run-7 build `52072117086` (commit `4afbb04`) completed
-`2026-12-27T07:58:10Z` with the build step succeeding and its artifact
-uploaded; its verifier step failed only on the verifier path bug fixed
-locally, and the run-7 artifact was later tested on hardware (see
-[Run-7 diagnostic build](#run-7-diagnostic-build)). Run-8 changes (audited
-graphics DRM patch and expanded diagnostics) are prepared in the workflow and
-device tree but have not been built or tested on device yet.
+Run-11 targets the run-10 normal-recovery failures recorded in
+`recovery/OVERLAY_AUDIT.md` section 14 and the fastboot-path DRM failure in
+`recovery/DRM_UI_AUDIT.md`. It is **prepared but not built or tested on
+RMX3834 hardware yet**.
 
-### `.github/workflows/validate.yml`
+### What changed
+
+- **VINTF:** adds `vendor/etc/vintf/manifest.xml` (`version="1.0"`,
+  `type="device"`) declaring AIDL `android.hardware.boot.IBootControl/default`
+  and `vendor.sprd.hardware.boot.IUniBootControl/default`; adds legacy
+  `system/manifest.xml` (`version="1.0"`, `type="framework"`) declaring
+  `android.system.keystore2.IKeystoreService/default` via `<interface>` tags;
+  adds an empty `vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml`
+  override. All overlay manifests stay within built libvintf meta-version
+  <= 4.0; no duplicate/conflicting boot fragments or 8.0 manifests are
+  introduced.
+- **SELinux/init:** `vendor_file_contexts` labels `tee_rpc` (`tee_exec`),
+  `.trusty` Gatekeeper/KeyMint (`hal_*_default_exec`) and
+  `/dev/trusty-ipc-dev0` (`tee_device`); `vendor_service_contexts` maps the
+  Trusty AIDL provider and both boot AIDL services to `recovery_service`.
+  `init.recovery.common.rc` sets `seclabel u:r:recovery:s0` on
+  `create_splloader_dual_slot_byname_path`/`rmx3834-diag` and adds the targeted
+  restorecon block in `on post-fs-data`; no `restorecon_recursive` covers
+  `/system/bin`, `/system/bin/hw` or `/vendor/bin/hw`. The Trusty rc and both
+  boot AIDL rc overrides under `system/etc/init/` use
+  `seclabel u:r:recovery:s0` and the expected `interface aidl` lines. No stock
+  sepolicy replacement/merge is overlaid.
+- **ueventd:** `vendor/etc/ueventd.rc` comments out both `Operator_Bin` lines
+  and rewrites the five `/sys/class/modem/*` entries into valid 5-token form.
+- **DRM:** `tools/patch_graphics_drm.py` keeps all run-8 transforms and adds
+  the audited `update_plane_fb()` blank-state guard
+  (`if (current_blank_state) return;`), covered in
+  `tests/test_patch_graphics_drm.py`; rationale is in
+  `recovery/DRM_UI_AUDIT.md`.
+- **Validation/CI:** `ci/validate_static.py` enforces all of the above
+  fail-closed (107 checks total); `ci/build_orangefox.sh` also requires the
+  `if (current_blank_state)` marker in patched `graphics_drm.cpp` and records
+  `drm_blank_state_guard` and `run11_vintf_selinux_ueventd_overlay` in
+  `artifacts/BUILD_SUMMARY.txt` and `GRAPHICS_DRM_PATCHED.txt`.
+
+### Hardware validation required
+
+- **Normal recovery (`adb reboot recovery`):** must reach the OrangeFox UI and
+  decrypt `/data` with `keystore2`/KeyMint 2.0/Gatekeeper/Trusty working;
+  verify VINTF/service registration, the boot AIDL services and no relevant
+  SELinux denials in `dmesg`/recovery log.
+- **Fastboot path:** UI must render normally without repeated
+  `update_plane_fb` / `Atomic commit failed ret=-22` (`-EINVAL`) during blanked
+  redraws; check `recovery.log` and misc diagnostic slots.
+- **ueventd:** check for no `Operator_Bin` or `/sys/class/modem/*` parse errors.
+
+### Known limits
+
+- `indeterminate033` load failure is benign (OrangeFox probes sequential
+  animation frames 001-032 and stops at 033; no asset is missing).
+- Vibrator: `/sys/class/timed_output/vibrator/enable` is absent and
+  `sc27xx-vibra` registers input FF; the fix belongs in OrangeFox
+  `events.cpp`, outside this device tree.
+- Torch: the OCP8137 flash driver exposes no LED-class node and the OrangeFox
+  torch path is unproven; do not guess a sysfs path.
+- Touch "jank": the touch driver initializes cleanly and the cause is
+  unproven; reassess after the DRM blank-state guard removes invalid blanked
+  commits.
+- No run-11 hardware evidence exists yet; do not claim these fixes verified on
+  device.
+
+### GitLab CI usage and capacity
+
+The automatic `validate` job runs the fail-closed unit, compile, shell and
+static checks (now 107 validator checks). The `build-orangefox` job remains
+manual-only (`RUN_NUMBER=11`, `RUN_ATTEMPT=1` by default) and publishes
+`artifacts/` for 14 days. Its 45 GiB free-disk floor usually fails on
+GitLab.com shared runners; use a large self-managed runner (~300 GB disk,
+32 GB RAM, 6h timeout) with matching `tags:` and no concurrent builds on the
+same runner.
+
+## GitLab CI
+
+The repository CI runs on GitLab at
+<https://gitlab.com/erm471/android_device_realme_RMX3834> and is defined in
+[`.gitlab-ci.yml`](.gitlab-ci.yml). The former GitHub Actions workflow files
+were removed; their historical runs are listed under
+[Historical GitHub Actions runs](#historical-github-actions-runs-pre-gitlab).
+GitLab CI has two stages, `validate` then `build`; pipeline creation is
+limited by `workflow:rules` to merge request pipelines, pushes to `orangefox`
+or `main`, and web pipelines.
+
+### `validate` job
 
 Lightweight static validation only — no AOSP sync, build, or stock-image
-downloads. Heavy OrangeFox builds are never triggered by pull requests or
-branch pushes.
+downloads. It runs on `python:3.11-slim` (timeout 30 minutes, `interruptible:
+true`) and uses no extra packages.
 
-- Triggers: `push` to `main` and `orangefox`; all `pull_request` events;
-  `workflow_dispatch`.
-- Permissions: `contents: read`. Concurrency group
-  `validate-${{ github.ref }}`, `cancel-in-progress: true`.
-- Job `static-validation` on `ubuntu-latest`, timeout 30 minutes, Python 3.11:
+- Runner: GitLab shared or project runner with the Docker executor (default
+  image `python:3.11-slim`); no tags are required.
+- Rules: merge request pipelines, pushes to `orangefox`/`main`, and web
+  pipelines.
+- Variables: `RMX3834_SKIP_STOCK_TESTS=1` (the 75 MB stock CPIO fixture and
+  `/opt/rmx3834` exist only on the maintainer workstation, so stock-fixture
+  tests skip cleanly on CI; synthetic and checked-in prebuilt checks still
+  run) and `PYTHONDONTWRITEBYTECODE=1`.
+- Steps:
   1. Unit tests:
-     `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v`
-     (tests requiring the 75 MB stock CPIO fixture or `/opt/rmx3834` skip
-     automatically on CI; synthetic and checked-in prebuilt tests run).
+     `python3 -m unittest discover -s tests -p 'test*.py' -v`.
   2. Byte-compile every `*.py` (excluding `.git`):
      ```bash
      find . -path ./.git -prune -o -name '*.py' -print0 \
-       | xargs -0 -r python3 -m py_compile
+       | xargs -0 -r -n 1 python3 -m py_compile
      ```
   3. Shell syntax check every `*.sh` (excluding `.git`):
      ```bash
      find . -path ./.git -prune -o -name '*.sh' -print0 \
        | xargs -0 -r -n 1 bash -n
      ```
-  4. Static validation:
-     `PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py`.
+  4. Static validation: `python3 ci/validate_static.py`.
 
-### `.github/workflows/build-orangefox.yml`
+### `build-orangefox` job (manual only)
 
-Heavy OrangeFox `fox_12.1` build; manual `workflow_dispatch` only and
-intentionally not triggered by pull requests or branch pushes (including
-`orangefox`). Run 5 succeeded on `ubuntu-latest`, but the workflow enforces a
-45 GiB free-disk floor and OrangeFox recommends a 300 GB disk / 32 GB RAM
-build environment; choose a runner with sufficient free disk (a larger
-GitHub-hosted label or a self-hosted runner when available).
+Heavy OrangeFox `fox_12.1` build, run by
+[`ci/build_orangefox.sh`](ci/build_orangefox.sh). It is **manual-only** and
+never starts automatically on push or merge request.
 
-- Triggers: `workflow_dispatch` only, with the inputs below.
-- Permissions: `contents: read`, `actions: read` (needed to download a
-  reference artifact from a prior run). Concurrency group
-  `build-orangefox-${{ github.ref }}`, `cancel-in-progress: false`.
-- `validate.yml` still runs on push to `orangefox`/`main`, `pull_request` and
-  `workflow_dispatch`.
+- Rules: `when: never` for merge request pipelines; `when: manual` with
+  `allow_failure: true` for pushes to `orangefox`/`main` and web pipelines.
+  It is in the `build` stage, so `validate` must pass before the manual job
+  can be played. A manual job with `allow_failure: true` does not block the
+  pipeline status if left unplayed.
+- Image/runner: `image: ubuntu:22.04` for Docker executors; no tags are set,
+  so GitLab.com shared runners or untagged self-managed runners can pick it
+  up. For real builds attach a larger self-managed runner and add matching
+  `tags:` in `.gitlab-ci.yml`.
+- Timeout/concurrency: `timeout: 6h`, `interruptible: false`,
+  `resource_group: build-orangefox-$CI_COMMIT_REF_SLUG` (serializes builds per
+  ref and never cancels an in-progress build).
+- Artifacts: uploaded `when: always` (including failed builds) as
+  `OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT}`, path
+  `artifacts/`, `expire_in: 14 days`. Download them from the pipeline/job page
+  or the GitLab job artifacts API before expiry.
 
-#### Dispatch inputs
+#### Variables
 
-| Input | Default | Validation / behavior |
+| Variable | Default | Validation / behavior |
 | --- | --- | --- |
-| `runner` | `ubuntu-latest` | Must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; selects the build runner label |
-| `reference_vendor_boot_artifact` | empty | 1–255 chars of letters/digits/`._-`; requires `reference_vendor_boot_run_id`; mutually exclusive with `reference_vendor_boot_url`; downloaded with `actions/download-artifact@v4` |
-| `reference_vendor_boot_run_id` | empty | Required when artifact is set; positive numeric workflow run ID (`^[0-9]{1,20}$` containing a non-zero digit) |
-| `reference_vendor_boot_url` | empty | HTTPS only, max 2048 chars, no whitespace/control characters; downloaded with `curl --proto '=https' --proto-redir '=https' --globoff`, max 256 MiB, timeout 1800 s; URL contents are not logged |
-| `of_default_keymaster_version` | empty | Max 16 chars, `^[0-9]+(\.[0-9]+)?$`; exported as `OF_DEFAULT_KEYMASTER_VERSION` only when non-empty. Not present in makefiles; leave empty unless verified (stock uses KeyMint 2.0) |
+| `RUN_NUMBER` | `"11"` (global in `.gitlab-ci.yml`) | Internal build number, positive integer 1-10 digits. Override per pipeline via **Run pipeline** variables (or a project CI/CD variable) and update the default for the next run. Used in `BUILD_SUMMARY.txt` and the artifact name `OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT}` (e.g. `OrangeFox-RMX3834-fox_12.1-run-11-1`). |
+| `RUN_ATTEMPT` | `"1"` (global) | Internal attempt suffix, positive integer 1-10 digits. |
+| `REFERENCE_VENDOR_BOOT_URL` | unset/empty | Optional direct HTTPS URL to a stock `vendor_boot` image. Max 2048 chars, no whitespace/control characters; downloaded with `curl --proto '=https' --proto-redir '=https' --tlsv1.2 --globoff`, max 256 MiB, connect timeout 30 s, max time 1800 s, retries 3; the URL is never echoed/logged because signed URLs may contain credentials. |
+| `OF_DEFAULT_KEYMASTER_VERSION` | unset/empty | Optional KeyMint version; max 16 chars, `^[0-9]+(\.[0-9]+)?$`; exported as `OF_DEFAULT_KEYMASTER_VERSION` only when non-empty. Not present in makefiles; leave empty unless verified (stock uses KeyMint 2.0). |
+| `RMX3834_SKIP_STOCK_TESTS` | `"1"` in `validate` | Skips tests needing the 75 MB stock CPIO fixture / `/opt/rmx3834`. |
+| `PYTHONDONTWRITEBYTECODE` | `"1"` (global) | Avoids Python bytecode caches in the checkout; `py_compile` still checks every `.py`. |
 
-#### Jobs and steps
+The former GitHub Actions `runner` input and `REFERENCE_VENDOR_BOOT_ARTIFACT` /
+`REFERENCE_VENDOR_BOOT_RUN_ID` artifact-download route are **not supported**
+on GitLab: the build script rejects the artifact/run-id variables with a
+clear error and selects the runner through GitLab tags/runner configuration
+instead. Use `REFERENCE_VENDOR_BOOT_URL` (or leave it unset). Lowercase
+`reference_vendor_boot_url` / `of_default_keymaster_version` are also rejected
+early because GitLab CI variable names are case-sensitive.
 
-1. `prepare` (ubuntu-latest, timeout 5 min) validates all dispatch inputs
-   before a build runner is selected.
-2. `build-orangefox` (`needs: prepare`, timeout 360 min, runs on the selected
-   runner label):
-   - Show runner environment.
-   - Free disk space and install build dependencies **only** when
-     `runner.environment == 'github-hosted' && runner.os == 'Linux'`;
-     self-hosted runners must pre-provision dependencies and files are not
-     deleted on them.
-   - Ensure `python` resolves to Python 3.
-   - Check required host commands are present.
-   - Check free disk capacity: at least 45 GiB (45 * 1024 * 1024 KiB) free in
-     the workspace filesystem, failing fast otherwise (300 GB recommended for
-     a full build environment).
-   - Install the `repo` launcher from `storage.googleapis.com`.
-   - Sync OrangeFox sources: remove generated `OrangeFox_sync` / `workspace`
-     directories, clone `https://gitlab.com/OrangeFox/sync.git`, run
-     `bash ./orangefox_sync.sh --branch 12.1 --path "$GITHUB_WORKSPACE/workspace"`,
-     verify `build/envsetup.sh`,
-     `bootable/recovery/minuitwrp/graphics_drm.cpp`,
-     `vendor/recovery/OrangeFox_A12.sh`, `vendor/twrp` and executable
-     `vendor/recovery/tools/magiskboot`.
-   - Checkout this device tree to `workspace/device/realme/RMX3834` and
-     verify required makefiles exist.
-   - Download and resolve the optional reference stock `vendor_boot`
-     (artifact or HTTPS URL), validate it is a regular non-empty file of
-     4 KiB–256 MiB with `VNDRBOOT` magic and header version 4, log its
-     SHA-256, and export `FOX_REFERENCE_VENDOR_BOOT_IMAGE` only when present.
-   - Apply the audited RMX3834 run-8 `minuitwrp/graphics_drm.cpp` patch with
-     `tools/patch_graphics_drm.py`: resolve the tool from the workspace or
-     checked-out device tree, log SHA-256 before/after, require
-     `plane_prop_takes`, `DRM_MODE_PROP_IMMUTABLE`, `has_mode_properties` and
-     `number_of_lms = 1`, reject the old unconditional zpos-add pattern, write
-     `artifacts/GRAPHICS_DRM_PATCHED.txt`, and warn only if legacy
-     `issue_atomic/graphics_drm.cpp` exists (never copy or apply it).
-   - Prepare build stubs and locate `magiskboot`: create empty
-     `vendor/twrp/build/envsetup.sh` if missing; create a non-empty stub
-     `frameworks/base/services/core/xsd/vts/Android.mk` if missing/empty
-     (OrangeFox envsetup checks it); find executable `magiskboot` under
-     `vendor/recovery/tools/magiskboot` or `vendor/twrp/tools/magiskboot`
-     (fallback search under `vendor`). Error if a reference was requested and
-     no `magiskboot` exists; otherwise warn.
-   - Build:
-     ```bash
-     export FOX_BUILD_DEVICE=RMX3834
-     export FOX_AB_DEVICE=1
-     export FOX_VIRTUAL_AB_DEVICE=1
-     export FOX_VANILLA_BUILD=1
-     export FOX_VENDOR_BOOT_RECOVERY=1
-     export ALLOW_MISSING_DEPENDENCIES=true
-     export LC_ALL=C LANG=C
-     # optionally export OF_DEFAULT_KEYMASTER_VERSION / FOX_REFERENCE_VENDOR_BOOT_IMAGE
-     source build/envsetup.sh
-     lunch twrp_RMX3834-eng
-     mka adbd vendorbootimage -j"$(nproc)"
-     ```
-     The build output is tee'd to `artifacts/build.log`; the envsetup return
-     code is logged for diagnostics only, and the step verifies that the
-     `lunch` shell function is defined before continuing.
-   - Verify reference repack (when a reference was requested): parse
-     `out/target/product/RMX3834/vendor_boot.img` header v4 and fragment table.
-     - Missing/unreadable/bad-geometry image or fragments ->
-       `REFERENCE_MERGE_UNVERIFIED.txt` and failure.
-     - No PLATFORM fragment, PLATFORM size <= 4 bytes, or no non-empty
-       RECOVERY fragment -> writes `DO_NOT_FLASH_WHOLE.txt` and fails.
-     - Non-empty PLATFORM and RECOVERY -> writes
-       `REFERENCE_MERGE_VERIFIED.txt`.
-     - Stock PLATFORM-only references leave PLATFORM at 4 bytes and therefore
-       fail closed with `DO_NOT_FLASH_WHOLE.txt`.
-   - Verify the run-8 diagnostic payload in the built `vendor_boot.img` with
-     `tools/verify_diag_image.py` (workspace or checked-out tree fallback) and
-     write `DIAG_PAYLOAD_VERIFIED.txt`.
-   - Inspect built `vendor_boot.img` and `OrangeFox*.img` with `unpack_bootimg`
-     and `avbtool info_image` when available; list ZIP contents if present.
-   - Write `vendor_boot_header_summary.txt` with parsed header/fragment info
-     (PLATFORM/RECOVERY/DLKM types, sizes, offsets, names).
-   - Collect `vendor_boot.img`, `OrangeFox*.img`, `OrangeFox*.zip`,
-     `OrangeFox*.md5` if produced; write `SHA256SUMS.txt` and
-     `DEPLOYMENT-CAUTION.txt` (repeating the flashing, AVB, reference-repack
-     and graphics-DRM cautions).
-   - Upload artifacts as
-     `OrangeFox-RMX3834-fox_12.1-run-${{ github.run_number }}-${{ github.run_attempt }}`
-     with 14-day retention.
+#### Build script steps
 
-#### Completed build run (run 51742999219)
+`bash ci/build_orangefox.sh` validates inputs, then runs the fail-closed build:
 
-`build-orangefox.yml` run 5 (run id
+1. Validate variables and show GitLab/runner environment (`CI_PROJECT_PATH`,
+   pipeline/job IDs, ref, commit, runner description, internal `RUN_NUMBER`).
+2. Reset the per-run work directories (`$CI_PROJECT_DIR/.gitlab-build` and
+   `$CI_PROJECT_DIR/artifacts`; overridable with `RMX3834_CI_WORK_DIR` /
+   `RMX3834_CI_ARTIFACTS_DIR`, which must stay inside the repository root).
+3. Free disk space and install build dependencies **only** inside an ephemeral
+   container (`/.dockerenv` or `/run/.containerenv`); self-managed shell
+   runners skip cleanup and `apt-get` and must pre-provision dependencies.
+4. Ensure `python` resolves to Python 3, check required host commands, then
+   enforce the **45 GiB free-disk floor** in the workspace filesystem
+   (fail-closed; 300 GB recommended for a full build environment).
+5. Install the `repo` launcher from `storage.googleapis.com`.
+6. Sync OrangeFox sources: remove generated `OrangeFox_sync` / `workspace`,
+   clone `https://gitlab.com/OrangeFox/sync.git`, run
+   `bash ./orangefox_sync.sh --branch 12.1 --path "$WORK_ROOT/workspace"`,
+   verify `build/envsetup.sh`,
+   `bootable/recovery/minuitwrp/graphics_drm.cpp`,
+   `vendor/recovery/OrangeFox_A12.sh`, `vendor/twrp` and executable
+   `vendor/recovery/tools/magiskboot`.
+7. Copy this device tree to `workspace/device/realme/RMX3834` (`git archive
+   HEAD` when the checkout is a git work tree, otherwise an excluded tar
+   snapshot) and verify required makefiles exist.
+8. Download and validate the optional reference stock `vendor_boot` URL
+   (regular non-empty file 4 KiB–256 MiB, `VNDRBOOT` magic, header version 4),
+   log its SHA-256, and export `FOX_REFERENCE_VENDOR_BOOT_IMAGE` only when
+   present.
+9. Apply the audited RMX3834 run-8 `minuitwrp/graphics_drm.cpp` patch with
+   `tools/patch_graphics_drm.py`: resolve the tool from the repo or checked-out
+   device tree, log SHA-256 before/after, require `plane_prop_takes`,
+   `DRM_MODE_PROP_IMMUTABLE`, `has_mode_properties` and `number_of_lms = 1`,
+   reject the old unconditional zpos-add pattern, write
+   `artifacts/GRAPHICS_DRM_PATCHED.txt`, and warn only if legacy
+   `issue_atomic/graphics_drm.cpp` exists (never copy or apply it).
+10. Prepare build stubs and locate `magiskboot`: create empty
+    `vendor/twrp/build/envsetup.sh` if missing; create a non-empty stub
+    `frameworks/base/services/core/xsd/vts/Android.mk` if missing/empty
+    (OrangeFox envsetup checks it); find executable `magiskboot` under
+    `vendor/recovery/tools/magiskboot` or `vendor/twrp/tools/magiskboot`
+    (fallback search under `vendor`). Error if a reference was requested and
+    no `magiskboot` exists; otherwise warn.
+11. Build with the same environment as the former workflow:
+    ```bash
+    export FOX_BUILD_DEVICE=RMX3834
+    export FOX_AB_DEVICE=1
+    export FOX_VIRTUAL_AB_DEVICE=1
+    export FOX_VANILLA_BUILD=1
+    export FOX_VENDOR_BOOT_RECOVERY=1
+    export ALLOW_MISSING_DEPENDENCIES=true
+    export LC_ALL=C LANG=C
+    # optionally export OF_DEFAULT_KEYMASTER_VERSION / FOX_REFERENCE_VENDOR_BOOT_IMAGE
+    source build/envsetup.sh
+    lunch twrp_RMX3834-eng
+    mka adbd vendorbootimage -j"$(nproc)"
+    ```
+    The build output is tee'd to `artifacts/build.log`; the envsetup return
+    code is logged for diagnostics only, and the script verifies that the
+    `lunch` shell function is defined before continuing.
+12. Verify reference repack (when a reference was requested) by parsing
+    `out/target/product/RMX3834/vendor_boot.img` header v4 and fragment table
+    (`ci/verify_reference_merge.py`):
+    - Missing/unreadable/bad-geometry image or fragments ->
+      `REFERENCE_MERGE_UNVERIFIED.txt` and failure.
+    - No PLATFORM fragment, PLATFORM size <= 4 bytes, or no non-empty
+      RECOVERY fragment -> writes `DO_NOT_FLASH_WHOLE.txt` and fails.
+    - Non-empty PLATFORM and RECOVERY -> writes
+      `REFERENCE_MERGE_VERIFIED.txt`.
+    - Stock PLATFORM-only references leave PLATFORM at 4 bytes and therefore
+      fail closed with `DO_NOT_FLASH_WHOLE.txt`.
+    - If the build failed and produced no image, a warning plus
+      `DO_NOT_FLASH_WHOLE.txt` is recorded; if the build succeeded without an
+      image, the job fails.
+13. Verify the run-8 diagnostic payload in the built `vendor_boot.img` with
+    `tools/verify_diag_image.py` (repo or checked-out tree fallback) and write
+    `DIAG_PAYLOAD_VERIFIED.txt`.
+14. Inspect built `vendor_boot.img` and `OrangeFox*.img` with `unpack_bootimg`
+    and `avbtool info_image` when available; list ZIP contents if present;
+    write `vendor_boot_header_summary.txt` with parsed header/fragment info
+    (PLATFORM/RECOVERY/DLKM types, sizes, offsets, names).
+15. Collect `vendor_boot.img`, `OrangeFox*.img`, `OrangeFox*.zip`,
+    `OrangeFox*.md5` if produced; write `SHA256SUMS.txt`,
+    `DEPLOYMENT-CAUTION.txt` (repeating flashing, AVB, reference-repack and
+    graphics-DRM cautions) and `BUILD_SUMMARY.txt` (run number, result,
+    markers, GitLab pipeline/job IDs). An `EXIT` trap performs marker
+    verification where applicable and artifact collection even on early setup
+    failures.
+
+#### Shared runner caveats
+
+A full `fox_12.1` sync/build needs at least 45 GiB free disk for the sync
+alone (OrangeFox recommends 300 GB free disk and 32 GB RAM for a build
+environment), plus a multi-hour job timeout. GitLab.com shared runners commonly
+fail the fail-closed 45 GiB capacity check before any sync starts (or lack the
+RAM/CPU/time for an AOSP build), and the project/runner maximum timeout must
+allow `timeout: 6h`. Use a larger self-managed runner with sufficient disk and
+RAM, add matching `tags:` to the job, and raise the runner maximum timeout.
+Containerized runners install the apt dependency list inside the job; shell
+runners skip disk cleanup/apt and must pre-provision dependencies. Do not
+cancel an in-progress build (`interruptible: false`) and do not run two builds
+concurrently on the same runner.
+
+#### Historical GitHub Actions runs (pre-GitLab)
+
+These runs are retained for history only; the `.github/workflows/` files are no
+longer in the tree. They were executed by GitHub Actions before the migration
+to `.gitlab-ci.yml`/`ci/build_orangefox.sh`:
+
+- Historical `validate.yml` succeeded on the `orangefox` push (run
+  [51718033505](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51718033505))
+  and again on commit `d8112cf` (run #6), completing unit tests, `py_compile`,
+  `bash -n` and `validate_static.py` (then at `.github/scripts/validate_static.py`).
+- Historical manual-dispatch run
+  [51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219)
+  (run 5) succeeded on commit `d8112cf` on `ubuntu-latest`; see [Completed
+  historical GitHub Actions build run (run 51742999219)](#completed-historical-github-actions-build-run-run-51742999219).
+- Historical run-7 build `52072117086` (commit `4afbb04`) completed
+  `2026-12-27T07:58:10Z` with the build step succeeding and its artifact
+  uploaded; its verifier step failed only on the verifier path bug fixed
+  locally, and the run-7 artifact was later tested on hardware (see
+  [Run-7 diagnostic build](#run-7-diagnostic-build)).
+- Run-8 and run-11 changes (audited graphics DRM patch/blank-state guard,
+  expanded diagnostics and VINTF/SELinux/init/ueventd overlays) are prepared
+  in the device tree and the migrated GitLab CI build script, but have not
+  been built or tested on device yet.
+
+#### Completed historical GitHub Actions build run (run 51742999219)
+
+Historical GitHub Actions `build-orangefox.yml` run 5 (run id
 [51742999219](https://github.com/erm47/android_device_realme_RMX3834/actions/runs/51742999219))
 succeeded on commit `d8112cf` (`RMX3834: pass header v4 and load offsets to
 mkbootimg`), manually dispatched on `ubuntu-latest`; `Validate Device Tree`
 also succeeded on the same commit (run #6).
 
-- Job `159958159717` steps 17-22 all succeeded; step 18 reference repack was
-  skipped because no reference vendor_boot was supplied. The build step took
-  43m43s and the whole job ran 51m23s (06:54:10–07:45:12 UTC).
-- Artifact `OrangeFox-RMX3834-fox_12.1-run-5-1` (artifact id `17834535835`,
-  153,354,337 bytes) was uploaded 2026-12-25 07:45:12 UTC and expires
-  2027-01-08 07:45:05 UTC (14 days). Its 9 files are `vendor_boot.img`,
-  `OrangeFox-R12.0-Unofficial-RMX3834.img`,
+- Historical GitHub Actions job `159958159717` steps 17-22 all succeeded;
+  step 18 reference repack was skipped because no reference vendor_boot was
+  supplied. The build step took 43m43s and the whole job ran 51m23s
+  (06:54:10–07:45:12 UTC).
+- GitHub Actions artifact `OrangeFox-RMX3834-fox_12.1-run-5-1` (artifact id
+  `17834535835`, 153,354,337 bytes) was uploaded 2026-12-25 07:45:12 UTC and
+  expires 2027-01-08 07:45:05 UTC (14 days). Its 9 files are
+  `vendor_boot.img`, `OrangeFox-R12.0-Unofficial-RMX3834.img`,
   `OrangeFox-R12.0-Unofficial-RMX3834.zip` (84 MB update ZIP),
   image/ZIP MD5 checksum files, `SHA256SUMS.txt`,
   `vendor_boot_header_summary.txt`, `build.log`, and
@@ -932,20 +1103,21 @@ The built image and ZIP are **not device-verified**; see
 [Critical flashing warning](#critical-flashing-warning) before using the
 artifact.
 
-### Graphics DRM decision
+## Graphics DRM decision
 
 `issue_atomic/` is intentionally empty and **no `issue_atomic/graphics_drm.cpp`
-is present or supported**. Since the run-7 hardware findings, the workflow no
-longer keeps upstream `bootable/recovery/minuitwrp/graphics_drm.cpp` unpatched:
-it applies the audited run-8 fix with `tools/patch_graphics_drm.py` against
-the synced upstream file (see
+is present or supported**. Since the run-7 hardware findings, GitLab CI
+(`ci/build_orangefox.sh`) no longer keeps upstream
+`bootable/recovery/minuitwrp/graphics_drm.cpp` unpatched: it applies the
+audited run-8 fix with `tools/patch_graphics_drm.py` against the synced
+upstream file (see
 [Run-8 graphics DRM patch and diagnostics](#run-8-graphics-drm-patch-and-diagnostics)).
 The patch targets the RMX3834 `sprd-drm` findings: no `mode_properties`
 connector property (set `number_of_lms = 1` when absent), immutable `zpos`
 rejected with `-EINVAL` (skip immutable plane properties via
 `plane_prop_takes()`), plus a later plane-count check and first-plane logging.
-`issue_atomic/graphics_drm.cpp` is still rejected and not copied; the workflow
-only warns if one exists.
+`issue_atomic/graphics_drm.cpp` is still rejected and not copied; the CI
+build script only warns if one exists.
 
 The RMX3760 reference file is an older non-atomic DRM implementation (444
 lines, 15,592 bytes, SHA-256
@@ -956,36 +1128,36 @@ with audited error-path defects (NULL dereference in
 buffer in `drm_exit`, surface mismatch in `drm_blank`) and no RMX3834
 validation. It is not resurrected. See
 [`recovery/OVERLAY_AUDIT.md`](recovery/OVERLAY_AUDIT.md) section 6 for the
-original audit. Hardware confirmation of the run-8 DRM patch is still
-pending.
+original audit. Run-10 hardware testing confirmed the run-8 startup fixes;
+hardware confirmation of the run-11 blank-state guard is still pending.
 
 ## Local verification commands
 
 Run from the device tree root. On the maintainer host (without the `lz4` CLI
-or `g++`) the unit tests report **55 tests OK (22 skipped)** and
-`validate_static.py` reports **78 passed, 0 failed, 1 warning** (the warning
-is the intentionally optional absent `issue_atomic/graphics_drm.cpp`). The
-recorded run-7 local verifier fix passed 9/9.
+or `g++`), with `RMX3834_SKIP_STOCK_TESTS=1` as in CI, the unit tests report
+**74 tests OK (25 skipped)** and `ci/validate_static.py` reports **107 passed,
+0 failed, 1 warning** (the warning is the intentionally optional absent
+`issue_atomic/graphics_drm.cpp`). The recorded run-7 local verifier fix passed
+9/9.
 
 ```bash
-# Unit tests (55 tests; LZ4-image, compiler-stub and stock-fixture tests
-# skip automatically where unavailable/off the maintainer workstation)
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v
+# Unit tests (74 tests; stock-fixture tests skip with RMX3834_SKIP_STOCK_TESTS=1;
+# LZ4-image and compiler-stub tests skip automatically where lz4/g++ are unavailable)
+RMX3834_SKIP_STOCK_TESTS=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test*.py' -v
 
 # Byte-compile all Python files
-python3 -m py_compile .github/scripts/validate_static.py tools/*.py tests/*.py
+python3 -m py_compile ci/*.py tools/*.py tests/*.py
 
 # Shell syntax checks
 find . -path ./.git -prune -o -name '*.sh' -print0 \
   | xargs -0 -r -n 1 bash -n
 
 # Static validation (sizes/hashes, makefile contracts, fstab/flags, XML,
-# init rc, banned/stale tokens in build/overlay files)
-PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/validate_static.py
+# init rc, banned/stale tokens, and run-11 VINTF/SELinux/ueventd/DRM guards)
+PYTHONDONTWRITEBYTECODE=1 python3 ci/validate_static.py
 
-# Optional workflow YAML syntax check when yq is available
-yq eval '.' .github/workflows/validate.yml >/dev/null
-yq eval '.' .github/workflows/build-orangefox.yml >/dev/null
+# Optional GitLab CI YAML syntax check when yq is available
+yq eval '.' .gitlab-ci.yml >/dev/null
 ```
 
 The unit tests cover LZ4-legacy decoding (both ctypes and pure-Python paths,
@@ -993,16 +1165,24 @@ caps, malformed frames), safe CPIO extraction (path traversal, absolute paths,
 symlink escapes, pre-existing destination symlinks, duplicates, CRC/raw
 formats, modes/mtimes/hardlinks), property merging, protected-file and
 repeated-run idempotency behavior of `prepare_recovery.py`, the shell wrapper,
-the run-8 `graphics_drm.cpp` patcher and its atomic/refusal behavior, the
-run-8 diagnostic verifier contract, and stock-fixture checks when the fixture
-is available.
+the run-8/run-11 `graphics_drm.cpp` patcher (including blank-state guard
+drift/refusal coverage) and its atomic/refusal behavior, the run-8 diagnostic
+verifier contract, the run-11 static-validator checks (VINTF, SELinux/init,
+ueventd, DRM guard/build wiring and mutation rejection), and stock-fixture
+checks when the fixture is available.
 
-No local AOSP build was run on the maintainer host. On GitHub Actions,
-`validate.yml` succeeded (run 51718033505 and run #6 on commit `d8112cf`) and
-the manual-dispatch `build-orangefox.yml` succeeded in run 51742999219 on
-commit `d8112cf`. Run-7 was later tested on physical RMX3834 hardware (see
-[Run-7 hardware findings](#run-7-hardware-findings)); the run-8 build and its
-DRM patch/diagnostic payload have not been built or tested on device. Local
+No local AOSP build was run on the maintainer host. The GitLab CI
+configuration in `.gitlab-ci.yml` and the local checks above are validated
+statically; the run-11 build has not been run on GitLab CI yet. Historically on
+GitHub Actions, `validate.yml` succeeded (run 51718033505 and run #6 on commit
+`d8112cf`) and the manual-dispatch `build-orangefox.yml` succeeded in run
+51742999219 on commit `d8112cf` (see
+[Historical GitHub Actions runs](#historical-github-actions-runs-pre-gitlab)).
+Run-7 was later tested on physical RMX3834 hardware (see
+[Run-7 hardware findings](#run-7-hardware-findings)); run-10 tested the run-8
+DRM startup path on hardware and exposed the blanked-fastboot `-22` and
+normal-recovery overlay failures, while the run-11 build and its blank-state
+guard/overlay fixes have not been built or tested on device. Local
 tools available during preparation included `python3`, `unpack_bootimg`,
 `mkbootimg`, `avbtool`, `bash`, `jq`, `perl` and `yq`; `make`, `gcc`,
 `mkbootfs`, `mkfs.erofs` and the `lz4` CLI were not on `PATH`. No files were
@@ -1012,10 +1192,15 @@ downloaded.
 
 Run-7 was booted on physical RMX3834 hardware and reached userspace, but
 display DRM failed with `-EINVAL` (`-22`) and `adbd` kept restarting (see
-[Run-7 hardware findings](#run-7-hardware-findings)). The run-8 build with the
-audited DRM patch and expanded diagnostic payload has **not** been built or
-tested on hardware yet. The following remain unverified and must be checked on
-first boot/debug before treating images as working:
+[Run-7 hardware findings](#run-7-hardware-findings)); run-10 hardware testing
+confirmed the run-8 DRM startup fixes and identified the fastboot-path blanked
+atomic commit failure (`ret=-22`) plus normal-recovery VINTF/SELinux/init/
+ueventd failures documented in `recovery/DRM_UI_AUDIT.md` and
+`recovery/OVERLAY_AUDIT.md` section 14. The run-11 build with the audited DRM
+blank-state guard, expanded diagnostic payload and run-11 VINTF/SELinux/init/
+ueventd overlay fixes has **not** been built or tested on hardware yet. The
+following remain unverified and must be checked on first boot/debug before
+treating images as working:
 
 - **Display geometry/density:** expected 720x1600 panel, `portrait_hdpi`
   theme, stock density 320 (`TARGET_SCREEN_DENSITY := 320`); `OF_SCREEN_W/H`,
@@ -1024,7 +1209,9 @@ first boot/debug before treating images as working:
 - **Display/DRM:** run-7 hardware logs showed the DRM atomic path failing with
   `-22` (`-EINVAL`) because `sprd-drm` has no `mode_properties` connector
   property and rejects immutable `zpos` writes. Run-8 applies the audited
-  `graphics_drm.cpp` patch; actual recovery display output, brightness, touch
+  `graphics_drm.cpp` patch and run-11 adds the `update_plane_fb()`
+  `current_blank_state` guard for blanked fastboot redraws; actual recovery
+  display output, fastboot UI rendering without `ret=-22`, brightness, touch
   and fallback behavior remain unverified on hardware.
 - **Brightness:** candidate path
   `/sys/class/backlight/sprd_backlight/brightness`, max 4095, default 1024.
@@ -1054,20 +1241,24 @@ first boot/debug before treating images as working:
   manifest. OrangeFox `partitionmanager.cpp` probes for
   `android.hardware.keymaster`, then `keymaster_ver`, then the ramdisk
   manifest, and defaults to `"4.x"` when none is found; this overlay does not
-  set `keymaster_ver`. `OF_DEFAULT_KEYMASTER_VERSION` is an optional workflow
-  input (not in makefiles) and is left unset by default; do not force `4.1`
-  blindly without hardware evidence.
-- **SELinux labels and Trusty IPC:** `u:r:tee:s0` (`tee_rpc`),
-  `u:r:create_spl_link_recovery:s0` (splloader script service),
-  `/dev/trusty-ipc-dev0` (`0660 system system` via vendor `ueventd.rc`) and
-  service domain transitions/SELinux denials are unverified; check
-  `dmesg`/logcat/recovery log.
+  set `keymaster_ver`. `OF_DEFAULT_KEYMASTER_VERSION` is an optional GitLab CI
+  pipeline variable passed to `ci/build_orangefox.sh` (not in makefiles) and
+  is left unset by default; do not force `4.1` blindly without hardware
+  evidence.
+- **SELinux labels and Trusty IPC:** `tee_rpc.rc` keeps `u:r:tee:s0`; run-11
+  sets `seclabel u:r:recovery:s0` for the splloader, `rmx3834-diag`, Trusty and
+  boot AIDL services, adds file labels/restorecon for `tee_rpc`,
+  Gatekeeper/KeyMint `.trusty` executables and `/dev/trusty-ipc-dev0`
+  (`0660 system system` via vendor `ueventd.rc`), and maps service contexts to
+  `recovery_service`. Actual transitions and absence of SELinux denials remain
+  unverified; check `dmesg`/logcat/recovery log.
 - **FBE/metadata decryption:** crypto/FBE/metadata flags and the overlay are
-  configured, but actual `/data` decryption and metadata-encryption behavior
-  are unverified on hardware.
+  configured, but actual `/data` decryption with `keystore2`/KeyMint 2.0
+  working (run-11 normal-recovery requirement) remains unverified on hardware.
 - **`ueventd` imports:** stock `system/etc/ueventd.rc` imports
-  `/vendor/etc/ueventd.rc` (supplied byte-identical by the overlay) and
-  `/odm/etc/ueventd.rc` (no stock source exists; remains unresolved and is
+  `/vendor/etc/ueventd.rc` (supplied by the overlay with run-11 parse fixes:
+  `Operator_Bin` commented and `/sys/class/modem/*` entries in 5-token form)
+  and `/odm/etc/ueventd.rc` (no stock source exists; remains unresolved and is
   tolerated/documented as an existing stock condition). Check ueventd logs and
   device-node permissions on device.
 - **`/vendor_boot` and dynamic partitions:** recovery.fstab adds
@@ -1106,8 +1297,9 @@ Not started or enabled by this tree:
   SUSFS port has been located. `prebuilt/kernel` is retained for the future
   full-ROM kernel work, and `prebuilt/dtbo.img` / the DTB are available from
   the stock dump.
-- No crDroid build workflow or SUSFS kernel workflow is provided here; the
-  current CI scope is static validation and OrangeFox recovery build only.
+- No crDroid build job or SUSFS kernel job is provided in `.gitlab-ci.yml`;
+  the current CI scope is static validation and the manual OrangeFox recovery
+  build only.
 
 ## Licensing and notices
 

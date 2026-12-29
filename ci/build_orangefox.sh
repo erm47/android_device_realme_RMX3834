@@ -1,0 +1,906 @@
+#!/usr/bin/env bash
+# Manual GitLab CI build for the RMX3834 OrangeFox fox_12.1 (R12.0) recovery.
+#
+# Runs only from the manual `build-orangefox` GitLab CI job (never automatic
+# on push or merge request).  It reproduces the former GitHub Actions build
+# job with GitLab CI variables:
+#   RUN_NUMBER                     internal build number (default 11)
+#   RUN_ATTEMPT                    internal attempt suffix (default 1)
+#   REFERENCE_VENDOR_BOOT_URL      optional HTTPS stock vendor_boot URL
+#   OF_DEFAULT_KEYMASTER_VERSION   optional KeyMint version, empty by default
+#
+# The old GitHub Actions artifact-download route is intentionally unsupported
+# here: REFERENCE_VENDOR_BOOT_ARTIFACT / REFERENCE_VENDOR_BOOT_RUN_ID fail
+# loudly if set.  Use REFERENCE_VENDOR_BOOT_URL instead.
+#
+# Safety: the 45 GiB free-disk floor, host prerequisite check, reference
+# vendor_boot magic/header-v4 check, reference repack marker verification and
+# diagnostic payload verification are all fail-closed and must not be bypassed.
+# The build applies the audited run-8 DRM transforms plus the run-11
+# update_plane_fb() blank-state guard, verifies the expanded diagnostic payload
+# and ships the run-11 VINTF/SELinux/init/ueventd overlay from the device tree.
+# The default GitLab.com shared runner may not have enough disk or RAM or the
+# long job timeout needed for a full AOSP/OrangeFox build; the capacity check
+# fails before syncing when that is the case.  See README.md.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${RMX3834_REPO_ROOT:-$(cd -- "$SCRIPT_DIR/.." && pwd)}"
+WORK_ROOT="${RMX3834_CI_WORK_DIR:-$REPO_ROOT/.gitlab-build}"
+ARTIFACTS_DIR="${RMX3834_CI_ARTIFACTS_DIR:-$REPO_ROOT/artifacts}"
+DEVICE_DEST="$WORK_ROOT/workspace/device/realme/RMX3834"
+OUT_DIR="$WORK_ROOT/workspace/out/target/product/RMX3834"
+
+RUN_NUMBER="${RUN_NUMBER:-11}"
+RUN_ATTEMPT="${RUN_ATTEMPT:-1}"
+REFERENCE_VENDOR_BOOT_URL="${REFERENCE_VENDOR_BOOT_URL:-}"
+OF_DEFAULT_KEYMASTER_VERSION="${OF_DEFAULT_KEYMASTER_VERSION:-}"
+
+HAS_REFERENCE="false"
+REFERENCE_PATH=""
+BUILD_STATUS=0
+VERIFY_REF_STATUS=0
+DIAG_STATUS=0
+DIAG_RESULT="not run"
+BUILD_RESULT="not run"
+REF_VERIFY_DONE=0
+FINALIZE_DONE=0
+FINALIZE_STATUS=0
+SUMMARY_STATUS=0
+COLLECT_STATUS=0
+
+export PATH="${HOME:-/root}/bin:${HOME:-/root}/.local/bin:$PATH"
+export LC_ALL=C
+
+cd -- "$REPO_ROOT"
+
+fail() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+validate_inputs() {
+  if ! [[ "$RUN_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
+    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 11)"
+  fi
+  if ! [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]; then
+    fail "RUN_ATTEMPT must be a positive integer (1-10 digits, default 1)"
+  fi
+  if [ -n "${REFERENCE_VENDOR_BOOT_ARTIFACT:-}" ] \
+    || [ -n "${REFERENCE_VENDOR_BOOT_RUN_ID:-}" ] \
+    || [ -n "${reference_vendor_boot_artifact:-}" ] \
+    || [ -n "${reference_vendor_boot_run_id:-}" ]; then
+    fail "GitLab CI does not support the former GitHub Actions artifact route (REFERENCE_VENDOR_BOOT_ARTIFACT / REFERENCE_VENDOR_BOOT_RUN_ID). Leave those unset and use REFERENCE_VENDOR_BOOT_URL with a direct HTTPS URL, or leave all reference variables unset."
+  fi
+  if [ -n "${reference_vendor_boot_url:-}" ] || [ -n "${of_default_keymaster_version:-}" ]; then
+    fail "Use uppercase GitLab CI variables REFERENCE_VENDOR_BOOT_URL and OF_DEFAULT_KEYMASTER_VERSION (GitLab CI variable names are case-sensitive)."
+  fi
+  if [ -n "$REFERENCE_VENDOR_BOOT_URL" ]; then
+    if [ "${#REFERENCE_VENDOR_BOOT_URL}" -gt 2048 ]; then
+      fail "REFERENCE_VENDOR_BOOT_URL is too long (max 2048 characters)"
+    fi
+    if [[ "$REFERENCE_VENDOR_BOOT_URL" != https://* ]]; then
+      fail "REFERENCE_VENDOR_BOOT_URL must be an https:// URL"
+    fi
+    if [[ "$REFERENCE_VENDOR_BOOT_URL" =~ [[:space:][:cntrl:]] ]]; then
+      fail "REFERENCE_VENDOR_BOOT_URL must not contain whitespace or control characters"
+    fi
+  fi
+  if [ -n "$OF_DEFAULT_KEYMASTER_VERSION" ]; then
+    if [ "${#OF_DEFAULT_KEYMASTER_VERSION}" -gt 16 ] \
+      || ! [[ "$OF_DEFAULT_KEYMASTER_VERSION" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      fail "OF_DEFAULT_KEYMASTER_VERSION must look like 4.1 (or be empty)"
+    fi
+  fi
+
+  if [ -n "$REFERENCE_VENDOR_BOOT_URL" ]; then
+    echo "Input validation passed: RUN_NUMBER=${RUN_NUMBER} RUN_ATTEMPT=${RUN_ATTEMPT}, reference=https URL"
+  else
+    echo "Input validation passed: RUN_NUMBER=${RUN_NUMBER} RUN_ATTEMPT=${RUN_ATTEMPT}, no reference vendor_boot"
+  fi
+  if [ -n "$OF_DEFAULT_KEYMASTER_VERSION" ]; then
+    echo "OF_DEFAULT_KEYMASTER_VERSION will be set to ${OF_DEFAULT_KEYMASTER_VERSION}"
+  else
+    echo "OF_DEFAULT_KEYMASTER_VERSION left unset (stock uses KeyMint 2.0)"
+  fi
+}
+
+show_env() {
+  echo "== Runner environment =="
+  echo "Project: ${CI_PROJECT_PATH:-unknown} (${CI_PROJECT_URL:-unknown})"
+  echo "Pipeline: id=${CI_PIPELINE_ID:-unknown} iid=${CI_PIPELINE_IID:-unknown} source=${CI_PIPELINE_SOURCE:-unknown}"
+  echo "Job: id=${CI_JOB_ID:-unknown} ref=${CI_COMMIT_REF_NAME:-unknown} commit=${CI_COMMIT_SHA:-unknown}"
+  echo "Runner: ${CI_RUNNER_DESCRIPTION:-unknown}"
+  echo "Internal run: RUN_NUMBER=${RUN_NUMBER} RUN_ATTEMPT=${RUN_ATTEMPT} artifact=OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT}"
+  uname -a || true
+  echo "CPU count: $(nproc 2>/dev/null || echo unknown)"
+  free -h || true
+  df -h . || true
+}
+
+reset_work_dirs() {
+  case "$WORK_ROOT" in
+    "$REPO_ROOT"/*) ;;
+    *) fail "RMX3834_CI_WORK_DIR must be inside $REPO_ROOT" ;;
+  esac
+  case "$ARTIFACTS_DIR" in
+    "$REPO_ROOT"/*) ;;
+    *) fail "RMX3834_CI_ARTIFACTS_DIR must be inside $REPO_ROOT" ;;
+  esac
+  rm -rf -- "$WORK_ROOT" "$ARTIFACTS_DIR"
+  mkdir -p -- "$WORK_ROOT" "$ARTIFACTS_DIR"
+}
+
+in_container() {
+  [ -f /.dockerenv ] || [ -f /run/.containerenv ]
+}
+
+root_cmd() {
+  if [ "$(id -u)" -eq 0 ]; then
+    ROOT_CMD=()
+  elif command -v sudo >/dev/null 2>&1; then
+    ROOT_CMD=(sudo)
+  else
+    fail "Container is not running as root and sudo is unavailable; cannot install build dependencies"
+  fi
+}
+
+cleanup_and_install_dependencies() {
+  export DEBIAN_FRONTEND=noninteractive
+  if in_container; then
+    root_cmd
+    echo "== Clean up ephemeral container filesystem =="
+    df -h / || true
+    "${ROOT_CMD[@]}" rm -rf -- \
+      /usr/local/lib/android \
+      /usr/share/dotnet \
+      /opt/ghc \
+      /usr/local/.ghcup \
+      /opt/hostedtoolcache \
+      /usr/local/share/chromium || true
+    "${ROOT_CMD[@]}" apt-get clean || true
+    if command -v docker >/dev/null 2>&1; then
+      docker system prune -af --volumes >/dev/null 2>&1 || true
+    fi
+    echo "Disk usage after cleanup:"
+    df -h / || true
+
+    echo "== Install build dependencies (ephemeral container) =="
+    "${ROOT_CMD[@]}" apt-get update
+    "${ROOT_CMD[@]}" apt-get install -y \
+      git-core \
+      gnupg \
+      flex \
+      bison \
+      build-essential \
+      gcc-multilib \
+      g++-multilib \
+      gperf \
+      bc \
+      zip \
+      unzip \
+      curl \
+      zlib1g-dev \
+      libc6-dev-i386 \
+      libncurses-dev \
+      libssl-dev \
+      libelf-dev \
+      x11proto-core-dev \
+      libx11-dev \
+      libgl1-mesa-dev \
+      libxml2-utils \
+      xsltproc \
+      fontconfig \
+      python3 \
+      binutils \
+      file \
+      rsync \
+      device-tree-compiler \
+      libfdt-dev \
+      cpio \
+      lz4
+    "${ROOT_CMD[@]}" apt-get clean
+  else
+    echo "== Not running inside an ephemeral container; skipping disk cleanup and apt-get install =="
+    echo "Self-managed runner must pre-provision the build dependencies (checked below)."
+  fi
+}
+
+ensure_python() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    fail "python3 is not installed"
+  fi
+  if command -v python >/dev/null 2>&1 \
+    && python -c 'import sys; raise SystemExit(0 if sys.version_info.major == 3 else 1)' >/dev/null 2>&1; then
+    echo "python already resolves to Python 3: $(command -v python)"
+  else
+    mkdir -p "$HOME/.local/bin"
+    ln -sf "$(command -v python3)" "$HOME/.local/bin/python"
+    echo "Queued Python 3 symlink in $HOME/.local/bin (PATH updated for this job)"
+  fi
+}
+
+check_prerequisites() {
+  local missing=()
+  local cmd
+  for cmd in \
+    git curl python3 make gcc g++ flex bison gperf bc zip unzip \
+    perl rsync file cpio lz4 patch diff tar gzip rm cp mv mkdir \
+    sha256sum nproc head stat od awk sed find xargs; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      missing+=("$cmd")
+    fi
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    fail "Missing required commands: ${missing[*]}. Self-managed/self-hosted runners must provision them (and the AOSP build dependencies) in advance."
+  fi
+  echo "All required host commands are available."
+}
+
+check_disk_capacity() {
+  echo "== Check free disk capacity =="
+  local min_kib=$((45 * 1024 * 1024))
+  local avail_kib
+  avail_kib=$(df -Pk . | awk 'NR==2 {print $4}')
+  if ! [[ "$avail_kib" =~ ^[0-9]+$ ]]; then
+    fail "Could not determine free disk space for the workspace"
+  fi
+  echo "Available space in workspace filesystem: $((avail_kib / 1024 / 1024)) GiB"
+  df -h .
+  if [ "$avail_kib" -lt "$min_kib" ]; then
+    fail "OrangeFox fox_12.1 sync needs at least 45 GiB free (300 GB recommended for a full build environment); only $((avail_kib / 1024 / 1024)) GiB available. Use a GitLab runner with sufficient disk (larger/self-managed runner); this fail-closed capacity check is intentional."
+  fi
+}
+
+install_repo_tool() {
+  echo "== Install repo tool =="
+  mkdir -p "$HOME/bin"
+  curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    --retry 3 --retry-delay 5 \
+    https://storage.googleapis.com/git-repo-downloads/repo \
+    --output "$HOME/bin/repo"
+  test -s "$HOME/bin/repo"
+  chmod +x "$HOME/bin/repo"
+  echo "repo launcher downloaded to $HOME/bin/repo"
+}
+
+sync_orangefox() {
+  echo "== Sync OrangeFox sources (fox_12.1) =="
+  export GIT_TERMINAL_PROMPT=0
+  rm -rf -- "$WORK_ROOT/OrangeFox_sync" "$WORK_ROOT/workspace"
+  if ! git config --global --get user.name >/dev/null 2>&1; then
+    git config --global user.name "gitlab-ci"
+  fi
+  if ! git config --global --get user.email >/dev/null 2>&1; then
+    git config --global user.email "gitlab-ci@users.noreply.gitlab.com"
+  fi
+  git clone --depth 1 https://gitlab.com/OrangeFox/sync.git "$WORK_ROOT/OrangeFox_sync"
+  (
+    cd "$WORK_ROOT/OrangeFox_sync"
+    bash ./orangefox_sync.sh --branch 12.1 --path "$WORK_ROOT/workspace"
+  )
+  local required
+  for required in \
+    "$WORK_ROOT/workspace/build/envsetup.sh" \
+    "$WORK_ROOT/workspace/bootable/recovery/minuitwrp/graphics_drm.cpp" \
+    "$WORK_ROOT/workspace/vendor/recovery/OrangeFox_A12.sh" \
+    "$WORK_ROOT/workspace/vendor/twrp"; do
+    if [ ! -e "$required" ]; then
+      fail "OrangeFox sync did not produce expected path: $required"
+    fi
+  done
+  if [ ! -x "$WORK_ROOT/workspace/vendor/recovery/tools/magiskboot" ]; then
+    fail "OrangeFox sync did not produce executable vendor/recovery/tools/magiskboot"
+  fi
+  echo "OrangeFox fox_12.1 sync completed."
+}
+
+place_device_tree() {
+  echo "== Copy device tree into OrangeFox workspace =="
+  rm -rf -- "$DEVICE_DEST"
+  mkdir -p -- "$DEVICE_DEST"
+  if git -c safe.directory="$REPO_ROOT" -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -c safe.directory="$REPO_ROOT" -C "$REPO_ROOT" archive --format=tar HEAD | tar -x -C "$DEVICE_DEST"
+  else
+    tar -C "$REPO_ROOT" \
+      --exclude=./.git \
+      --exclude=./.gitlab-build \
+      --exclude=./artifacts \
+      --exclude=./workspace \
+      --exclude=./OrangeFox_sync \
+      --exclude=./reference_vendor_boot \
+      --exclude=__pycache__ \
+      --exclude='*.pyc' \
+      -cf - . | tar -x -C "$DEVICE_DEST"
+  fi
+  local required
+  for required in BoardConfig.mk AndroidProducts.mk twrp_RMX3834.mk vendorsetup.sh; do
+    if [ ! -f "$DEVICE_DEST/$required" ]; then
+      fail "Missing device tree file after copy: device/realme/RMX3834/$required"
+    fi
+  done
+  echo "Device tree copied to workspace/device/realme/RMX3834"
+}
+
+download_reference_vendor_boot() {
+  HAS_REFERENCE="false"
+  REFERENCE_PATH=""
+  if [ -z "$REFERENCE_VENDOR_BOOT_URL" ]; then
+    echo "No reference vendor_boot requested."
+    return 0
+  fi
+  echo "== Download reference vendor_boot URL =="
+  local refdir="$WORK_ROOT/reference_vendor_boot"
+  local part="$refdir/vendor_boot.img.part"
+  local final="$refdir/vendor_boot.img"
+  mkdir -p "$refdir"
+  rm -f -- "$part" "$final"
+  if ! curl --fail --location --silent --show-error \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 --globoff \
+    --retry 3 --retry-delay 5 --connect-timeout 30 --max-time 1800 \
+    --max-filesize 268435456 \
+    --output "$part" \
+    "$REFERENCE_VENDOR_BOOT_URL"; then
+    rm -f -- "$part"
+    fail "Failed to download REFERENCE_VENDOR_BOOT_URL (URL is not echoed because signed URLs may contain credentials)"
+  fi
+  mv -f -- "$part" "$final"
+  ls -lh "$final"
+
+  if [ ! -f "$final" ] || [ ! -s "$final" ]; then
+    fail "Reference vendor_boot is not a non-empty regular file"
+  fi
+  local size
+  size=$(stat -c '%s' -- "$final")
+  if [ "$size" -lt 4096 ] || [ "$size" -gt 268435456 ]; then
+    fail "Reference vendor_boot size ($size bytes) is outside the expected 4 KiB..256 MiB range"
+  fi
+  local magic header_version
+  magic=$(head -c 8 -- "$final")
+  if [ "$magic" != "VNDRBOOT" ]; then
+    fail "Reference file does not start with the VNDRBOOT magic"
+  fi
+  header_version=$(od -An -tu4 -j 8 -N 4 -- "$final" | tr -d '[:space:]')
+  if [ "$header_version" != "4" ]; then
+    fail "Reference vendor_boot header version is '${header_version:-unknown}', expected 4 (RMX3834 stock vendor_boot is header v4)"
+  fi
+  echo "Reference vendor_boot image: $final"
+  echo "size=${size} header_version=${header_version}"
+  sha256sum "$final"
+  REFERENCE_PATH="$final"
+  HAS_REFERENCE="true"
+}
+
+patch_graphics_drm() {
+  echo "== Apply audited RMX3834 run-8/run-11 graphics_drm.cpp patch =="
+  local upstream="$WORK_ROOT/workspace/bootable/recovery/minuitwrp/graphics_drm.cpp"
+  if [ ! -s "$upstream" ]; then
+    fail "Synced OrangeFox tree is missing minuitwrp/graphics_drm.cpp"
+  fi
+  local patch_tool="$REPO_ROOT/tools/patch_graphics_drm.py"
+  if [ ! -f "$patch_tool" ]; then
+    patch_tool="$DEVICE_DEST/tools/patch_graphics_drm.py"
+  fi
+  if [ ! -f "$patch_tool" ]; then
+    fail "tools/patch_graphics_drm.py not found in the checked-out device tree"
+  fi
+  mkdir -p "$ARTIFACTS_DIR"
+  local before after marker
+  before=$(sha256sum "$upstream" | awk '{print $1}')
+  echo "graphics_drm.cpp SHA-256 before patch: $before"
+  python3 "$patch_tool" "$upstream"
+  after=$(sha256sum "$upstream" | awk '{print $1}')
+  echo "graphics_drm.cpp SHA-256 after patch:  $after"
+  for marker in \
+    'plane_prop_takes' \
+    'DRM_MODE_PROP_IMMUTABLE' \
+    'has_mode_properties' \
+    'number_of_lms = 1' \
+    'if (current_blank_state)'; do
+    if ! grep -qF "$marker" "$upstream"; then
+      fail "Patched graphics_drm.cpp missing expected marker: $marker"
+    fi
+  done
+  if python3 - "$upstream" <<'PY'
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+for match in re.finditer(
+    r'atomic_add_prop_to_plane\s*\([^;]*?"zpos"\s*,\s*zpos\s*\)',
+    text,
+    re.S,
+):
+    prefix = text[max(0, match.start() - 400):match.start()]
+    if "plane_prop_takes" not in prefix:
+        sys.exit(0)
+sys.exit(1)
+PY
+  then
+    fail "Patched graphics_drm.cpp still contains the old unconditional zpos add pattern"
+  fi
+  {
+    echo "graphics_drm.cpp patched with tools/patch_graphics_drm.py"
+    echo "upstream: $upstream"
+    echo "patch_tool: $patch_tool"
+    echo "sha256_before: $before"
+    echo "sha256_after: $after"
+    echo "markers:"
+    grep -nE 'plane_prop_takes|DRM_MODE_PROP_IMMUTABLE|has_mode_properties|number_of_lms = 1|if \(current_blank_state\)' "$upstream" | sed 's/^/  /'
+    echo "run11_drm_blank_state_guard: if (current_blank_state) return;"
+    echo "legacy issue_atomic/graphics_drm.cpp applied: no"
+  } > "$ARTIFACTS_DIR/GRAPHICS_DRM_PATCHED.txt"
+  local legacy="$DEVICE_DEST/issue_atomic/graphics_drm.cpp"
+  if [ -f "$legacy" ]; then
+    echo "WARNING: issue_atomic/graphics_drm.cpp exists in the device tree but is NOT copied or applied; the audited run-8/run-11 patch edits upstream minuitwrp/graphics_drm.cpp instead." >&2
+  fi
+}
+
+prepare_workspace_stubs() {
+  echo "== Prepare build tree stubs and locate tools =="
+  (
+    cd "$WORK_ROOT/workspace"
+    test -s build/envsetup.sh
+    test -s bootable/recovery/minuitwrp/graphics_drm.cpp
+    test -f vendor/recovery/OrangeFox_A12.sh
+    mkdir -p vendor/twrp/build
+    if [ ! -e vendor/twrp/build/envsetup.sh ]; then
+      : > vendor/twrp/build/envsetup.sh
+    fi
+    vts_mk="frameworks/base/services/core/xsd/vts/Android.mk"
+    if [ ! -s "$vts_mk" ]; then
+      mkdir -p "$(dirname "$vts_mk")"
+      printf '# stub for OrangeFox envsetup check\n' > "$vts_mk"
+    fi
+  )
+  local magiskboot=""
+  local candidate
+  for candidate in \
+    "$WORK_ROOT/workspace/vendor/recovery/tools/magiskboot" \
+    "$WORK_ROOT/workspace/vendor/twrp/tools/magiskboot"; do
+    if [ -x "$candidate" ]; then
+      magiskboot="$candidate"
+      break
+    fi
+  done
+  if [ -z "$magiskboot" ]; then
+    magiskboot=$(find "$WORK_ROOT/workspace/vendor" -type f -path '*/tools/magiskboot' -perm -u+x -print -quit 2>/dev/null || true)
+  fi
+  if [ -n "$magiskboot" ]; then
+    echo "magiskboot found: $magiskboot"
+    sha256sum "$magiskboot"
+  elif [ "$HAS_REFERENCE" = "true" ]; then
+    fail "magiskboot not found under vendor/recovery/tools or vendor/twrp/tools; cannot repack reference vendor_boot"
+  else
+    echo "WARNING: magiskboot not found under vendor/recovery/tools or vendor/twrp/tools; reference repack and v4 ZIP installer may be unavailable" >&2
+  fi
+}
+
+run_build_stage() (
+  mkdir -p "$ARTIFACTS_DIR"
+  cd "$WORK_ROOT/workspace"
+  {
+    export FOX_BUILD_DEVICE=RMX3834
+    export FOX_AB_DEVICE=1
+    export FOX_VIRTUAL_AB_DEVICE=1
+    export FOX_VANILLA_BUILD=1
+    export FOX_VENDOR_BOOT_RECOVERY=1
+    export ALLOW_MISSING_DEPENDENCIES=true
+    export LC_ALL=C
+    export LANG=C
+
+    if [ -n "$OF_DEFAULT_KEYMASTER_VERSION" ]; then
+      export OF_DEFAULT_KEYMASTER_VERSION
+      echo "-- OF_DEFAULT_KEYMASTER_VERSION=${OF_DEFAULT_KEYMASTER_VERSION}"
+    else
+      echo "-- OF_DEFAULT_KEYMASTER_VERSION is unset (stock uses KeyMint 2.0; do not force 4.1 blindly)"
+    fi
+    if [ -n "$REFERENCE_PATH" ]; then
+      export FOX_REFERENCE_VENDOR_BOOT_IMAGE="$REFERENCE_PATH"
+      echo "-- FOX_REFERENCE_VENDOR_BOOT_IMAGE=${FOX_REFERENCE_VENDOR_BOOT_IMAGE}"
+    else
+      echo "WARNING: No reference stock vendor_boot supplied; vendor_boot.img keeps the OrangeFox 4-byte empty PLATFORM fragment and is NOT safe to flash whole. Stock PLATFORM-only references are not fixed by the current OrangeFox repack either; see README.md."
+    fi
+
+    # AOSP/OrangeFox envsetup can return non-zero from its final addcompletions
+    # call after successfully sourcing vendorsetup.sh and defining lunch/mka.
+    # Log the rc for diagnostics only, then verify lunch is actually defined.
+    set +e
+    source build/envsetup.sh
+    envsetup_rc=$?
+    set -e
+    echo "## envsetup rc=${envsetup_rc} (informational; not fatal)"
+    if ! type lunch >/dev/null 2>&1; then
+      echo "ERROR: build/envsetup.sh did not define the lunch function" >&2
+      exit 1
+    fi
+    lunch twrp_RMX3834-eng
+    mka adbd vendorbootimage -j"$(nproc)"
+  } 2>&1 | tee "$ARTIFACTS_DIR/build.log"
+)
+
+verify_reference_merge_stage() {
+  echo "== Verify reference vendor_boot was actually repacked =="
+  local outcome="failure"
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    outcome="success"
+  fi
+  python3 "$REPO_ROOT/ci/verify_reference_merge.py" \
+    "$OUT_DIR/vendor_boot.img" \
+    "$ARTIFACTS_DIR" \
+    --build-outcome "$outcome"
+}
+
+verify_diag_stage() {
+  echo "== Verify run-8 diagnostic payload in vendor_boot.img =="
+  local img="$OUT_DIR/vendor_boot.img"
+  if [ ! -f "$img" ]; then
+    echo "ERROR: Expected built vendor_boot.img for diagnostic payload verification: $img" >&2
+    exit 1
+  fi
+  local verify_tool="$REPO_ROOT/tools/verify_diag_image.py"
+  if [ ! -f "$verify_tool" ]; then
+    verify_tool="$DEVICE_DEST/tools/verify_diag_image.py"
+  fi
+  if [ ! -f "$verify_tool" ]; then
+    echo "ERROR: tools/verify_diag_image.py not found in the checked-out device tree" >&2
+    exit 1
+  fi
+  python3 "$verify_tool" "$img" \
+    --summary "$ARTIFACTS_DIR/DIAG_PAYLOAD_VERIFIED.txt"
+}
+
+inspect_outputs_stage() {
+  echo "== Inspect build outputs (unpack_bootimg / avbtool) =="
+  shopt -s nullglob
+  local images=(
+    "$OUT_DIR/vendor_boot.img"
+    "$OUT_DIR"/OrangeFox*.img
+  )
+  local found=0
+  local img
+  for img in "${images[@]}"; do
+    if [ ! -f "$img" ]; then
+      continue
+    fi
+    found=1
+    echo "== $(basename "$img") =="
+    ls -l "$img"
+    sha256sum "$img"
+    if command -v unpack_bootimg >/dev/null 2>&1; then
+      unpack_bootimg --boot_img "$img" --format info || true
+    elif [ -f "$WORK_ROOT/workspace/system/tools/mkbootimg/unpack_bootimg.py" ]; then
+      python3 "$WORK_ROOT/workspace/system/tools/mkbootimg/unpack_bootimg.py" \
+        --boot_img "$img" --format info || true
+    else
+      echo "WARNING: unpack_bootimg is not available; skipping tool header inspection for $(basename "$img")" >&2
+    fi
+    if command -v avbtool >/dev/null 2>&1; then
+      avbtool info_image --image "$img" 2>&1 \
+        || echo "note: avbtool found no readable AVB footer in $(basename "$img")"
+    elif [ -f "$WORK_ROOT/workspace/external/avb/avbtool" ]; then
+      python3 "$WORK_ROOT/workspace/external/avb/avbtool" info_image --image "$img" 2>&1 \
+        || echo "note: avbtool found no readable AVB footer in $(basename "$img")"
+    else
+      echo "WARNING: avbtool is not available; skipping AVB footer inspection for $(basename "$img")" >&2
+    fi
+  done
+  if [ "$found" -eq 0 ]; then
+    echo "WARNING: No vendor_boot.img or OrangeFox*.img found to inspect" >&2
+  fi
+  local zip
+  for zip in "$OUT_DIR"/OrangeFox*.zip; do
+    if [ ! -f "$zip" ]; then
+      continue
+    fi
+    echo "== $(basename "$zip") =="
+    ls -lh "$zip"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -l "$zip" 2>/dev/null | head -n 40 || true
+    fi
+  done
+}
+
+summarize_stage() {
+  echo "== Summarize vendor_boot image headers and fragments =="
+  python3 "$REPO_ROOT/ci/summarize_vendor_boot.py" "$OUT_DIR" "$ARTIFACTS_DIR"
+}
+
+collect_stage() {
+  echo "== Collect build artifacts =="
+  mkdir -p "$ARTIFACTS_DIR"
+  shopt -s nullglob
+  local f
+  for f in \
+    "$OUT_DIR/vendor_boot.img" \
+    "$OUT_DIR"/OrangeFox*.img \
+    "$OUT_DIR"/OrangeFox*.zip \
+    "$OUT_DIR"/OrangeFox*.md5; do
+    if [ -f "$f" ]; then
+      cp -f -- "$f" "$ARTIFACTS_DIR/"
+      echo "collected: $(basename -- "$f")"
+    fi
+  done
+  local checksums=()
+  for f in \
+    "$ARTIFACTS_DIR/vendor_boot.img" \
+    "$ARTIFACTS_DIR"/OrangeFox*.img \
+    "$ARTIFACTS_DIR"/OrangeFox*.zip; do
+    if [ -f "$f" ]; then
+      checksums+=("$(basename -- "$f")")
+    fi
+  done
+  if [ "${#checksums[@]}" -gt 0 ]; then
+    (cd "$ARTIFACTS_DIR" && sha256sum "${checksums[@]}" > SHA256SUMS.txt)
+  fi
+  cat > "$ARTIFACTS_DIR/DEPLOYMENT-CAUTION.txt" <<'EOF'
+OrangeFox RMX3834 build artifacts - read README.md before flashing.
+
+If DO_NOT_FLASH_WHOLE.txt or REFERENCE_MERGE_UNVERIFIED.txt is present,
+or REFERENCE_MERGE_VERIFIED.txt is absent, do NOT flash the built
+vendor_boot.img (or any OrangeFox*.img containing it) as a whole image.
+
+Built vendor_boot.img is expected to carry a 4-byte empty PLATFORM
+vendor ramdisk fragment unless a reference merge was verified. Stock
+RMX3834 vendor_boot_a/b carry a single ~36 MB PLATFORM fragment with
+the stock vendor/recovery resources. Flashing vendor_boot.img whole
+replaces that stock PLATFORM fragment and may break normal boot and
+rollback.
+
+OrangeFox FOX_REFERENCE_VENDOR_BOOT_IMAGE repack does not preserve the
+stock PLATFORM fragment for a stock PLATFORM-only reference (verified
+locally with magiskboot: its expected recovery-fragment filename is
+absent, so repacking is silently skipped). If requested, the CI build
+fails when PLATFORM is still empty and writes DO_NOT_FLASH_WHOLE.txt.
+
+Do not whole-flash vendor_boot.img without a verified PLATFORM-preserving
+deployment method and verified stock vendor_boot_a/b backups. AVB is
+test-key or unsigned/hash-only at best; stock private keys are
+unavailable. Run-10 hardware testing on RMX3834 confirmed the run-8 DRM
+startup fixes but hit the blanked fastboot atomic-commit ret=-22 failure
+and normal-recovery VINTF/SELinux/init/ueventd failures; the run-11
+guard/overlay build and diagnostic payload have not yet been tested on
+a physical RMX3834.
+
+Note: minuitwrp/graphics_drm.cpp is patched in CI by
+tools/patch_graphics_drm.py with the audited RMX3834 run-8 DRM fix
+(sprd-drm has no mode_properties connector property, so number_of_lms
+is set to 1 when absent, and immutable zpos properties that reject
+updates with -EINVAL are skipped) plus the run-11 update_plane_fb()
+blank-state guard (if (current_blank_state) return) for blanked fastboot
+redraws. The legacy issue_atomic/graphics_drm.cpp is intentionally not
+applied. The device tree also carries the run-11 VINTF, SELinux/init
+targeted restorecon and ueventd overlay fixes. Diagnostic misc slots cover
+0x20000 (boot), 0x40000/0x60000 (heartbeats), 0x80000 (klog), 0xA0000
+(adbd) and 0xC0000/0xE0000 (adbd-late); the payload is diagnostic-only
+and the run-11 build is untested on device.
+EOF
+  local reference_requested="not requested"
+  if [ "$HAS_REFERENCE" = "true" ]; then
+    reference_requested="requested"
+  fi
+  local reference_result="not applicable"
+  if [ "$HAS_REFERENCE" = "true" ]; then
+    if [ -f "$ARTIFACTS_DIR/REFERENCE_MERGE_VERIFIED.txt" ]; then
+      reference_result="verified"
+    elif [ -f "$ARTIFACTS_DIR/REFERENCE_MERGE_UNVERIFIED.txt" ]; then
+      reference_result="unverified"
+    elif [ -f "$ARTIFACTS_DIR/DO_NOT_FLASH_WHOLE.txt" ]; then
+      reference_result="do_not_flash_whole"
+    else
+      reference_result="no marker written"
+    fi
+  fi
+  local graphics_patch="not applied"
+  if [ -f "$ARTIFACTS_DIR/GRAPHICS_DRM_PATCHED.txt" ]; then
+    graphics_patch="applied (see GRAPHICS_DRM_PATCHED.txt)"
+  fi
+  local drm_blank_guard="not recorded"
+  if [ -f "$ARTIFACTS_DIR/GRAPHICS_DRM_PATCHED.txt" ]; then
+    if grep -qF 'if (current_blank_state)' "$ARTIFACTS_DIR/GRAPHICS_DRM_PATCHED.txt"; then
+      drm_blank_guard="applied (see GRAPHICS_DRM_PATCHED.txt)"
+    else
+      drm_blank_guard="missing marker (see GRAPHICS_DRM_PATCHED.txt)"
+    fi
+  fi
+  local run11_overlay="incomplete (run validate job)"
+  local run11_required=(
+    "recovery/root/vendor/etc/vintf/manifest.xml"
+    "recovery/root/vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml"
+    "recovery/root/system/manifest.xml"
+    "recovery/root/vendor_file_contexts"
+    "recovery/root/vendor_service_contexts"
+    "recovery/root/init.recovery.common.rc"
+    "recovery/root/vendor/etc/init/trusty-default.rc"
+    "recovery/root/system/etc/init/android.hardware.boot-service.default_recovery.rc"
+    "recovery/root/system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc"
+    "recovery/root/vendor/etc/ueventd.rc"
+    "recovery/DRM_UI_AUDIT.md"
+  )
+  local run11_all_present=1
+  local run11_file
+  for run11_file in "${run11_required[@]}"; do
+    if [ ! -f "$REPO_ROOT/$run11_file" ]; then
+      run11_all_present=0
+      break
+    fi
+  done
+  if [ "$run11_all_present" -eq 1 ]; then
+    run11_overlay="present (validated by ci/validate_static.py)"
+  fi
+  local artifact_listing
+  artifact_listing=$(cd "$ARTIFACTS_DIR" && ls -1 | grep -v '^BUILD_SUMMARY\.txt$' | sed 's/^/  /' || true)
+  {
+    echo "RMX3834 OrangeFox fox_12.1 build summary"
+    echo "artifact_name: OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT}"
+    echo "run_number: ${RUN_NUMBER}"
+    echo "run_attempt: ${RUN_ATTEMPT}"
+    echo "build_result: ${BUILD_RESULT:-unknown}"
+    echo "reference_vendor_boot: ${reference_requested}"
+    echo "reference_merge: ${reference_result}"
+    echo "diag_payload_verify: ${DIAG_RESULT:-not run}"
+    echo "graphics_drm_patch: ${graphics_patch}"
+    echo "drm_blank_state_guard: ${drm_blank_guard}"
+    echo "run11_vintf_selinux_ueventd_overlay: ${run11_overlay}"
+    echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
+    echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
+    echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"
+    echo "gitlab_job_id: ${CI_JOB_ID:-unknown}"
+    echo "gitlab_runner: ${CI_RUNNER_DESCRIPTION:-unknown}"
+    echo "commit_sha: ${CI_COMMIT_SHA:-unknown}"
+    echo "commit_ref: ${CI_COMMIT_REF_NAME:-unknown}"
+    echo "pipeline_source: ${CI_PIPELINE_SOURCE:-unknown}"
+    echo "generated_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "artifacts:"
+    if [ -n "$artifact_listing" ]; then
+      echo "$artifact_listing"
+    else
+      echo "  (none besides caution/summary)"
+    fi
+  } > "$ARTIFACTS_DIR/BUILD_SUMMARY.txt"
+  ls -lh "$ARTIFACTS_DIR" || true
+}
+
+finalize_artifacts() {
+  local inspect_rc=0 summary_rc=0 collect_rc=0
+  echo "== Finalize build artifacts =="
+  set +e
+  ( set -uo pipefail; inspect_outputs_stage )
+  inspect_rc=$?
+  ( set -euo pipefail; summarize_stage )
+  summary_rc=$?
+  ( set -euo pipefail; collect_stage )
+  collect_rc=$?
+  set -e
+  if [ "$inspect_rc" -ne 0 ]; then
+    echo "WARNING: output inspection step exited ${inspect_rc} (non-fatal)" >&2
+  fi
+  if [ "$summary_rc" -ne 0 ]; then
+    echo "ERROR: header summary step failed (exit ${summary_rc})" >&2
+  fi
+  if [ "$collect_rc" -ne 0 ]; then
+    echo "ERROR: artifact collection step failed (exit ${collect_rc})" >&2
+  fi
+  SUMMARY_STATUS=$summary_rc
+  COLLECT_STATUS=$collect_rc
+  if [ "$summary_rc" -ne 0 ] || [ "$collect_rc" -ne 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  if [ "$FINALIZE_DONE" -eq 1 ]; then
+    exit "$rc"
+  fi
+  set +e
+  echo "ERROR: build orchestration exited early (status ${rc}); collecting diagnostic artifacts" >&2
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    BUILD_STATUS="$rc"
+  fi
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    BUILD_STATUS=1
+  fi
+  if [ -z "${BUILD_RESULT:-}" ] || [ "$BUILD_RESULT" = "not run" ]; then
+    BUILD_RESULT="failed during setup (exit ${rc})"
+  fi
+  if [ "$HAS_REFERENCE" = "true" ] && [ "$REF_VERIFY_DONE" -eq 0 ]; then
+    ( set -euo pipefail; verify_reference_merge_stage )
+    VERIFY_REF_STATUS=$?
+    REF_VERIFY_DONE=1
+  fi
+  finalize_artifacts
+  FINALIZE_STATUS=$?
+  echo "Artifacts directory after early failure:" >&2
+  ls -lh "$ARTIFACTS_DIR" >&2 2>/dev/null || true
+  if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
+  exit 1
+}
+
+main() {
+  validate_inputs
+  show_env
+  reset_work_dirs
+  trap on_exit EXIT
+
+  # Fail-fast setup: any failure triggers on_exit, which still collects
+  # artifacts and safety markers for diagnosis.
+  cleanup_and_install_dependencies
+  ensure_python
+  check_prerequisites
+  check_disk_capacity
+  install_repo_tool
+  sync_orangefox
+  place_device_tree
+  download_reference_vendor_boot
+  patch_graphics_drm
+  prepare_workspace_stubs
+
+  set +e
+  ( set -euo pipefail; run_build_stage )
+  BUILD_STATUS=$?
+  set -e
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    BUILD_RESULT="success"
+  else
+    BUILD_RESULT="failed (exit ${BUILD_STATUS})"
+    echo "ERROR: OrangeFox build failed with exit status ${BUILD_STATUS}" >&2
+  fi
+
+  # Reference repack verification runs even when the build failed, matching
+  # the old always() step; a missing image with a failed build writes
+  # DO_NOT_FLASH_WHOLE.txt and a warning, while a malformed/empty result fails.
+  if [ "$HAS_REFERENCE" = "true" ]; then
+    set +e
+    ( set -euo pipefail; verify_reference_merge_stage )
+    VERIFY_REF_STATUS=$?
+    REF_VERIFY_DONE=1
+    set -e
+    if [ "$VERIFY_REF_STATUS" -ne 0 ]; then
+      echo "ERROR: reference vendor_boot merge verification failed" >&2
+    fi
+  fi
+
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    set +e
+    ( set -euo pipefail; verify_diag_stage )
+    DIAG_STATUS=$?
+    set -e
+    if [ "$DIAG_STATUS" -eq 0 ]; then
+      DIAG_RESULT="passed"
+    else
+      DIAG_RESULT="failed (exit ${DIAG_STATUS})"
+      echo "ERROR: diagnostic payload verification failed" >&2
+    fi
+  else
+    DIAG_STATUS=0
+    DIAG_RESULT="skipped (build failed)"
+  fi
+
+  set +e
+  finalize_artifacts
+  FINALIZE_STATUS=$?
+  set -e
+  FINALIZE_DONE=1
+
+  local overall=0
+  if [ "$BUILD_STATUS" -ne 0 ] \
+    || [ "$VERIFY_REF_STATUS" -ne 0 ] \
+    || [ "$DIAG_STATUS" -ne 0 ] \
+    || [ "$FINALIZE_STATUS" -ne 0 ]; then
+    overall=1
+  fi
+  if [ "$overall" -eq 0 ]; then
+    echo "== Build job succeeded: OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT} =="
+  else
+    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
+  fi
+  exit "$overall"
+}
+
+main "$@"

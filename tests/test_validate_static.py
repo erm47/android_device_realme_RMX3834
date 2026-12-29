@@ -1,0 +1,798 @@
+#!/usr/bin/env python3
+"""Tests for ci/validate_static.py (stdlib unittest only).
+
+Covers the run-11 fail-closed checks: VINTF manifests and conflicts,
+SELinux/init labels/restorecon/ordering/rc overrides/policy overlays,
+ueventd syntax, DRM audit/guard coverage/build wiring, and the CLI root
+error path.  Every test copies the relevant repository files into a
+temporary fixture and mutates only that copy.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Callable, Sequence
+
+TESTS_DIR = Path(__file__).resolve().parent
+DEVICE_DIR = TESTS_DIR.parent
+VALIDATOR_PATH = DEVICE_DIR / "ci" / "validate_static.py"
+
+
+def _load_validator():
+    spec = importlib.util.spec_from_file_location(
+        "rmx3834_validate_static", VALIDATOR_PATH
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load %s" % VALIDATOR_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+validator = _load_validator()
+
+
+def copy_fixture(root: Path, rels: Sequence[str]) -> None:
+    for rel in rels:
+        src = DEVICE_DIR / rel
+        if not src.is_file():
+            raise AssertionError("fixture source missing: %s" % src)
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def replace_text(path: Path, old: str, new: str, count: int = -1) -> None:
+    text = path.read_text(encoding="utf-8")
+    if old not in text:
+        raise AssertionError("mutation anchor not found in %s: %r" % (path, old))
+    path.write_text(text.replace(old, new, count), encoding="utf-8")
+
+
+def remove_lines(path: Path, needle: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    kept = [line for line in lines if needle not in line]
+    if len(kept) == len(lines):
+        raise AssertionError("line not found in %s: %r" % (path, needle))
+    path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+
+def replace_line_containing(path: Path, needle: str, replacement: str) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for index, line in enumerate(lines):
+        if needle in line:
+            lines[index] = replacement
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            return
+    raise AssertionError("line not found in %s: %r" % (path, needle))
+
+
+def append_text(path: Path, text: str) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def write_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+class Run11ValidatorTestCase(unittest.TestCase):
+    FIXTURE_FILES: Sequence[str] = ()
+    CHECK = ""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="rmx3834-validate-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        copy_fixture(self.root, self.FIXTURE_FILES)
+
+    def run_check(self, root: Path):
+        report = validator.Report()
+        check = getattr(validator, self.CHECK)
+        with contextlib.redirect_stdout(io.StringIO()):
+            check(root, report)
+        return report
+
+    def mutated_root(self, mutate: Callable[[Path], None]) -> Path:
+        tmp = tempfile.TemporaryDirectory(prefix="rmx3834-validate-mut-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        shutil.copytree(self.root, root, dirs_exist_ok=True)
+        mutate(root)
+        return root
+
+    def assertCheckPasses(self, root: Path) -> None:
+        report = self.run_check(root)
+        self.assertEqual(report.failures, [])
+        self.assertGreater(report.passed, 0)
+
+    def assertCheckFails(self, root: Path, expected: str) -> None:
+        report = self.run_check(root)
+        self.assertTrue(
+            report.failures,
+            "expected %s to fail for %s" % (self.CHECK, root),
+        )
+        self.assertIn(expected, "\n".join(report.failures))
+
+    def assertMutationFails(
+        self, cases: Sequence[tuple], expected_fragment: str
+    ) -> None:
+        for name, mutate, expected in cases:
+            with self.subTest(case=name):
+                self.assertCheckFails(
+                    self.mutated_root(mutate), expected or expected_fragment
+                )
+
+
+class ValidateStaticRun11VintfTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/vendor/etc/vintf/manifest.xml",
+        "recovery/root/vendor/etc/vintf/manifest/"
+        "android.hardware.boot@1.1.xml",
+        "recovery/root/system/manifest.xml",
+    )
+    CHECK = "check_run11_vintf"
+
+    def test_vintf_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_vintf_rejects_unsupported_versions_and_wrong_types(self) -> None:
+        main = "recovery/root/vendor/etc/vintf/manifest.xml"
+        fragment = (
+            "recovery/root/vendor/etc/vintf/manifest/"
+            "android.hardware.boot@1.1.xml"
+        )
+        framework = "recovery/root/system/manifest.xml"
+        cases = (
+            (
+                "main-8.0",
+                lambda root: replace_text(
+                    root / main, 'version="1.0"', 'version="8.0"'
+                ),
+                "exceeds built libvintf meta-version 4.0",
+            ),
+            (
+                "fragment-8.0",
+                lambda root: replace_text(
+                    root / fragment, 'version="1.0"', 'version="8.0"'
+                ),
+                "exceeds built libvintf meta-version 4.0",
+            ),
+            (
+                "framework-8.0",
+                lambda root: replace_text(
+                    root / framework, 'version="1.0"', 'version="8.0"'
+                ),
+                "exceeds built libvintf meta-version 4.0",
+            ),
+            (
+                "framework-type-device",
+                lambda root: replace_text(
+                    root / framework, 'type="framework"', 'type="device"'
+                ),
+                "expected 'framework'",
+            ),
+            (
+                "fragment-type-framework",
+                lambda root: replace_text(
+                    root / fragment, 'type="device"', 'type="framework"'
+                ),
+                "expected 'device'",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_vintf_rejects_framework_and_boot_declaration_errors(self) -> None:
+        framework = "recovery/root/system/manifest.xml"
+        main = "recovery/root/vendor/etc/vintf/manifest.xml"
+        boot_override = (
+            "recovery/root/vendor/etc/vintf/manifest/"
+            "android.hardware.boot@1.1.xml"
+        )
+
+        def keystore_fqname(root: Path) -> None:
+            replace_text(
+                root / framework,
+                "        <interface>\n"
+                "            <name>IKeystoreService</name>\n"
+                "            <instance>default</instance>\n"
+                "        </interface>",
+                "        <fqname>IKeystoreService/default</fqname>",
+            )
+
+        def non_empty_override(root: Path) -> None:
+            replace_text(
+                root / boot_override,
+                "</manifest>",
+                '    <hal format="aidl">\n'
+                "        <name>demo.passthrough</name>\n"
+                "        <fqname>IDemo/default</fqname>\n"
+                "    </hal>\n"
+                "</manifest>",
+            )
+
+        cases = (
+            (
+                "framework-fqname",
+                keystore_fqname,
+                "android.system.keystore2 present without expected "
+                "<interface> tags",
+            ),
+            (
+                "missing-ibootcontrol",
+                lambda root: replace_text(
+                    root / main,
+                    "IBootControl/default",
+                    "IBootControl/other",
+                ),
+                "missing AIDL declaration(s): "
+                "android.hardware.boot.IBootControl/default",
+            ),
+            (
+                "missing-iunibootcontrol",
+                lambda root: replace_text(
+                    root / main,
+                    "IUniBootControl/default",
+                    "IUniBootControl/other",
+                ),
+                "missing AIDL declaration(s): "
+                "vendor.sprd.hardware.boot.IUniBootControl/default",
+            ),
+            (
+                "non-empty-boot-override",
+                non_empty_override,
+                "must be an empty device override",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_vintf_rejects_fragment_conflicts_and_duplicates(self) -> None:
+        fragment_dir = "recovery/root/vendor/etc/vintf/manifest"
+        empty_device = '<manifest version="1.0" type="device">\n</manifest>\n'
+
+        def extra_boot_fragment(root: Path) -> None:
+            write_file(
+                root / fragment_dir / "android.hardware.boot@1.2.xml",
+                empty_device,
+            )
+
+        def case_colliding_fragment(root: Path) -> None:
+            original = root / fragment_dir / "android.hardware.boot@1.1.xml"
+            alt = root / fragment_dir / "Android.hardware.boot@1.1.xml"
+            alt.write_text(
+                original.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            if alt.samefile(original):
+                self.skipTest("case-insensitive filesystem")
+
+        def duplicate_aidl_hal(root: Path) -> None:
+            write_file(
+                root / fragment_dir / "duplicate-boot.xml",
+                '<manifest version="1.0" type="device">\n'
+                '    <hal format="aidl">\n'
+                "        <name>android.hardware.boot</name>\n"
+                "        <fqname>IBootControl/default</fqname>\n"
+                "    </hal>\n"
+                "</manifest>\n",
+            )
+
+        def hidl_boot_conflict(root: Path) -> None:
+            write_file(
+                root / fragment_dir / "hidl-boot.xml",
+                '<manifest version="1.0" type="device">\n'
+                '    <hal format="hidl">\n'
+                "        <name>android.hardware.boot</name>\n"
+                "        <version>1.2</version>\n"
+                "        <interface>\n"
+                "            <name>IBootControl</name>\n"
+                "            <instance>default</instance>\n"
+                "        </interface>\n"
+                "    </hal>\n"
+                "</manifest>\n",
+            )
+
+        cases = (
+            (
+                "extra-boot-fragment",
+                extra_boot_fragment,
+                "conflicting/extra boot fragment introduced: "
+                "android.hardware.boot@1.2.xml",
+            ),
+            (
+                "case-colliding-fragment",
+                case_colliding_fragment,
+                "identically-named/case-colliding fragments",
+            ),
+            (
+                "duplicate-aidl-hal",
+                duplicate_aidl_hal,
+                "duplicate HAL declaration",
+            ),
+            (
+                "hidl-boot-conflict",
+                hidl_boot_conflict,
+                "declares conflicting HIDL android.hardware.boot HAL",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticRun11SelinuxInitTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/vendor_file_contexts",
+        "recovery/root/vendor_service_contexts",
+        "recovery/root/init.recovery.common.rc",
+        "recovery/root/init.recovery.ums9230_hulk.rc",
+        "recovery/root/vendor/etc/init/trusty-default.rc",
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot-service.default_recovery.rc",
+        "recovery/root/system/etc/init/"
+        "vendor.sprd.hardware.boot-service.default_recovery.rc",
+    )
+    CHECK = "check_run11_selinux_init"
+
+    def test_selinux_init_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_selinux_rejects_invalid_contexts(self) -> None:
+        file_contexts = "recovery/root/vendor_file_contexts"
+        service_contexts = "recovery/root/vendor_service_contexts"
+        cases = (
+            (
+                "wrong-file-label",
+                lambda root: replace_text(
+                    root / file_contexts,
+                    "u:object_r:tee_exec:s0",
+                    "u:object_r:system_file:s0",
+                ),
+                "vendor_file_contexts labels invalid",
+            ),
+            (
+                "missing-file-context",
+                lambda root: remove_lines(root / file_contexts, "/bin/tee_rpc"),
+                "missing /(vendor|system/vendor)/bin/tee_rpc",
+            ),
+            (
+                "duplicate-file-context",
+                lambda root: append_text(
+                    root / file_contexts,
+                    "/(vendor|system/vendor)/bin/tee_rpc "
+                    "u:object_r:tee_exec:s0\n",
+                ),
+                "appears 2 times",
+            ),
+            (
+                "wrong-service-mapping",
+                lambda root: replace_line_containing(
+                    root / service_contexts,
+                    "android.hardware.boot.IBootControl/default",
+                    "android.hardware.boot.IBootControl/default "
+                    "u:object_r:hal_bootctl_service:s0",
+                ),
+                "expected recovery_service",
+            ),
+            (
+                "missing-service-mapping",
+                lambda root: remove_lines(
+                    root / service_contexts,
+                    "vendor.sprd.hardware.boot.IUniBootControl/default",
+                ),
+                "missing vendor.sprd.hardware.boot.IUniBootControl/default",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_selinux_rejects_common_rc_label_and_restorecon_errors(self) -> None:
+        common = "recovery/root/init.recovery.common.rc"
+        cases = (
+            (
+                "wrong-service-seclabel",
+                lambda root: replace_text(
+                    root / common,
+                    "seclabel u:r:recovery:s0",
+                    "seclabel u:r:shell:s0",
+                ),
+                "seclabel options",
+            ),
+            (
+                "stale-invalid-seclabel",
+                lambda root: replace_text(
+                    root / common,
+                    "seclabel u:r:recovery:s0",
+                    "seclabel u:r:create_spl_link_recovery:s0",
+                    count=1,
+                ),
+                "stale invalid seclabel "
+                "u:r:create_spl_link_recovery:s0 remains",
+            ),
+            (
+                "missing-targeted-restorecon",
+                lambda root: remove_lines(
+                    root / common, "restorecon /vendor/bin/tee_rpc"
+                ),
+                "missing targeted restorecon command(s): "
+                "restorecon /vendor/bin/tee_rpc",
+            ),
+            (
+                "missing-post-fs-data",
+                lambda root: replace_text(
+                    root / common,
+                    "on post-fs-data",
+                    "on property:run11.no.post.fs.data=1",
+                ),
+                "lacks 'on post-fs-data' section",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_selinux_rejects_forbidden_restorecon_recursive(self) -> None:
+        bad_rc = "recovery/root/system/etc/init/run11-bad.rc"
+        for forbidden in (
+            "/system/bin",
+            "/system/bin/hw",
+            "/vendor/bin/hw",
+            "/vendor/bin/hw/*",
+        ):
+            with self.subTest(path=forbidden):
+                def mutate(root: Path, path: str = forbidden) -> None:
+                    write_file(
+                        root / bad_rc,
+                        "on post-fs-data\n"
+                        "    restorecon_recursive %s\n" % path,
+                    )
+
+                self.assertCheckFails(
+                    self.mutated_root(mutate),
+                    "forbids restorecon_recursive",
+                )
+        with self.subTest(path="commented"):
+            def mutate_commented(root: Path) -> None:
+                write_file(
+                    root / bad_rc,
+                    "on post-fs-data\n"
+                    "    # restorecon_recursive /system/bin\n",
+                )
+
+            self.assertCheckPasses(self.mutated_root(mutate_commented))
+
+    def test_selinux_rejects_rc_override_errors(self) -> None:
+        trusty = "recovery/root/vendor/etc/init/trusty-default.rc"
+        boot = (
+            "recovery/root/system/etc/init/"
+            "android.hardware.boot-service.default_recovery.rc"
+        )
+        sprd_boot = (
+            "recovery/root/system/etc/init/"
+            "vendor.sprd.hardware.boot-service.default_recovery.rc"
+        )
+        cases = (
+            (
+                "trusty-wrong-seclabel",
+                lambda root: replace_text(
+                    root / trusty,
+                    "seclabel u:r:recovery:s0",
+                    "seclabel u:r:hal_trusty_default:s0",
+                ),
+                "invalid: seclabel options",
+            ),
+            (
+                "boot-missing-interface",
+                lambda root: remove_lines(
+                    root / boot,
+                    "interface aidl android.hardware.boot.IBootControl/default",
+                ),
+                "missing 'interface aidl "
+                "android.hardware.boot.IBootControl/default'",
+            ),
+            (
+                "sprd-boot-wrong-interface",
+                lambda root: replace_text(
+                    root / sprd_boot,
+                    "vendor.sprd.hardware.boot.IUniBootControl/default",
+                    "vendor.sprd.hardware.boot.IWrong/default",
+                ),
+                "missing 'interface aidl "
+                "vendor.sprd.hardware.boot.IUniBootControl/default'",
+            ),
+            (
+                "duplicate-service",
+                lambda root: append_text(
+                    root / trusty,
+                    "\nservice vendor.sprd.hardware.trusty-service "
+                    "/vendor/bin/hw/vendor.sprd.hardware.trusty-service\n"
+                    "    seclabel u:r:recovery:s0\n",
+                ),
+                "expected exactly one service "
+                "vendor.sprd.hardware.trusty-service, found 2",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_selinux_rejects_boot_ordering_regressions(self) -> None:
+        hulk = "recovery/root/init.recovery.ums9230_hulk.rc"
+
+        def import_after_boot(root: Path) -> None:
+            path = root / hulk
+            text = path.read_text(encoding="utf-8")
+            anchor = "import /init.recovery.common.rc\n"
+            if anchor not in text:
+                raise AssertionError("import anchor missing")
+            path.write_text(
+                text.replace(anchor, "", 1).rstrip()
+                + "\n\nimport /init.recovery.common.rc\n",
+                encoding="utf-8",
+            )
+
+        def class_start_outside_boot(root: Path) -> None:
+            append_text(root / hulk, "\nclass_start hal\n")
+
+        cases = (
+            (
+                "import-after-boot",
+                import_after_boot,
+                "must precede on boot class_start hal/early_hal",
+            ),
+            (
+                "missing-import",
+                lambda root: remove_lines(
+                    root / hulk, "import /init.recovery.common.rc"
+                ),
+                "does not import /init.recovery.common.rc",
+            ),
+            (
+                "missing-early-hal",
+                lambda root: remove_lines(
+                    root / hulk, "class_start early_hal"
+                ),
+                "lacks class_start early_hal",
+            ),
+            (
+                "class-start-outside-boot",
+                class_start_outside_boot,
+                "is outside an on boot section",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_selinux_rejects_stock_policy_overlay_and_build_sed(self) -> None:
+        cases = (
+            (
+                "overlay-sepolicy",
+                lambda root: write_file(
+                    root / "recovery/root/sepolicy", "binary\n"
+                ),
+                "forbidden stock sepolicy replacement/merge artifact: sepolicy",
+            ),
+            (
+                "overlay-selinux-dir",
+                lambda root: write_file(
+                    root / "recovery/root/etc/selinux/plat_file_contexts",
+                    "x\n",
+                ),
+                "forbidden SELinux config overlay path: "
+                "etc/selinux/plat_file_contexts",
+            ),
+            (
+                "overlay-cil",
+                lambda root: write_file(
+                    root / "recovery/root/vendor_sepolicy.cil", "x\n"
+                ),
+                "forbidden stock sepolicy replacement/merge artifact: "
+                "vendor_sepolicy.cil",
+            ),
+            (
+                "build-script-copy",
+                lambda root: write_file(
+                    root / "ci/build_orangefox.sh",
+                    "#!/usr/bin/env bash\n"
+                    "cp stock_sepolicy recovery/root/sepolicy\n",
+                ),
+                "manipulates SELinux config",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticRun11UeventdTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = ("recovery/root/vendor/etc/ueventd.rc",)
+    CHECK = "check_run11_ueventd"
+
+    def test_ueventd_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_ueventd_rejects_operator_bin_and_malformed_entries(self) -> None:
+        ueventd = "recovery/root/vendor/etc/ueventd.rc"
+        cases = (
+            (
+                "active-operator-bin",
+                lambda root: append_text(
+                    root / ueventd,
+                    "/vendor/odm/etc/ncfg_def/Operator_Bin/test "
+                    "0660 system system\n",
+                ),
+                "still has active Operator_Bin line(s)",
+            ),
+            (
+                "modem-four-tokens",
+                lambda root: append_text(
+                    root / ueventd,
+                    "/sys/class/modem/serdes2 channel 0664 system\n",
+                ),
+                "malformed /sys/class/modem entries",
+            ),
+            (
+                "modem-six-tokens",
+                lambda root: append_text(
+                    root / ueventd,
+                    "/sys/class/modem/serdes2 channel 0664 "
+                    "system system extra\n",
+                ),
+                "malformed /sys/class/modem entries",
+            ),
+            (
+                "missing-expected-modem",
+                lambda root: remove_lines(
+                    root / ueventd, "/sys/class/modem/debug-log"
+                ),
+                "missing expected 5-token modem entries: "
+                "/sys/class/modem/debug-log",
+            ),
+            (
+                "malformed-sys",
+                lambda root: append_text(
+                    root / ueventd, "/sys/class/leds/foo 0660 system\n"
+                ),
+                "malformed /sys entries",
+            ),
+            (
+                "malformed-dev",
+                lambda root: append_text(
+                    root / ueventd, "/dev/foo 0660 system\n"
+                ),
+                "malformed /dev entries",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticRun11DrmGuardTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/DRM_UI_AUDIT.md",
+        "tools/patch_graphics_drm.py",
+        "tests/test_patch_graphics_drm.py",
+        "ci/build_orangefox.sh",
+    )
+    CHECK = "check_run11_drm_guard"
+
+    def test_drm_guard_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_drm_guard_rejects_missing_audit_and_patch_markers(self) -> None:
+        audit = "recovery/DRM_UI_AUDIT.md"
+        patch = "tools/patch_graphics_drm.py"
+        cases = (
+            (
+                "missing-audit",
+                lambda root: (root / audit).unlink(),
+                "run-11 DRM audit missing",
+            ),
+            (
+                "empty-audit",
+                lambda root: write_file(root / audit, "   \n"),
+                "is empty or unreadable",
+            ),
+            (
+                "missing-run8-marker",
+                lambda root: replace_text(
+                    root / patch,
+                    "plane_prop_takes",
+                    "removed_plane_helper",
+                ),
+                "missing run-8 marker(s): plane_prop_takes",
+            ),
+            (
+                "missing-guard-marker",
+                lambda root: replace_text(
+                    root / patch,
+                    "if (current_blank_state)",
+                    "if (false)",
+                ),
+                "missing update_plane_fb() blank-state guard",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_drm_guard_rejects_missing_tests_and_build_wiring(self) -> None:
+        tests_file = "tests/test_patch_graphics_drm.py"
+        build = "ci/build_orangefox.sh"
+        cases = (
+            (
+                "missing-test-file",
+                lambda root: (root / tests_file).unlink(),
+                "run-11 DRM guard tests missing",
+            ),
+            (
+                "test-missing-current-blank-state",
+                lambda root: replace_text(
+                    root / tests_file,
+                    "current_blank_state",
+                    "blank_flag",
+                ),
+                "lacks run-11 guard coverage marker(s): current_blank_state",
+            ),
+            (
+                "test-missing-guard-method",
+                lambda root: (
+                    replace_text(
+                        root / tests_file,
+                        "def test_update_plane_fb_blank_guard_compiles_and_"
+                        "skips_commit(",
+                        "def test_update_plane_fb_compiles_and_skips_commit(",
+                    ),
+                    replace_text(
+                        root / tests_file,
+                        "def test_removed_blank_guard_is_partial_drift(",
+                        "def test_removed_blank_state_is_partial_drift(",
+                    ),
+                ),
+                "blank-state guard test method",
+            ),
+            (
+                "test-missing-update-plane-fb",
+                lambda root: replace_text(
+                    root / tests_file,
+                    "update_plane_fb",
+                    "plane_update",
+                ),
+                "lacks run-11 guard coverage marker(s): update_plane_fb",
+            ),
+            (
+                "build-missing-marker",
+                lambda root: replace_text(
+                    root / build,
+                    "drm_blank_state_guard",
+                    "removed_guard_marker",
+                ),
+                "summary/artifact marker drm_blank_state_guard",
+            ),
+            (
+                "build-missing-guard",
+                lambda root: replace_text(
+                    root / build,
+                    "if (current_blank_state)",
+                    "if (false)",
+                ),
+                "patched graphics_drm.cpp marker 'if (current_blank_state)'",
+            ),
+            (
+                "build-script-missing",
+                lambda root: (root / build).unlink(),
+                "run-11 DRM guard CI wiring missing",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticMainTests(unittest.TestCase):
+    def test_main_rejects_missing_root_directory(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rmx3834-validate-main-") as tmp:
+            missing = Path(tmp) / "does-not-exist"
+            stream = io.StringIO()
+            with contextlib.redirect_stdout(stream):
+                rc = validator.main(["--root", str(missing)])
+        self.assertEqual(rc, 2)
+        self.assertIn("root directory not found", stream.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
