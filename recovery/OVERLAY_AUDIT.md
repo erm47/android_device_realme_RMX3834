@@ -1999,3 +1999,81 @@ registration failure remain unresolved and may still block decryption.
 The boot AIDL services are intentionally disabled pending a compatible
 libc++ solution. `tee_rpc` and `trusty-default` were audited and left
 unchanged; no policy or `/system/lib64/libc++.so` replacement was made.
+
+## 16. Run-13 KeyMint patchlevel property override
+
+Run 12 reached OrangeFox and started keymint/keystore2, but `/data`
+decryption failed during keyblob upgrade with `ErrorCode(-33)`
+(`INVALID_KEY_BLOB`). Run 13 changes only the stock `prop.default` merge in
+`tools/prepare_recovery.py`, its tests, and this audit. No overlay file,
+service rc, sepolicy, fingerprint/build-release property, or device was
+changed.
+
+### 16.1 Evidence and mechanism
+
+- Run-12 live log `/opt/rmx3834/rmx3834-artifacts/run-12/live/logcat.txt`:
+  - `:1645`: `keymaster:  patchlevel string does not match expected format.  Using patchlevel 0`
+  - `:2750-2751`: `TrustyKeymaster: Response of size 4 contained error code -33` / `trusty_keymaster_hal: Cmd 4 returned error: -33`
+  - `:2755-2756`: `keystore2: In upgrade_keyblob_if_required_with: Called closure failed.` / `Error::Km(ErrorCode(-33))`.
+- The stock keymint HAL includes `GetOsPatchlevel`/`GetVendorPatchlevel`
+  symbols and the error string `Failed to configure keymaster vendor
+  patchlevel:`. AOSP `keymaster_configuration.cpp` reads
+  `ro.build.version.security_patch` (OS patchlevel, `YYYYMM`) and
+  `ro.vendor.build.security_patch` (vendor patchlevel, `YYYYMMDD`).
+  `android_keymaster.cpp` `LoadKey -> CheckVersionInfo -> CheckPatchLevel`
+  returns `KM_ERROR_INVALID_KEY_BLOB` (-33) when the blob's stored
+  patchlevel is newer than the configured patchlevel.
+- The generated recovery `prop.default` carried stale/empty values (inspected
+  built roots: `/opt/rmx3834/rmx3834-artifacts/run-7/rootfs/prop.default:38,163`
+  and `/opt/rmx3834/rmx3834-work/inspect2/our_root/prop.default:38,159`):
+  `ro.build.version.security_patch=2022-04-05` and
+  `ro.vendor.build.security_patch=` (empty). The stock vendor ramdisk
+  `/opt/rmx3834/rmx3834-work/unpack/vendor_rd/prop.default:47,321` has
+  both as `2026-05-01`, and stock
+  `/opt/rmx3834/rmx3834-work/rootfs/vendor_a/build.prop:168` has
+  `ro.vendor.build.security_patch=2026-05-01`. They survived because
+  `prepare_recovery.py` previously only appended missing stock keys and
+  let generated values win.
+
+### 16.2 Change
+
+- `tools/prepare_recovery.py`: added an explicit
+  `STOCK_AUTHORITATIVE_PROPS` allowlist containing
+  `ro.build.version.security_patch` and
+  `ro.vendor.build.security_patch`. `_merge_prop_data()` now:
+  - replaces existing allowlisted values in place with the first non-empty
+    stock value, including stale or empty generated values;
+  - preserves line endings and a missing final newline, and skips blank
+    lines, comments, imports, duplicate stock keys and non-property lines
+    safely;
+  - keeps ordinary stock keys append-only when missing, so generated values
+    still win for every non-allowlisted key;
+  - writes only when merged bytes differ, making repeat runs
+    byte-idempotent with no rewrite or count when values already match;
+  - reports `props_overridden` (actual changed property keys) and adds an
+    explanatory note; `props_appended` retains missing-keys-appended
+    semantics, and `print_report` displays `overridden=`.
+- `tests/test_ramdisk_tools.py`: added tests for stale/empty patchlevel
+  replacement while other generated props win, missing-key append counts,
+  byte-identical repeat runs with `props_overridden == 0` and
+  `props_appended == 0`, empty/missing stock values not clobbering existing
+  generated values, non-allowlisted stock keys not overriding generated
+  values, and no-trailing-newline preservation.
+- Deliberately not changed: SELinux/sepolicy, keymint/gatekeeper service rc
+  files, fingerprints and build-release identity properties, other overlay
+  files, storage-proxy/tee properties, and device state. No adb, flash,
+  reboot or download was used. The `com.android.trusty.gatekeeper` `err=110`
+  timeout remains separate and unresolved.
+
+### 16.3 Verification
+
+- `python3 -m py_compile tools/prepare_recovery.py tests/test_ramdisk_tools.py`: passed.
+- `python3 -m unittest tests/test_ramdisk_tools.py`: `Ran 22 tests`,
+  `OK (skipped=2)` (stock-fixture skips); all added patchlevel tests passed.
+- `git diff --check`: clean.
+- Residual risk: the run-13 overlay has not been built, flashed or booted on
+  hardware. A normal-recovery hardware test must confirm both patchlevel
+  properties resolve to `2026-05-01`, the keymaster invalid-patchlevel
+  warning disappears, keymint `Cmd 4` no longer returns `-33`, and
+  `/data` keyblob upgrade/decryption proceeds. Gatekeeper `err=110` may
+  still block recovery and is not addressed here.

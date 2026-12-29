@@ -547,10 +547,10 @@ def check_gitlab_ci_config(root: Path, report: Report) -> None:
         report.ok(".gitlab-ci.yml invokes ci/build_orangefox.sh for the manual build")
     else:
         report.fail(".gitlab-ci.yml must invoke ci/build_orangefox.sh")
-    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?12["\']?\s*$', text):
-        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "12"')
+    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?13["\']?\s*$', text):
+        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "13"')
     else:
-        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "12"')
+        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "13"')
     if re.search(r"(?m)^\s*when:\s*manual\s*$", active):
         report.ok(".gitlab-ci.yml keeps the OrangeFox build job manual-only")
     else:
@@ -3303,6 +3303,248 @@ def check_run12_overlay(root: Path, report: Report) -> None:
         )
 
 
+def check_run13_prop_override(root: Path, report: Report) -> None:
+    """Validate the run-13 KeyMint patchlevel override contract and wiring."""
+    expected_props = {
+        "ro.build.version.security_patch",
+        "ro.vendor.build.security_patch",
+    }
+
+    prepare_tool = root / "tools" / "prepare_recovery.py"
+    prepare_text: Optional[str] = None
+    prepare_errors: List[str] = []
+    if not prepare_tool.is_file():
+        prepare_errors.append("missing tools/prepare_recovery.py")
+    else:
+        prepare_text = read_text_safe(prepare_tool)
+        if prepare_text is None:
+            prepare_errors.append("tools/prepare_recovery.py is unreadable or binary")
+        else:
+            try:
+                tree = ast.parse(prepare_text, filename=str(prepare_tool))
+            except SyntaxError as exc:
+                prepare_errors.append(
+                    "tools/prepare_recovery.py has a Python syntax error: %s" % exc
+                )
+            else:
+                allowlist: Optional[List[str]] = None
+                for node in tree.body:
+                    if isinstance(node, ast.Assign):
+                        targets = node.targets
+                        value = node.value
+                    elif isinstance(node, ast.AnnAssign):
+                        targets = [node.target]
+                        value = node.value
+                    else:
+                        continue
+                    if not any(
+                        isinstance(target, ast.Name)
+                        and target.id == "STOCK_AUTHORITATIVE_PROPS"
+                        for target in targets
+                    ):
+                        continue
+                    if isinstance(value, ast.Tuple):
+                        entries: List[str] = []
+                        for element in value.elts:
+                            if not (
+                                isinstance(element, ast.Constant)
+                                and isinstance(element.value, bytes)
+                            ):
+                                entries = []
+                                break
+                            try:
+                                entries.append(element.value.decode("utf-8"))
+                            except UnicodeDecodeError:
+                                entries = []
+                                break
+                        if entries or not value.elts:
+                            allowlist = entries
+                    break
+                if allowlist is None:
+                    prepare_errors.append(
+                        "lacks STOCK_AUTHORITATIVE_PROPS tuple allowlist"
+                    )
+                elif (
+                    set(allowlist) != expected_props
+                    or len(allowlist) != len(expected_props)
+                ):
+                    prepare_errors.append(
+                        "STOCK_AUTHORITATIVE_PROPS allowlist %r, expected "
+                        "exactly the two patchlevel properties" % (allowlist,)
+                    )
+                else:
+                    used_in_membership = any(
+                        isinstance(node, ast.Compare)
+                        and any(isinstance(op, ast.In) for op in node.ops)
+                        and any(
+                            isinstance(part, ast.Name)
+                            and part.id == "STOCK_AUTHORITATIVE_PROPS"
+                            for part in [node.left] + list(node.comparators)
+                        )
+                        for node in ast.walk(tree)
+                    )
+                    if not used_in_membership:
+                        prepare_errors.append(
+                            "STOCK_AUTHORITATIVE_PROPS allowlist is not used "
+                            "by merge logic"
+                        )
+                for term in (
+                    "props_overridden",
+                    "overridden=",
+                    "stock-authoritative property",
+                ):
+                    if term not in prepare_text:
+                        prepare_errors.append(
+                            "missing report contract marker %s" % term
+                        )
+    if prepare_errors:
+        report.fail(
+            "run-13 property override contract failed: %s"
+            % "; ".join(prepare_errors)
+        )
+    else:
+        report.ok(
+            "run-13 STOCK_AUTHORITATIVE_PROPS allowlist contains exactly the "
+            "two shared patchlevel properties, gates merge logic and reports "
+            "props_overridden/overridden="
+        )
+
+    test_file = root / "tests" / "test_ramdisk_tools.py"
+    test_errors: List[str] = []
+    if not test_file.is_file():
+        test_errors.append("missing tests/test_ramdisk_tools.py")
+    else:
+        test_text = read_text_safe(test_file)
+        if test_text is None:
+            test_errors.append("tests/test_ramdisk_tools.py is unreadable or binary")
+        else:
+            for key in sorted(expected_props):
+                if key not in test_text:
+                    test_errors.append("missing coverage of %s" % key)
+            if "props_overridden" not in test_text:
+                test_errors.append("missing coverage of props_overridden")
+            if not re.search(
+                r"def\s+test_[A-Za-z0-9_]*security_patch[A-Za-z0-9_]*\s*\(",
+                test_text,
+            ):
+                test_errors.append("missing patchlevel override test method")
+            try:
+                test_tree = ast.parse(test_text, filename=str(test_file))
+            except SyntaxError as exc:
+                test_errors.append(
+                    "tests/test_ramdisk_tools.py has a Python syntax error: %s"
+                    % exc
+                )
+            else:
+                covers_override = False
+                for node in ast.walk(test_tree):
+                    if not isinstance(node, ast.FunctionDef):
+                        continue
+                    if not node.name.startswith("test_"):
+                        continue
+                    segment = ast.get_source_segment(test_text, node) or ""
+                    if (
+                        all(key in segment for key in expected_props)
+                        and "props_overridden" in segment
+                        and "assert" in segment
+                    ):
+                        covers_override = True
+                        break
+                if not covers_override:
+                    test_errors.append(
+                        "no test function exercises both patchlevel properties "
+                        "and props_overridden"
+                    )
+    if test_errors:
+        report.fail(
+            "run-13 patchlevel tests incomplete: %s" % "; ".join(test_errors)
+        )
+    else:
+        report.ok(
+            "tests/test_ramdisk_tools.py covers both KeyMint patchlevel "
+            "properties and props_overridden reporting"
+        )
+
+    audit = root / "recovery" / "OVERLAY_AUDIT.md"
+    if not audit.is_file():
+        report.fail("run-13 audit missing: recovery/OVERLAY_AUDIT.md")
+    else:
+        audit_text = read_text_safe(audit)
+        if audit_text is None:
+            report.fail("recovery/OVERLAY_AUDIT.md is unreadable or binary")
+        else:
+            match = re.search(r"(?m)^##\s+16\.\s+.*$", audit_text)
+            if match is None:
+                report.fail(
+                    "run-13 audit section 16 missing from recovery/OVERLAY_AUDIT.md"
+                )
+            else:
+                rest = audit_text[match.end():]
+                next_heading = re.search(r"(?m)^##\s+", rest)
+                section_text = (
+                    rest[:next_heading.start()] if next_heading else rest
+                )
+                required_terms = (
+                    "STOCK_AUTHORITATIVE_PROPS",
+                    "ro.build.version.security_patch",
+                    "ro.vendor.build.security_patch",
+                    "props_overridden",
+                    "INVALID_KEY_BLOB",
+                    "err=110",
+                )
+                missing_terms = [
+                    term for term in required_terms if term not in section_text
+                ]
+                if not section_text.strip() or missing_terms:
+                    report.fail(
+                        "run-13 audit section 16 is incomplete; missing: %s"
+                        % (
+                            ", ".join(missing_terms)
+                            if missing_terms
+                            else "content"
+                        )
+                    )
+                else:
+                    report.ok(
+                        "run-13 audit section 16 documents the patchlevel "
+                        "allowlist, override report, -33 evidence and "
+                        "unresolved gatekeeper err=110"
+                    )
+
+    build_script = root / "ci" / "build_orangefox.sh"
+    if not build_script.is_file():
+        report.fail("run-13 build wiring missing: ci/build_orangefox.sh")
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            report.fail("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            missing_wiring: List[str] = []
+            if 'RUN_NUMBER="${RUN_NUMBER:-13}"' not in build_active:
+                missing_wiring.append("RUN_NUMBER default 13")
+            for marker in (
+                "verify_run13_stage",
+                "run13_patchlevel_prop_override",
+                "prop.default",
+            ):
+                if marker not in build_active:
+                    missing_wiring.append(marker)
+            if missing_wiring:
+                report.fail(
+                    "ci/build_orangefox.sh lacks run-13 wiring/default: %s"
+                    % ", ".join(missing_wiring)
+                )
+            else:
+                report.ok(
+                    "ci/build_orangefox.sh defaults RUN_NUMBER to 13, verifies "
+                    "prepared prop.default and records run-13 summary markers"
+                )
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 
@@ -3345,6 +3587,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run11_ueventd(root, report)
     check_run11_drm_guard(root, report)
     check_run12_overlay(root, report)
+    check_run13_prop_override(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

@@ -10,7 +10,8 @@ Covers:
     traversal / absolute path rejection, symlink write-through prevention,
     CRC format, malformed archive errors.
   * prepare_recovery: stock no-clobber, protected paths, prop merge (missing
-    keys only, generated values win), overlay priority and protections,
+    keys appended, non-allowlisted generated values win, stock-authoritative
+    KeyMint patchlevels overridden), overlay priority and protections,
     idempotency (including mtimes/modes), staging cleanup on success/error,
     shell wrapper, default LZ4 path, and full stock CPIO merge counts with
     temp data under /opt/rmx3834 (cleaned up).
@@ -954,6 +955,7 @@ class PrepareTests(TmpCase):
         self.assertNotIn("import /stock/import", prop_text)
         self.assertNotIn("ro.evil", prop_text)
         self.assertEqual(report.props_appended, 3)
+        self.assertEqual(report.props_overridden, 0)
 
         # Symlinks: AOSP/preexisting default.prop and init protected; stock bin
         # copied; overlay etc2 applied; overlay init attack skipped.
@@ -997,12 +999,207 @@ class PrepareTests(TmpCase):
         self.assertEqual(os.listdir(staging_base), [])
         self.assertEqual(report2.stock_created, 0)
         self.assertEqual(report2.props_appended, 0)
+        self.assertEqual(report2.props_overridden, 0)
         self.assertFalse(report2.props_created_from_stock)
         self.assertFalse(report2.default_prop_created_symlink)
         self.assertEqual(report2.overlay_applied, 0)
         self.assertEqual(report2.overlay_dirs_created, 0)
         self.assertGreater(report2.overlay_unchanged, 0)
         self.assertGreater(report2.stock_skipped_existing, 0)
+
+    def test_prepare_prop_security_patch_overrides_and_idempotency(self):
+        root = os.path.join(self.tmp, "root-patch-props")
+        stock_cpio = os.path.join(self.tmp, "stock-patch-props.cpio")
+        write_file(
+            stock_cpio,
+            build_cpio(
+                [
+                    cpio_entry(
+                        "prop.default",
+                        stat.S_IFREG | 0o644,
+                        b"# stock comment\n"
+                        b"\n"
+                        b"import /stock/import\n"
+                        b"ro.build.version.security_patch=2026-05-01\n"
+                        b"ro.vendor.build.security_patch=2026-05-01\n"
+                        b"ro.build.version.security_patch=2099-01-01\n"
+                        b"ro.generated.keep=stock-value\n"
+                        b"ro.stock.new=1\n"
+                        b"ro.stock.dup=first\n"
+                        b"ro.stock.dup=second\n",
+                        mtime=700,
+                    ),
+                ]
+            ),
+        )
+        write_file(
+            os.path.join(root, "prop.default"),
+            b"# generated comment\n"
+            b"ro.build.version.security_patch=2022-04-05\n"
+            b"ro.vendor.build.security_patch=\n"
+            b"ro.generated.keep=generated-value\n"
+            b"ro.generated.extra=1\n",
+            0o644,
+        )
+        overlay = os.path.join(self.tmp, "patch-props-overlay")
+        os.mkdir(overlay)
+        staging_base = os.path.join(self.tmp, "patch-props-staging")
+        os.mkdir(staging_base)
+
+        report = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        with open(os.path.join(root, "prop.default"), "rb") as f:
+            first = f.read()
+        text = first.decode("utf-8")
+        # Non-empty stock patchlevels override stale and empty generated values.
+        self.assertIn("ro.build.version.security_patch=2026-05-01\n", text)
+        self.assertIn("ro.vendor.build.security_patch=2026-05-01\n", text)
+        self.assertNotIn("ro.build.version.security_patch=2022-04-05", text)
+        self.assertNotIn("ro.vendor.build.security_patch=\n", text)
+        self.assertNotIn("2099-01-01", text)
+        # Non-allowlisted stock values still never override generated values.
+        self.assertIn("ro.generated.keep=generated-value\n", text)
+        self.assertNotIn("ro.generated.keep=stock-value", text)
+        self.assertIn("ro.generated.extra=1\n", text)
+        self.assertIn("# generated comment\n", text)
+        # Missing stock keys keep the original append behavior/count.
+        self.assertIn("ro.stock.new=1\n", text)
+        self.assertEqual(text.count("ro.stock.dup="), 1)
+        self.assertIn("ro.stock.dup=first\n", text)
+        self.assertNotIn("ro.stock.dup=second", text)
+        self.assertNotIn("import /stock/import", text)
+        self.assertEqual(report.props_appended, 2)
+        self.assertEqual(report.props_overridden, 2)
+        self.assertTrue(
+            any("overrode 2" in note for note in report.notes), report.notes
+        )
+
+        first_manifest = tree_manifest(root)
+        report2 = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        with open(os.path.join(root, "prop.default"), "rb") as f:
+            second = f.read()
+        self.assertEqual(second, first)
+        self.assertEqual(tree_manifest(root), first_manifest)
+        self.assertEqual(report2.props_appended, 0)
+        self.assertEqual(report2.props_overridden, 0)
+        self.assertFalse(
+            any("overrode" in note for note in report2.notes), report2.notes
+        )
+
+    def test_prepare_prop_empty_or_missing_stock_override_does_not_clobber(self):
+        generated = (
+            b"ro.build.version.security_patch=2026-05-01\n"
+            b"ro.vendor.build.security_patch=2026-05-01\n"
+        )
+        cases = {
+            "empty": (
+                b"ro.build.version.security_patch=\n"
+                b"ro.vendor.build.security_patch=   \n"
+            ),
+            "missing": b"ro.other.stock=1\n",
+        }
+        for label, stock_props in cases.items():
+            with self.subTest(case=label):
+                root = os.path.join(self.tmp, "root-noclobber-" + label)
+                stock_cpio = os.path.join(
+                    self.tmp, "stock-noclobber-" + label + ".cpio"
+                )
+                write_file(
+                    stock_cpio,
+                    build_cpio(
+                        [
+                            cpio_entry(
+                                "prop.default",
+                                stat.S_IFREG | 0o644,
+                                stock_props,
+                            )
+                        ]
+                    ),
+                )
+                write_file(
+                    os.path.join(root, "prop.default"), generated, 0o644
+                )
+                overlay = os.path.join(self.tmp, "overlay-noclobber-" + label)
+                os.mkdir(overlay)
+                staging_base = os.path.join(
+                    self.tmp, "staging-noclobber-" + label
+                )
+                os.mkdir(staging_base)
+                report = prepare_recovery.prepare(
+                    root,
+                    cpio_path=stock_cpio,
+                    overlay_path=overlay,
+                    staging_base=staging_base,
+                )
+                with open(os.path.join(root, "prop.default"), "rb") as f:
+                    data = f.read()
+                self.assertIn(generated, data)
+                self.assertEqual(report.props_overridden, 0)
+                self.assertEqual(
+                    report.props_appended, 0 if label == "empty" else 1
+                )
+
+    def test_prepare_prop_override_preserves_no_trailing_newline(self):
+        root = os.path.join(self.tmp, "root-prop-no-newline")
+        stock_cpio = os.path.join(self.tmp, "stock-prop-no-newline.cpio")
+        write_file(
+            stock_cpio,
+            build_cpio(
+                [
+                    cpio_entry(
+                        "prop.default",
+                        stat.S_IFREG | 0o644,
+                        b"ro.build.version.security_patch=2026-05-01\n"
+                        b"ro.vendor.build.security_patch=2026-05-01\n",
+                    )
+                ]
+            ),
+        )
+        write_file(
+            os.path.join(root, "prop.default"),
+            b"ro.build.version.security_patch=2022-04-05\n"
+            b"ro.vendor.build.security_patch=",
+            0o644,
+        )
+        overlay = os.path.join(self.tmp, "overlay-prop-no-newline")
+        os.mkdir(overlay)
+        staging_base = os.path.join(self.tmp, "staging-prop-no-newline")
+        os.mkdir(staging_base)
+        report = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        expected = (
+            b"ro.build.version.security_patch=2026-05-01\n"
+            b"ro.vendor.build.security_patch=2026-05-01"
+        )
+        with open(os.path.join(root, "prop.default"), "rb") as f:
+            data = f.read()
+        self.assertEqual(data, expected)
+        self.assertEqual(report.props_overridden, 2)
+        self.assertEqual(report.props_appended, 0)
+
+        report2 = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        with open(os.path.join(root, "prop.default"), "rb") as f:
+            self.assertEqual(f.read(), expected)
+        self.assertEqual(report2.props_overridden, 0)
+        self.assertEqual(report2.props_appended, 0)
 
     def test_prepare_prop_default_absent_copies_stock_and_creates_symlink(self):
         root = os.path.join(self.tmp, "root")
@@ -1049,6 +1246,7 @@ class PrepareTests(TmpCase):
         self.assertFalse(report2.props_created_from_stock)
         self.assertFalse(report2.default_prop_created_symlink)
         self.assertEqual(report2.props_appended, 0)
+        self.assertEqual(report2.props_overridden, 0)
         self.assertTrue(report2.props_target_existed)
 
     def test_prepare_cleanup_on_error_and_symlink_safety(self):
@@ -1339,6 +1537,7 @@ class PrepareTests(TmpCase):
         self.assertEqual(os.listdir(staging_base), [])
         self.assertEqual(report2.stock_created, 0)
         self.assertEqual(report2.props_appended, 0)
+        self.assertEqual(report2.props_overridden, 0)
         self.assertFalse(report2.props_created_from_stock)
         self.assertFalse(report2.default_prop_created_symlink)
         self.assertGreater(report2.stock_skipped_existing, 0)

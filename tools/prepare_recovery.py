@@ -15,11 +15,20 @@ Design / merge order
    untouched; missing ones are created with the stock safe mode/mtime.
    Target parent components are opened with O_NOFOLLOW; a symlink in a target
    parent path is never traversed and fails the run.
-3. Stock properties are merged into the generated ``prop.default``: only
-   stock ``key=value`` lines whose key is not already present are appended,
-   so generated values always win.  This is idempotent (a second run appends
-   nothing).  If the generated ``prop.default`` is absent, the stock file is
-   copied and noted.  ``default.prop`` is preserved if present; if absent a
+3. Stock properties are merged into the generated ``prop.default``:
+   ordinary stock ``key=value`` lines whose key is not already present are
+   appended, so generated values win.  Exception: a small explicit
+   stock-authoritative allowlist (the KeyMint security patchlevels
+   ``ro.build.version.security_patch`` and
+   ``ro.vendor.build.security_patch``) overrides existing generated values
+   when the stock value is non-empty, including when the generated value is
+   empty.  KeyMint stores the OS/vendor patchlevels in key blobs and
+   rejects a blob whose stored patchlevel is newer than the configured value
+   (``KM_ERROR_INVALID_KEY_BLOB`` / -33), so recovery must inherit the stock
+   patchlevels instead of stale/empty generated defaults.  Both override
+   and append are idempotent (a second run changes/appends nothing).  If the
+   generated ``prop.default`` is absent, the stock file is copied and noted.
+   ``default.prop`` is preserved if present; if absent a
    ``default.prop -> prop.default`` symlink is created.
 4. Apply the curated device overlay (default: ``recovery/root``) on top.
    Overlay files/symlinks intentionally replace same-path stock/AOSP files,
@@ -117,6 +126,7 @@ class PrepareReport:
     stock_skipped_special: int = 0
     props_target_existed: bool = False
     props_appended: int = 0
+    props_overridden: int = 0
     props_created_from_stock: bool = False
     default_prop_created_symlink: bool = False
     overlay_path: str = ""
@@ -386,53 +396,121 @@ def _regular_files_equal(parent_fd: int, leaf: str, src_path: str) -> bool:
 # ---------------------------------------------------------------------------
 # Stock property merge
 
+# Stock values for these properties are authoritative for KeyMint key blobs.
+# A blob records the OS/vendor patchlevel it was created with; KeyMint rejects
+# it with KM_ERROR_INVALID_KEY_BLOB (-33) when the configured patchlevel is
+# lower.  The generated recovery prop.default can carry stale/empty values
+# (e.g. 2022-04-05 or empty), while the stock ramdisk carries the current
+# patchlevel (2026-05-01), so non-empty stock values override generated ones.
+STOCK_AUTHORITATIVE_PROPS = (
+    b"ro.build.version.security_patch",
+    b"ro.vendor.build.security_patch",
+)
 
-def _append_missing_props(parent_fd: int, existing: bytes, stock_data: bytes) -> List[str]:
-    existing_keys = set()
-    for line in existing.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith(b"#"):
-            continue
-        if b"=" in stripped:
-            key = stripped.split(b"=", 1)[0].strip()
-            if key:
-                existing_keys.add(key)
-    missing_lines: List[bytes] = []
-    missing_keys: List[str] = []
+
+def _parse_prop_line(line: bytes) -> Optional[Tuple[bytes, bytes]]:
+    """Return (key, value) for a property line body, else None."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith(b"#"):
+        return None
+    if stripped.startswith(b"import ") or b"=" not in stripped:
+        return None
+    key, value = stripped.split(b"=", 1)
+    key = key.strip()
+    if not key:
+        return None
+    return key, value.strip()
+
+
+def _parse_stock_props(
+    stock_data: bytes,
+) -> Tuple[List[Tuple[bytes, bytes]], Dict[bytes, bytes]]:
+    """Parse stock prop.default safely.
+
+    Returns:
+      * first-occurrence (key, raw_line) pairs in stock order for the
+        existing missing-key append behavior (duplicates are ignored), and
+      * first non-empty stock value for each stock-authoritative key.
+    Blank lines, comments, imports and non-property lines are ignored.
+    """
+    append_lines: List[Tuple[bytes, bytes]] = []
+    authoritative: Dict[bytes, bytes] = {}
     seen_stock = set()
     for raw_line in stock_data.splitlines():
         line = raw_line.rstrip(b"\r")
-        stripped = line.strip()
-        if not stripped or stripped.startswith(b"#"):
+        parsed = _parse_prop_line(line)
+        if parsed is None:
             continue
-        if stripped.startswith(b"import ") or b"=" not in stripped:
-            continue
-        key = stripped.split(b"=", 1)[0].strip()
-        if not key or key in existing_keys or key in seen_stock:
+        key, value = parsed
+        if key in STOCK_AUTHORITATIVE_PROPS and value and key not in authoritative:
+            authoritative[key] = value
+        if key in seen_stock:
             continue
         seen_stock.add(key)
+        append_lines.append((key, line))
+    return append_lines, authoritative
+
+
+def _merge_prop_data(
+    existing: bytes, stock_data: bytes
+) -> Tuple[bytes, List[str], List[str]]:
+    """Merge stock properties into existing prop.default bytes.
+
+    Ordinary stock keys only append when missing.  Stock-authoritative keys
+    with a non-empty stock value replace existing values (including empty
+    generated values) in place, preserving line endings and a missing final
+    newline.  Returns (merged_bytes, appended_keys, overridden_keys);
+    merged_bytes is byte-identical to existing when nothing changes.
+    """
+    stock_lines, authoritative = _parse_stock_props(stock_data)
+    existing_keys = set()
+    for raw_line in existing.splitlines():
+        parsed = _parse_prop_line(raw_line)
+        if parsed is not None:
+            existing_keys.add(parsed[0])
+
+    merged = existing
+    overridden_bytes: List[bytes] = []
+    if authoritative:
+        out_lines: List[bytes] = []
+        changed_keys = set()
+        for raw_line in existing.splitlines(keepends=True):
+            body = raw_line
+            ending = b""
+            if body.endswith(b"\r\n"):
+                body, ending = body[:-2], b"\r\n"
+            elif body.endswith(b"\n") or body.endswith(b"\r"):
+                body, ending = body[:-1], body[-1:]
+            parsed = _parse_prop_line(body)
+            if parsed is not None:
+                key, value = parsed
+                new_value = authoritative.get(key)
+                if new_value is not None and value != new_value:
+                    out_lines.append(key + b"=" + new_value + ending)
+                    if key not in changed_keys:
+                        changed_keys.add(key)
+                        overridden_bytes.append(key)
+                    continue
+            out_lines.append(raw_line)
+        merged = b"".join(out_lines)
+
+    missing_lines: List[bytes] = []
+    missing_keys: List[str] = []
+    for key, line in stock_lines:
+        if key in existing_keys:
+            continue
         missing_lines.append(line)
         missing_keys.append(key.decode("utf-8", "replace"))
-    if not missing_lines:
-        return []
-    append = bytearray()
-    if existing and not existing.endswith(b"\n"):
-        append += b"\n"
-    append += b"# Stock properties merged by prepare_recovery.py (missing keys only)\n"
-    append += b"\n".join(missing_lines) + b"\n"
-    merged = existing + bytes(append)
-    fd = os.open(
-        "prop.default",
-        os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW,
-        dir_fd=parent_fd,
-    )
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise PrepareError("target prop.default is not a regular file")
-        cpio.write_all_fd(fd, merged)
-    finally:
-        os.close(fd)
-    return missing_keys
+    if missing_lines:
+        append = bytearray()
+        if merged and not merged.endswith(b"\n"):
+            append += b"\n"
+        append += b"# Stock properties merged by prepare_recovery.py (missing keys only)\n"
+        append += b"\n".join(missing_lines) + b"\n"
+        merged += bytes(append)
+
+    overridden = [key.decode("utf-8", "replace") for key in overridden_bytes]
+    return merged, missing_keys, overridden
 
 
 def _merge_props(
@@ -468,12 +546,35 @@ def _merge_props(
                     existing = cpio.read_fd_all(read_fd)
                 finally:
                     os.close(read_fd)
-                appended = _append_missing_props(pfd, existing, stock_data)
+                merged, appended, overridden = _merge_prop_data(
+                    existing, stock_data
+                )
                 report.props_appended = len(appended)
+                report.props_overridden = len(overridden)
+                if merged != existing:
+                    fd = os.open(
+                        "prop.default",
+                        os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW,
+                        dir_fd=pfd,
+                    )
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise PrepareError(
+                                "target prop.default is not a regular file"
+                            )
+                        cpio.write_all_fd(fd, merged)
+                    finally:
+                        os.close(fd)
                 if appended:
                     report.notes.append(
                         "merged %d missing stock property key(s) into prop.default"
                         % len(appended)
+                    )
+                if overridden:
+                    report.notes.append(
+                        "overrode %d stock-authoritative property value(s) in "
+                        "prop.default: %s"
+                        % (len(overridden), ", ".join(overridden))
                     )
         else:
             report.notes.append(
@@ -966,11 +1067,12 @@ def print_report(report: PrepareReport) -> None:
         )
     )
     print(
-        "  props: target_existed=%s appended=%d created_from_stock=%s "
-        "default_prop_symlink_created=%s"
+        "  props: target_existed=%s appended=%d overridden=%d "
+        "created_from_stock=%s default_prop_symlink_created=%s"
         % (
             report.props_target_existed,
             report.props_appended,
+            report.props_overridden,
             report.props_created_from_stock,
             report.default_prop_created_symlink,
         )

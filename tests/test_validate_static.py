@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Tests for ci/validate_static.py (stdlib unittest only).
 
-Covers the run-11 and run-12 fail-closed checks: VINTF manifests and
-conflicts, SELinux/init labels/restorecon/ordering/rc overrides/policy
+Covers the run-11, run-12 and run-13 fail-closed checks: VINTF manifests
+and conflicts, SELinux/init labels/restorecon/ordering/rc overrides/policy
 overlays, ueventd syntax, DRM audit/guard coverage/build wiring, run-12
-linker config/service env/SELinux/boot AIDL/audit/replacement guards, and
+linker config/service env/SELinux/boot AIDL/audit/replacement guards,
+run-13 KeyMint patchlevel allowlist/contract/test/audit/build guards, and
 the CLI root error path.  Every test copies the relevant repository files
 into a temporary fixture and mutates only that copy.
 """
@@ -965,23 +966,212 @@ class ValidateStaticRun12OverlayTests(Run11ValidatorTestCase):
         self.assertMutationFails(cases, "")
 
 
-class ValidateStaticRun12GitlabCiTests(Run11ValidatorTestCase):
+class ValidateStaticRun13PropOverrideTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "tools/prepare_recovery.py",
+        "tests/test_ramdisk_tools.py",
+        "recovery/OVERLAY_AUDIT.md",
+        "ci/build_orangefox.sh",
+    )
+    CHECK = "check_run13_prop_override"
+
+    def test_run13_prop_override_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_run13_rejects_allowlist_and_contract_errors(self) -> None:
+        prepare = "tools/prepare_recovery.py"
+        cases = (
+            (
+                "missing-allowlist-assignment",
+                lambda root: replace_text(
+                    root / prepare,
+                    "STOCK_AUTHORITATIVE_PROPS = (",
+                    "STOCK_ALLOWLIST_REMOVED = (",
+                ),
+                "lacks STOCK_AUTHORITATIVE_PROPS tuple allowlist",
+            ),
+            (
+                "wrong-allowlist-property",
+                lambda root: replace_text(
+                    root / prepare,
+                    '    b"ro.vendor.build.security_patch",\n)',
+                    '    b"ro.build.fingerprint",\n)',
+                ),
+                "STOCK_AUTHORITATIVE_PROPS allowlist",
+            ),
+            (
+                "expanded-allowlist",
+                lambda root: replace_text(
+                    root / prepare,
+                    '    b"ro.vendor.build.security_patch",\n)',
+                    '    b"ro.vendor.build.security_patch",\n'
+                    '    b"ro.build.fingerprint",\n)',
+                ),
+                "expected exactly the two patchlevel properties",
+            ),
+            (
+                "allowlist-not-used",
+                lambda root: replace_text(
+                    root / prepare,
+                    "if key in STOCK_AUTHORITATIVE_PROPS and value and key not in authoritative:",
+                    "if False and value and key not in authoritative:",
+                ),
+                "is not used by merge logic",
+            ),
+            (
+                "missing-props-overridden-marker",
+                lambda root: replace_text(
+                    root / prepare,
+                    "props_overridden",
+                    "props_changed",
+                ),
+                "missing report contract marker props_overridden",
+            ),
+            (
+                "missing-overridden-output",
+                lambda root: replace_text(
+                    root / prepare,
+                    "overridden=%d",
+                    "changed=%d",
+                ),
+                "missing report contract marker overridden=",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run13_rejects_incomplete_patchlevel_tests(self) -> None:
+        tests_file = "tests/test_ramdisk_tools.py"
+        cases = (
+            (
+                "missing-test-file",
+                lambda root: (root / tests_file).unlink(),
+                "run-13 patchlevel tests incomplete: missing "
+                "tests/test_ramdisk_tools.py",
+            ),
+            (
+                "missing-vendor-key-coverage",
+                lambda root: replace_text(
+                    root / tests_file,
+                    "ro.vendor.build.security_patch",
+                    "ro.vendor.build.other",
+                ),
+                "missing coverage of ro.vendor.build.security_patch",
+            ),
+            (
+                "missing-override-report-coverage",
+                lambda root: replace_text(
+                    root / tests_file,
+                    "props_overridden",
+                    "props_changed",
+                ),
+                "missing coverage of props_overridden",
+            ),
+            (
+                "missing-patchlevel-test-method",
+                lambda root: replace_text(
+                    root / tests_file,
+                    "def test_prepare_prop_security_patch_overrides_and_idempotency(",
+                    "def test_prepare_prop_overrides_and_idempotency(",
+                ),
+                "missing patchlevel override test method",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run13_rejects_missing_or_incomplete_audit_section_16(self) -> None:
+        audit = "recovery/OVERLAY_AUDIT.md"
+        cases = (
+            (
+                "missing-audit",
+                lambda root: (root / audit).unlink(),
+                "run-13 audit missing",
+            ),
+            (
+                "missing-section-16",
+                lambda root: replace_text(
+                    root / audit,
+                    "## 16. Run-13",
+                    "## 17. Run-13",
+                ),
+                "run-13 audit section 16 missing",
+            ),
+            (
+                "section-16-without-gatekeeper-limit",
+                lambda root: replace_text(
+                    root / audit,
+                    "err=110",
+                    "err=999",
+                ),
+                "run-13 audit section 16 is incomplete",
+            ),
+            (
+                "section-16-without-invalid-key-blob",
+                lambda root: replace_text(
+                    root / audit,
+                    "INVALID_KEY_BLOB",
+                    "OTHER_ERROR",
+                ),
+                "run-13 audit section 16 is incomplete",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run13_rejects_missing_build_wiring_or_default(self) -> None:
+        build = "ci/build_orangefox.sh"
+        cases = (
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "run-13 build wiring missing",
+            ),
+            (
+                "missing-summary-marker",
+                lambda root: replace_text(
+                    root / build,
+                    "run13_patchlevel_prop_override",
+                    "run13_marker_removed",
+                ),
+                "run13_patchlevel_prop_override",
+            ),
+            (
+                "missing-prepared-root-check",
+                lambda root: replace_text(
+                    root / build,
+                    "verify_run13_stage",
+                    "verify_other_stage",
+                ),
+                "verify_run13_stage",
+            ),
+            (
+                "run-number-default-12",
+                lambda root: replace_text(
+                    root / build,
+                    'RUN_NUMBER="${RUN_NUMBER:-13}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-12}"',
+                ),
+                "RUN_NUMBER default 13",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticRun13GitlabCiTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (".gitlab-ci.yml",)
     CHECK = "check_gitlab_ci_config"
 
-    def test_gitlab_ci_run_number_12_passes(self) -> None:
+    def test_gitlab_ci_run_number_13_passes(self) -> None:
         self.assertCheckPasses(self.root)
 
-    def test_gitlab_ci_rejects_run_number_11(self) -> None:
+    def test_gitlab_ci_rejects_run_number_12(self) -> None:
         self.assertCheckFails(
             self.mutated_root(
                 lambda root: replace_text(
                     root / ".gitlab-ci.yml",
+                    'RUN_NUMBER: "13"',
                     'RUN_NUMBER: "12"',
-                    'RUN_NUMBER: "11"',
                 )
             ),
-            'must define RUN_NUMBER default "12"',
+            'must define RUN_NUMBER default "13"',
         )
 
 
