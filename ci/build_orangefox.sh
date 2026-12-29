@@ -478,6 +478,12 @@ prepare_workspace_stubs() {
 }
 
 run_build_stage() (
+  # AOSP/OrangeFox envsetup and build scripts reference unset variables (for
+  # example TOP before envsetup.sh initializes it). The old GitHub Actions
+  # build step deliberately used `set -eo pipefail` without nounset for this
+  # stage, so disable nounset in this build-stage subshell only; -e and
+  # pipefail remain active.
+  set +u
   mkdir -p "$ARTIFACTS_DIR"
   cd "$WORK_ROOT/workspace"
   {
