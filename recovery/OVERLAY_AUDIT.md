@@ -2608,12 +2608,17 @@ the OrangeFox UI loaded; FBE keys, fastbootd USB binding and a few fixed
   `"17"`. `ci/validate_static.py` adds fail-closed run-17 checks for all
   three fixes, their tests, audit section 20, build wiring and GitHub
   workflow; `tests/test_validate_static.py` adds run-17 mutation coverage.
-- **Hardware not yet tested:** run 17 has not been built or flashed at the
-  time of writing. Hardware testing must capture init keyring logs and FBE
-  mount/decrypt results, a fastbootd-mode USB/configfs trace and `fastboot
-  devices` detection, and visual checks of the four patched OrangeFox pages.
-  Gatekeeper `err=110` / missing userspace TAM loader remains unchanged and
-  unresolved unless credential unlock still fails after the DE keyring fix.
+- **Build verified; hardware not yet tested:** run 17 was committed/pushed as
+  `d8a6ae6` and built by GitHub Actions run `52727507808` (artifact
+  `OrangeFox-RMX3834-fox_12.1-run-17-1`, id `18235440614`, 154,183,162 bytes,
+  SHA-256
+  `f0d23e4c772d5fdb98ea366018f35b607a87bc4d3f843023545ea840503f95a9`);
+  see section 20.6. Hardware testing must still capture init keyring logs
+  and FBE mount/decrypt results, a fastbootd-mode USB/configfs trace and
+  `fastboot devices` detection, and visual checks of the four patched
+  OrangeFox pages. Gatekeeper `err=110` / missing userspace TAM loader remains
+  unchanged and unresolved unless credential unlock still fails after the DE
+  keyring fix.
 
 ### 20.5 File inventory
 
@@ -2625,3 +2630,46 @@ the OrangeFox UI loaded; FBE keys, fastbootd USB binding and a few fixed
 | `tools/patch_fox_theme.py` | new deterministic 720x1600 theme patcher | 31,968 B | `0755` | `2f6684441052ffa77aa10a14bcd54ac5ee6edfc890bdd717a30fc0a3a041671f` |
 | `tests/test_fastboot_bind_helper.py` | new helper host tests | 17,059 B | `0644` | `7fceac079a541be741a280a0e4bb0dc8bf57a28d2f2132831dfb2484eabe8556` |
 | `tests/test_patch_fox_theme.py` | new theme patcher tests | 33,806 B | `0644` | `c11c8cf71d980e2cb0c1d4edff7bfa349f14ba3394335f1b6314c9e0c3aa1e86` |
+
+
+### 20.6 Run-17 build and artifact verification
+
+- Commit `d8a6ae6` ("Run #17: FBE keyring, fastboot UDC retry and 720x1600 UI
+  patch") was pushed to GitHub `orangefox`; `Validate Device Tree` run
+  `52727441514` passed on `d8a6ae6` and manual
+  `Build OrangeFox Recovery (RMX3834)` run `52727507808` succeeded on
+  `ubuntu-latest`.
+- Artifact `OrangeFox-RMX3834-fox_12.1-run-17-1` (id `18235440614`,
+  154,183,162 bytes, API digest SHA-256
+  `f0d23e4c772d5fdb98ea366018f35b607a87bc4d3f843023545ea840503f95a9`)
+  was downloaded and verified under
+  `/opt/rmx3834/rmx3834-artifacts/run-17/`. `SHA256SUMS.txt` verified
+  `vendor_boot.img` and `OrangeFox-R12.0-Unofficial-RMX3834.img`
+  (`2f57e78f09c78ac6e85b47fca6fccc4ed46555a7b9536179be89cfa9e6ccf74e`) and
+  the inner ZIP
+  (`7be6ee9fc7b05355504d2681eb13318760c1bb54d9e33aaa8f468ae889075aee`).
+- The workflow wrote `RUN14_RUN15_RUN16_RUN17_PAYLOAD_VERIFIED.txt` with
+  `run-17-1 recovery payload verified` including `install_keyring`, the
+  executable fastboot UDC retry helper/service and the patched 720x1600
+  `twres` theme payload. `FOX_THEME_PATCHED.txt` records the six patched
+  files with before/after SHA-256 and all patched markers present / old
+  markers absent, followed by a second idempotent run ending
+  `CHECK PASS` and `fox_12.1 720x1600 theme patch applied and verified`.
+- Independent inner-ZIP verification extracted `recovery.img` (SHA-256
+  matches the artifact images) and
+  `vendor_ramdisk_recovery.cpio` (sha256
+  `b5ee78bd967de5f394401c21dce865401592c2e81756b23a8cb82ead09ba9b5e`);
+  LZ4-legacy decoding produced 95,242,240 bytes (sha256
+  `020ff12ef3ec6ec2a65cc8e8a700c636b015c6d9a6b8d23d3d22c90944c4bf3d`)
+  and safe CPIO extraction produced 992 files. In the extracted ramdisk,
+  `init.recovery.common.rc`, `init.recovery.usb.rc` and the 0755
+  `system/bin/rmx3834-usb-fastboot-bind.sh` are byte-identical to the repo
+  sources (SHA-256 `4652c451...`, `99fc23c6...`, `6cec6749...`);
+  `install_keyring` is the single bare line at line 32, first command under
+  `on init`; the `rmx3834-usb-fastboot-bind` service and four-property
+  trigger are present; and `twres/resources/vars.xml`,
+  `twres/pages/{settings,customization,install}.xml` and `twres/splash.xml`
+  are well-formed XML with all expected markers present (old `h="1920"` and
+  `resizing` absent).
+- Hardware test on RMX3834 remains pending; do not treat the three fixes as
+  hardware-confirmed until logs and visual checks pass.

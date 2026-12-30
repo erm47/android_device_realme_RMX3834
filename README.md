@@ -11,8 +11,9 @@ T612).
   `bda1959`; the historical GitHub Actions build ran on commit `d8112cf`);
   the `wip` snapshot remains.
 - Build/validation status: **Run-16 is built and hardware-tested on RMX3834
-  normal recovery; run-17 is prepared locally and statically validated, but
-  has not been built or tested on RMX3834 hardware yet.** Run-16 confirmed
+  normal recovery; run-17 is built and its artifact/inner ZIP payload is
+  verified (commit `d8a6ae6`, GitHub Actions run `52727507808`), but it has
+  not been tested on RMX3834 hardware yet.** Run-16 confirmed
   the stock SPRD boot HAL wrapper registers both `IBootControl` interfaces,
   `/metadata` and metadata-encrypted `/data` (`/dev/block/dm-14`) mount,
   `/metadata`/`/odm` mount and the full OrangeFox UI loads with the KeyMint
@@ -106,7 +107,9 @@ T612).
   loads, leaving FBE user-storage decryption, fastbootd detection and minor
   720x1600 UI layouts. Run-17 adds the FBE `install_keyring` fix, the
   fastboot-only bounded UDC bind retry helper and the 720x1600 OrangeFox
-  theme patch. See
+  theme patch; it is built via GitHub Actions run `52727507808` (commit
+  `d8a6ae6`) with the artifact and inner ZIP payload verified, and awaits
+  RMX3834 hardware testing. See
   [Run-17 FBE keyring, fastboot UDC retry and 720x1600 UI patch](#run-17-fbe-keyring-fastboot-udc-retry-and-720x1600-ui-patch),
   [Run-16 stock SPRD HIDL boot wrapper](#run-16-stock-sprd-hidl-boot-wrapper),
   [Run-15 boot HAL compatibility libraries](#run-15-boot-hal-compatibility-libraries),
@@ -133,7 +136,9 @@ T612).
   hwservice label was missing); run-16 was built and hardware-tested (boot
   HAL registered, metadata-encrypted `/data` mounted, full OrangeFox UI
   loaded and patchlevel props active; FBE user storage, fastbootd and minor
-  UI layouts remained), and run-17 awaits **build and hardware testing**. The gatekeeper Trusty `err=110` remains a separate unresolved
+  UI layouts remained); run-17 is built with artifact/inner ZIP payload
+  verified (commit `d8a6ae6`, GitHub Actions run `52727507808`) and awaits
+  **hardware testing**. The gatekeeper Trusty `err=110` remains a separate unresolved
   limitation: `/odm` mounts at 19.032 (dm-4, before the first TA request at
   23.740), and the error comes from the missing userspace TAM loader (stock
   `vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads dynamic TA
@@ -1045,7 +1050,8 @@ and hardware-tested (KeyMint `-33` resolved, exposing the boot HAL
 descriptor and the hwservice label was missing); run-16 was built,
 hardware-tested and fixed the boot HAL, metadata `/data` mount and UI load;
 run-17 targets FBE user storage (`install_keyring`), fastbootd detection
-(bounded UDC bind retry helper) and minor 720x1600 UI layouts.
+(bounded UDC bind retry helper) and minor 720x1600 UI layouts, and is built
+with artifact/inner ZIP payload verified pending hardware testing.
 
 ### Run-11 build and hardware results
 
@@ -1146,8 +1152,9 @@ run-17 targets FBE user storage (`install_keyring`), fastbootd detection
   `/dev/block/dm-14`, `/metadata`/`/odm` mount, the full OrangeFox UI loads
   and the patchlevel props are active, but FBE user storage is not decrypted,
   fastbootd is not detected on the PC and minor 720x1600 UI layouts clip),
-  and run-17 targets those three remaining issues pending build/hardware
-  testing.
+  and run-17 targets those three remaining issues; run-17 is built (commit
+  `d8a6ae6`, GitHub Actions run `52727507808`) with artifact/inner ZIP
+  payload verified, pending hardware testing.
 - **Fastboot path:** still requires hardware confirmation on a run-11
   through run-17 build; fastboot-path DRM/touch/torch/vibrator retests
   remain deferred. The existing fastboot-path log (built Mon Dec 28 10:09:15
@@ -1182,9 +1189,10 @@ run-17 targets FBE user storage (`install_keyring`), fastbootd detection
   the compat libs load but the AOSP wrapper rejects the stock SPRD descriptor
   and `/data` stays unmounted, so run-16 used the stock SPRD wrapper and
   minimal hwservice label; run-16 hardware confirmed the boot HAL,
-  metadata-encrypted `/data` mount and UI load, while run-17 targets the
+  metadata-encrypted `/data` mount and UI load; run-17 targets the
   remaining FBE user-storage `install_keyring`, fastbootd UDC retry and
-  720x1600 theme layout issues) and gatekeeper `err=110` remains
+  720x1600 theme layout issues and is built with artifact/inner ZIP payload
+  verified, pending hardware testing) and gatekeeper `err=110` remains
   unresolved (separate missing TAM loader:
   `/odm` mounts at 19.032 and `gatekeeper.elf` is present, but stock
   `vendor.tsupplicant`/`com.android.trusty.tamanager` is absent; the HAL still
@@ -1597,8 +1605,9 @@ user storage, fastbootd detection and minor 720x1600 UI layouts remained.
 Run-17 addresses the three remaining run-16 hardware issues recorded in
 `recovery/OVERLAY_AUDIT.md` section 20: FBE user-storage decryption,
 fastbootd detection on the PC and over-1600 OrangeFox theme layouts on the
-720x1600 panel. Run-17 is prepared locally and statically validated; it has
-**not** been built or hardware-tested.
+720x1600 panel. Run-17 is built (commit `d8a6ae6`, GitHub Actions run
+`52727507808`) and its artifact and inner ZIP payload are verified; it has
+**not** been hardware-tested yet.
 
 - **Run-16 hardware baseline:** the stock SPRD HIDL wrapper registered
   `vendor.sprd.hardware.boot@1.2::IBootControl/default` and
@@ -1700,6 +1709,27 @@ fastbootd detection on the PC and over-1600 OrangeFox theme layouts on the
   `run17_verify` in `BUILD_SUMMARY.txt`. `.gitlab-ci.yml` and the retained
   GitHub workflow default `RUN_NUMBER` to `"17"`, and the workflow mirrors
   the theme patch step and run-17 payload verification.
+- **Build and artifact verification:** run-17 was committed and pushed to
+  GitHub `orangefox` as `d8a6ae6`; GitHub Actions `Validate Device Tree` run
+  `52727441514` passed and manual `Build OrangeFox Recovery (RMX3834)` run
+  `52727507808` succeeded on `ubuntu-latest` (artifact
+  `OrangeFox-RMX3834-fox_12.1-run-17-1`, id `18235440614`, 154,183,162 bytes,
+  SHA-256
+  `f0d23e4c772d5fdb98ea366018f35b607a87bc4d3f843023545ea840503f95a9`,
+  stored under `/opt/rmx3834/rmx3834-artifacts/run-17/`). The workflow
+  payload verifier passed `run-17-1 recovery payload verified` (FBE
+  `install_keyring`, fastboot helper/service and patched `twres` theme);
+  `FOX_THEME_PATCHED.txt` records first-run before/after SHA-256 and all
+  patched/old markers plus an idempotent second-run `CHECK PASS`. Independent
+  inner-ZIP verification confirmed `recovery.img` matches the artifact images
+  (`2f57e78f09c78ac6e85b47fca6fccc4ed46555a7b9536179be89cfa9e6ccf74e`),
+  decoded `vendor_ramdisk_recovery.cpio` (sha256
+  `b5ee78bd967de5f394401c21dce865401592c2e81756b23a8cb82ead09ba9b5e`)
+  to 992 files, and verified the ramdisk `init.recovery.common.rc`,
+  `init.recovery.usb.rc` and 0755 `system/bin/rmx3834-usb-fastboot-bind.sh`
+  are byte-identical to the repo, `install_keyring` is the single bare line
+  under `on init`, and the five patched `twres` XML files parse with all
+  markers present (old `h="1920"` and `resizing` absent).
 - **Pending hardware:** must confirm init logs `Keyring created with id ...` /
   `Command 'install_keyring' succeeded`, recovery logs `Added
   fscrypt-provisioning key`, no `Unable to find device keyring`/wrappedkey
@@ -1926,7 +1956,7 @@ early because GitLab CI variable names are case-sensitive.
     `OrangeFox*.md5` if produced; write `SHA256SUMS.txt`,
     `DEPLOYMENT-CAUTION.txt` (repeating flashing, AVB, reference-repack,
     graphics-DRM, run-12/run-13 KeyMint `-33` results, run-14/run-15/run-16
-    hardware results, run-17 pending build/hardware cautions, gatekeeper
+    hardware results, run-17 build/artifact verification and hardware-pending cautions, gatekeeper
     `err=110` missing
     userspace TAM loader limitation) and `BUILD_SUMMARY.txt` (run number, result, markers including
     `run11_vintf_selinux_ueventd_overlay`,
@@ -2018,7 +2048,7 @@ builds concurrently on the same runner.
   crash-looped on `__libcpp_verbose_abort`, stalling the UI at the splash.
   See
   [Run-14 KeyMint patchlevel alignment with installed Android 17 keyblob](#run-14-keymint-patchlevel-alignment-with-installed-android-17-keyblob).
-- **Run-15 built and hardware-tested; run-16 built and hardware-tested; run-17 pending:** run-15 added the
+- **Run-15 built and hardware-tested; run-16 built and hardware-tested; run-17 built/artifact-verified, hardware test pending:** run-15 added the
   per-service `system/lib64/boot-compat` directory populated at prepare time
   from stock `libc++.so`/`libbase.so` plus the `boot-hal-1-2` rc and
   `verify_run15_stage`. Hardware testing confirmed the compat libs load and
@@ -2035,8 +2065,9 @@ builds concurrently on the same runner.
   detected on the PC and minor 720x1600 UI layouts clip. Run-17 adds
   `install_keyring`, the fastboot-only bounded UDC bind retry helper and the
   720x1600 theme patch with `RUN_NUMBER` default 17 and `verify_run17_stage`;
-  it is prepared locally and statically validated but not yet built on GitLab
-  CI or tested on hardware. Gatekeeper `err=110` remains a separate unresolved
+  it is built via GitHub Actions run `52727507808` (commit `d8a6ae6`) with
+  artifact/inner ZIP payload verified, but not yet tested on hardware.
+  Gatekeeper `err=110` remains a separate unresolved
   issue (missing userspace TAM loader
   `vendor.tsupplicant`/`com.android.trusty.tamanager`; `/odm` mounts at 19.032
   before the first TA request at 23.740, and `gatekeeper.elf` is present; the
@@ -2071,8 +2102,9 @@ to `.gitlab-ci.yml`/`ci/build_orangefox.sh`:
 - Run-8, run-11, run-12, run-13, run-14, run-15, run-16 and run-17 were
   developed after the GitLab CI migration; run-11, run-12, run-13, run-14
   and run-15 were built and normal-recovery-tested via GitLab CI, run-16 was
-  built via GitHub Actions and hardware-tested, while run-17 awaits build and
-  hardware testing (see [GitLab CI build runs](#gitlab-ci-build-runs) above).
+  built via GitHub Actions and hardware-tested, and run-17 was built via
+  GitHub Actions run `52727507808` with artifact/inner ZIP verified while
+  hardware testing is pending (see [GitLab CI build runs](#gitlab-ci-build-runs) above).
 
 #### Completed historical GitHub Actions build run (run 51742999219)
 
@@ -2167,8 +2199,9 @@ SPRD wrapper registers both `IBootControl` interfaces, `/metadata`/`/odm` and
 metadata-encrypted `/data` mount as `/dev/block/dm-14`, the patchlevel props
 are active and the full OrangeFox UI loads, while FBE user storage is not
 decrypted, fastbootd is not detected on the PC and minor 720x1600 UI layouts
-clip), and run-17 targets those three remaining issues pending build/hardware
-testing.
+clip), and run-17 targets those three remaining issues; run-17 is built
+(GitHub Actions run `52727507808`, artifact verified) with hardware testing
+pending.
 
 ## Local verification commands
 
@@ -2319,8 +2352,9 @@ hardware-tested: the boot HAL registers both `IBootControl` interfaces,
 `/metadata`/`/odm` mount, the full OrangeFox UI loads and the patchlevel
 props `2026-11-01`/`2026-07-01` are active, while FBE user storage is not
 decrypted, fastbootd is not detected on the PC and minor 720x1600 UI layouts
-clip. Run-17 targets those three remaining issues and is **not yet built or
-tested on hardware**. The gatekeeper Trusty `err=110` remains
+clip. Run-17 targets those three remaining issues and is **built with
+artifact/inner ZIP payload verified, but not yet tested on hardware** (commit
+`d8a6ae6`, GitHub Actions run `52727507808`). The gatekeeper Trusty `err=110` remains
 unresolved and separate: `/odm` mounts at 19.032 (dm-4, before the first TA request at
 23.740), and the missing userspace TAM loader
 (`vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads dynamic TA
@@ -2401,8 +2435,8 @@ boot/debug before treating images as working:
   (boot HAL registered, metadata-encrypted `/data` mounted as
   `/dev/block/dm-14`, full OrangeFox UI loaded and patchlevel props active,
   while FBE user storage, fastbootd detection and minor 720x1600 UI layouts
-  remained), and run-17 targets those three issues pending build/hardware.
-  Stock uses AIDL KeyMint 2.0
+  remained), and run-17 targets those three issues; run-17 is built with
+  artifact verified and hardware testing pending. Stock uses AIDL KeyMint 2.0
   (`android.hardware.security.keymint@2.0-unisoc.service.trusty`) with
   `secureclock`/`sharedsecret`; there is no `android.hardware.keymaster`
   manifest. OrangeFox `partitionmanager.cpp` probes for
@@ -2455,9 +2489,9 @@ boot/debug before treating images as working:
   was built and hardware-tested (boot HAL registered, metadata-encrypted
   `/data` mounted as `/dev/block/dm-14`, full OrangeFox UI loaded and
   patchlevel props active, while FBE user storage, fastbootd detection and
-  minor 720x1600 UI layouts remained), and run-17 targets those three issues
-  pending build/hardware testing. Full `/data/media` decryption has not been
-  achieved. The
+  minor 720x1600 UI layouts remained), and run-17 targets those three issues;
+  run-17 is built with artifact/inner ZIP payload verified, pending hardware
+  testing. Full `/data/media` decryption has not been achieved. The
   separate gatekeeper Trusty `err=110` is caused by the missing userspace TAM
   loader (`vendor.tsupplicant`/`com.android.trusty.tamanager`) uploading
   `com.android.trusty.gatekeeper` from `/odm/firmware/gatekeeper.elf` (`/odm`

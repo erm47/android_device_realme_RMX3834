@@ -18,8 +18,9 @@ device tree. Keep these facts current as hardware/CI verification advances.
   reuse by a **crDroid Android 17 full-ROM** product. SUSFS kernel and
   full-ROM work are deferred/not started.
 - Current status: **Run-16 is built and hardware-tested on RMX3834 normal
-  recovery; run-17 is prepared locally and statically validated, but has not
-  been built or tested on RMX3834 hardware yet.**
+  recovery; run-17 is built and its artifact/inner ZIP payload is verified
+  (commit `d8a6ae6`, GitHub Actions run `52727507808`), but it has not been
+  tested on RMX3834 hardware yet.**
   Run-14 (commit `db3f801`, GitLab pipeline `3260481295`, build job
   `19389705762`) hardware testing confirmed the KeyMint patchlevel fix: the
   keyblob upgrade succeeded with zero `-33` errors, but `/data` mount then
@@ -309,8 +310,9 @@ sequential:
   minor 720x1600 UI layouts remained. Run-17 adds `install_keyring`, the
   fastboot-only bounded UDC bind retry helper and the 720x1600 theme patch;
   tests, validator/build-script checks (`RUN_NUMBER` 17) and docs are
-  prepared locally and statically validated, but run-17 is **not built or
-  tested on hardware**. Run-11 history: commits `bd4dbce`, `7ea9263`,
+  complete; run-17 was built via GitHub Actions run `52727507808` (commit
+  `d8a6ae6`) with artifact/inner ZIP payload verified, but is **not tested
+  on hardware**. Run-11 history: commits `bd4dbce`, `7ea9263`,
   `34c65fd` built in pipeline `3258401560` / job `19376042905`; artifact
   verified under `.../run-11/`; normal-recovery test reached OrangeFox UI with
   DRM rendering then stalled at decryption with the keymint loader
@@ -909,7 +911,9 @@ Hardware validation status:
   `/dev/block/dm-14`, the patchlevel props are active and the full OrangeFox
   UI loads, while FBE user storage is not decrypted, fastbootd is not detected
   on the PC and minor 720x1600 UI layouts clip), and run-17 targets those
-  three remaining issues pending build/hardware testing.
+  three remaining issues; run-17 is built (commit `d8a6ae6`, GitHub Actions
+  run `52727507808`) with artifact/inner ZIP payload verified, pending
+  hardware testing.
 - Fastboot path: still needs hardware confirmation on a run-11 through run-17
   build; fastboot-path DRM/touch/torch/vibrator retests remain
   deferred. The existing fastboot-path log built Mon Dec 28 10:09:15 2026 with
@@ -1147,8 +1151,9 @@ label was empty, so `/data` stayed unmounted); run-16 was built and
 hardware-tested (boot HAL registered, metadata-encrypted `/data` mounted as
 `/dev/block/dm-14`, full OrangeFox UI loaded and patchlevel props active,
 while FBE user storage, fastbootd detection and minor 720x1600 UI layouts
-remained), and run-17 targets those three issues pending build/hardware
-testing. Full `/data/media` decryption has not yet been achieved.
+remained), and run-17 targets those three issues; run-17 is built
+(commit `d8a6ae6`, GitHub Actions run `52727507808`) with artifact/inner ZIP
+payload verified, pending hardware testing. Full `/data/media` decryption has not yet been achieved.
 
 - **Evidence:** Trusty log `/tmp/rmx3834/trusty_log_run13.txt` lines 711-714
   show run-13's TA current OS patchlevel `202605` and vendor `20260501`; the
@@ -1197,8 +1202,9 @@ testing. Full `/data/media` decryption has not yet been achieved.
   stayed unmounted); run-16 was built and hardware-tested (boot HAL
   registered, metadata-encrypted `/data` mounted, full UI loaded, while FBE
   user storage, fastbootd detection and minor 720x1600 UI layouts remained),
-  and run-17 targets those three issues. Full `/data/media` decryption has
-  not been achieved. Gatekeeper remains a separate unresolved
+  and run-17 targets those three issues; run-17 is built with artifact/inner
+  ZIP payload verified pending hardware testing. Full `/data/media` decryption
+  has not been achieved. Gatekeeper remains a separate unresolved
   issue: `/odm` mounts at 19.032 (dm-4, before the first TA request at
   23.740), and the missing userspace TAM loader (stock
   `vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads dynamic TA
@@ -1378,8 +1384,9 @@ user storage, fastbootd detection and minor 720x1600 UI layouts remained.
 Run-17 addresses the three remaining run-16 hardware issues recorded in
 `recovery/OVERLAY_AUDIT.md` section 20: FBE user-storage decryption,
 fastbootd detection on the PC and over-1600 OrangeFox theme layouts on the
-720x1600 panel. Run-17 is prepared locally and statically validated; it has
-**not** been built or hardware-tested.
+720x1600 panel. Run-17 is built (commit `d8a6ae6`, GitHub Actions run
+`52727507808`) and its artifact and inner ZIP payload are verified; it has
+**not** been hardware-tested yet.
 
 - **Run-16 hardware baseline:** the stock SPRD HIDL wrapper registered
   `vendor.sprd.hardware.boot@1.2::IBootControl/default` and
@@ -1481,6 +1488,27 @@ fastbootd detection on the PC and over-1600 OrangeFox theme layouts on the
   `run17_verify` in `BUILD_SUMMARY.txt`. `.gitlab-ci.yml` and the retained
   GitHub workflow default `RUN_NUMBER` to `"17"`, and the workflow mirrors
   the theme patch step and run-17 payload verification.
+- **Build and artifact verification:** run-17 was committed and pushed to
+  GitHub `orangefox` as `d8a6ae6`; GitHub Actions `Validate Device Tree` run
+  `52727441514` passed and manual `Build OrangeFox Recovery (RMX3834)` run
+  `52727507808` succeeded on `ubuntu-latest` (artifact
+  `OrangeFox-RMX3834-fox_12.1-run-17-1`, id `18235440614`, 154,183,162 bytes,
+  SHA-256
+  `f0d23e4c772d5fdb98ea366018f35b607a87bc4d3f843023545ea840503f95a9`,
+  stored under `/opt/rmx3834/rmx3834-artifacts/run-17/`). The workflow
+  payload verifier passed `run-17-1 recovery payload verified` (FBE
+  `install_keyring`, fastboot helper/service and patched `twres` theme);
+  `FOX_THEME_PATCHED.txt` records first-run before/after SHA-256 and all
+  patched/old markers plus an idempotent second-run `CHECK PASS`. Independent
+  inner-ZIP verification confirmed `recovery.img` matches the artifact images
+  (`2f57e78f09c78ac6e85b47fca6fccc4ed46555a7b9536179be89cfa9e6ccf74e`),
+  decoded `vendor_ramdisk_recovery.cpio` (sha256
+  `b5ee78bd967de5f394401c21dce865401592c2e81756b23a8cb82ead09ba9b5e`)
+  to 992 files, and verified the ramdisk `init.recovery.common.rc`,
+  `init.recovery.usb.rc` and 0755 `system/bin/rmx3834-usb-fastboot-bind.sh`
+  are byte-identical to the repo, `install_keyring` is the single bare line
+  under `on init`, and the five patched `twres` XML files parse with all
+  markers present (old `h="1920"` and `resizing` absent).
 - **Pending hardware:** must confirm init logs `Keyring created with id ...` /
   `Command 'install_keyring' succeeded`, recovery logs `Added
   fscrypt-provisioning key`, no `Unable to find device keyring`/wrappedkey
@@ -1577,8 +1605,9 @@ fastbootd detection on the PC and over-1600 OrangeFox theme layouts on the
    `/metadata` and metadata-encrypted `/data` mounted as `/dev/block/dm-14`,
    full OrangeFox UI loaded and patchlevel props active; FBE user storage,
    fastbootd detection and minor 720x1600 UI layouts remained). Run-17 is
-   prepared locally and statically validated but not yet built or tested on
-   device; do not claim the three fixes on hardware until verified.
+   built (commit `d8a6ae6`, GitHub Actions run `52727507808`) with
+   artifact/inner ZIP payload verified, but not yet tested on device; do not
+   claim the three fixes on hardware until verified.
 2. Follow-up LK/kernel framing audit is **complete** (evidence above): run-6's
    PLATFORM(4) + RECOVERY layout is not a boot blocker by itself. Do not revisit
    repack unless new evidence proves a blocker.
