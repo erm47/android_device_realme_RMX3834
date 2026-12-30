@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Tests for ci/validate_static.py (stdlib unittest only).
 
-Covers the run-11, run-12, run-14, run-15 and run-16 fail-closed checks:
-VINTF manifests and conflicts, SELinux/init labels/restorecon/ordering/rc
+Covers the run-11, run-12, run-14, run-15, run-16 and run-17 fail-closed
+checks: VINTF manifests and conflicts, SELinux/init labels/restorecon/ordering/rc
 overrides/policy overlays, ueventd syntax, DRM audit/guard coverage/build
 wiring, run-12 linker config/service env/SELinux/boot AIDL/audit/replacement
 guards, run-14 KEYMINT_PATCHLEVEL_OVERRIDES contract/test/audit/build
 guards, run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards,
-run-16 stock SPRD wrapper/rc/hwservice label/audit/build/CI guards, and the
+run-16 stock SPRD wrapper/rc/hwservice label/audit/build/CI guards,
+run-17 FBE keyring/fastboot UDC retry/720x1600 theme patch guards, and the
 CLI root error path.  Every test copies the relevant repository files into
 a temporary fixture and mutates only that copy.
 """
@@ -1228,10 +1229,10 @@ class ValidateStaticRun14PropOverrideTests(Run11ValidatorTestCase):
                 "run-number-default-14",
                 lambda root: replace_text(
                     root / build,
-                    'RUN_NUMBER="${RUN_NUMBER:-16}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-17}"',
                     'RUN_NUMBER="${RUN_NUMBER:-14}"',
                 ),
-                "RUN_NUMBER default 16",
+                "RUN_NUMBER default 17",
             ),
         )
         self.assertMutationFails(cases, "")
@@ -1241,19 +1242,19 @@ class ValidateStaticRun15GitlabCiTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (".gitlab-ci.yml",)
     CHECK = "check_gitlab_ci_config"
 
-    def test_gitlab_ci_run_number_16_passes(self) -> None:
+    def test_gitlab_ci_run_number_17_passes(self) -> None:
         self.assertCheckPasses(self.root)
 
-    def test_gitlab_ci_rejects_run_number_15(self) -> None:
+    def test_gitlab_ci_rejects_run_number_16(self) -> None:
         self.assertCheckFails(
             self.mutated_root(
                 lambda root: replace_text(
                     root / ".gitlab-ci.yml",
+                    'RUN_NUMBER: "17"',
                     'RUN_NUMBER: "16"',
-                    'RUN_NUMBER: "15"',
                 )
             ),
-            'must define RUN_NUMBER default "16"',
+            'must define RUN_NUMBER default "17"',
         )
 
 
@@ -1697,10 +1698,10 @@ class ValidateStaticRun15BootHalTests(Run11ValidatorTestCase):
                 "run-number-default-14",
                 lambda root: replace_text(
                     root / build,
-                    'RUN_NUMBER="${RUN_NUMBER:-16}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-17}"',
                     'RUN_NUMBER="${RUN_NUMBER:-14}"',
                 ),
-                "RUN_NUMBER default 16",
+                "RUN_NUMBER default 17",
             ),
         )
         self.assertMutationFails(cases, "")
@@ -1920,10 +1921,10 @@ class ValidateStaticRun16BootHalTests(Run11ValidatorTestCase):
                 "wrong-default-15",
                 lambda root: replace_text(
                     root / build,
+                    'RUN_NUMBER="${RUN_NUMBER:-17}"',
                     'RUN_NUMBER="${RUN_NUMBER:-16}"',
-                    'RUN_NUMBER="${RUN_NUMBER:-15}"',
                 ),
-                "RUN_NUMBER default 16",
+                "RUN_NUMBER default 17",
             ),
             (
                 "missing-verify-run16-stage",
@@ -1985,10 +1986,10 @@ class ValidateStaticRun16BootHalTests(Run11ValidatorTestCase):
                 "wrong-workflow-run-number",
                 lambda root: replace_text(
                     root / workflow,
+                    'RUN_NUMBER: "17"',
                     'RUN_NUMBER: "16"',
-                    'RUN_NUMBER: "15"',
                 ),
-                'must define RUN_NUMBER: "16"',
+                'must define RUN_NUMBER: "17"',
             ),
             (
                 "missing-wrapper-sha",
@@ -2018,6 +2019,510 @@ class ValidateStaticRun16BootHalTests(Run11ValidatorTestCase):
                 ),
                 "workflow payload verification missing "
                 "android.hardware.boot@1.0-impl-1.2.so",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticRun17RecoveryFixesTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/init.recovery.common.rc",
+        "recovery/root/init.recovery.usb.rc",
+        "recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh",
+        "tests/test_fastboot_bind_helper.py",
+        "tools/patch_fox_theme.py",
+        "tests/test_patch_fox_theme.py",
+        "recovery/OVERLAY_AUDIT.md",
+        "ci/build_orangefox.sh",
+        ".github/workflows/build-orangefox.yml",
+    )
+    CHECK = "check_run17_recovery_fixes"
+    FBE_RC = "recovery/root/init.recovery.common.rc"
+    USB_RC = "recovery/root/init.recovery.usb.rc"
+    HELPER = "recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh"
+    FASTBOOT_TEST = "tests/test_fastboot_bind_helper.py"
+    THEME_TOOL = "tools/patch_fox_theme.py"
+    THEME_TEST = "tests/test_patch_fox_theme.py"
+    AUDIT = "recovery/OVERLAY_AUDIT.md"
+    AUDIT_HEADING = (
+        "## 20. Run-17 FBE keyring, fastboot UDC retry and 720x1600 UI patch"
+    )
+    BUILD = "ci/build_orangefox.sh"
+    WORKFLOW = ".github/workflows/build-orangefox.yml"
+
+    def test_run17_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_run17_rejects_fbe_keyring_errors(self) -> None:
+        rc = self.FBE_RC
+        cases = (
+            (
+                "missing-fbe-rc",
+                lambda root: (root / rc).unlink(),
+                "run-17 FBE keyring validation failed: missing",
+            ),
+            (
+                "missing-install-keyring",
+                lambda root: remove_lines(root / rc, "install_keyring"),
+                "expected exactly one active bare install_keyring",
+            ),
+            (
+                "commented-install-keyring",
+                lambda root: replace_text(
+                    root / rc,
+                    "    install_keyring\n",
+                    "    # install_keyring\n",
+                ),
+                "expected exactly one active bare install_keyring",
+            ),
+            (
+                "duplicate-install-keyring",
+                lambda root: replace_text(
+                    root / rc,
+                    "    install_keyring\n",
+                    "    install_keyring\n    install_keyring\n",
+                ),
+                "expected exactly one active bare install_keyring",
+            ),
+            (
+                "install-keyring-with-arg",
+                lambda root: replace_text(
+                    root / rc,
+                    "    install_keyring\n",
+                    "    install_keyring extra\n",
+                ),
+                "expected exactly one active bare install_keyring",
+            ),
+            (
+                "install-keyring-not-first",
+                lambda root: replace_text(
+                    root / rc,
+                    "    install_keyring\n"
+                    "    # Apply strict SELinux checking of PROT_EXEC on "
+                    "mmap/mprotect calls.\n"
+                    "    write /sys/fs/selinux/checkreqprot 0\n",
+                    "    # Apply strict SELinux checking of PROT_EXEC on "
+                    "mmap/mprotect calls.\n"
+                    "    write /sys/fs/selinux/checkreqprot 0\n"
+                    "    install_keyring\n",
+                ),
+                "install_keyring must be the first command under on init",
+            ),
+            (
+                "symlink-fbe-rc",
+                lambda root: (
+                    (root / rc).unlink(),
+                    (root / rc).symlink_to("missing-target"),
+                ),
+                "must be a regular non-symlink file",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run17_rejects_fastboot_helper_and_rc_errors(self) -> None:
+        helper = self.HELPER
+        rc = self.USB_RC
+        cases = (
+            (
+                "missing-helper",
+                lambda root: (root / helper).unlink(),
+                "run-17 fastboot UDC retry validation failed: missing",
+            ),
+            (
+                "wrong-helper-mode",
+                lambda root: (root / helper).chmod(0o644),
+                "mode 0644, expected 0755",
+            ),
+            (
+                "hardcoded-controller",
+                lambda root: replace_text(
+                    root / helper,
+                    'controller=$(getprop sys.usb.controller 2>/dev/null)',
+                    "controller=musb-hdrc.0.auto",
+                ),
+                "must not touch or hardcode musb-hdrc",
+            ),
+            (
+                "unbounded-max-attempts",
+                lambda root: replace_text(
+                    root / helper, "MAX_ATTEMPTS=50", "MAX_ATTEMPTS=500"
+                ),
+                "MAX_ATTEMPTS must be exactly 50",
+            ),
+            (
+                "wrong-interval",
+                lambda root: replace_text(
+                    root / helper, "INTERVAL=0.2", "INTERVAL=2"
+                ),
+                "INTERVAL must be exactly 0.2",
+            ),
+            (
+                "touches-f1",
+                lambda root: append_text(
+                    root / helper,
+                    'symlink_test=/config/usb_gadget/g1/f1\n',
+                ),
+                "must not touch or hardcode /f1",
+            ),
+            (
+                "extra-udc-write",
+                lambda root: append_text(
+                    root / helper, 'printf x > "$UDC_PATH"\n'
+                ),
+                "exactly one UDC write",
+            ),
+            (
+                "missing-shebang",
+                lambda root: replace_text(
+                    root / helper,
+                    "#!/system/bin/sh\n",
+                    "#!/bin/sh\n",
+                ),
+                "must start with #!/system/bin/sh",
+            ),
+            (
+                "crlf-helper",
+                lambda root: (root / helper).write_bytes(
+                    (root / helper).read_bytes().replace(b"\n", b"\r\n")
+                ),
+                "must use LF line endings",
+            ),
+            (
+                "shell-syntax-error",
+                lambda root: append_text(root / helper, "if [ true; then\n"),
+                "sh -n failed on helper",
+            ),
+            (
+                "missing-helper-tests",
+                lambda root: (root / self.FASTBOOT_TEST).unlink(),
+                "run-17 fastboot helper tests invalid: missing",
+            ),
+            (
+                "missing-helper-test-marker",
+                lambda root: replace_text(
+                    root / self.FASTBOOT_TEST,
+                    "test_already_bound_exits_zero_without_writes",
+                    "test_renamed",
+                ),
+                "missing test marker: test_already_bound_exits_zero_without_writes",
+            ),
+            (
+                "missing-helper-service",
+                lambda root: replace_text(
+                    root / rc,
+                    "service rmx3834-usb-fastboot-bind /system/bin/sh "
+                    "/system/bin/rmx3834-usb-fastboot-bind.sh",
+                    "service rmx3834-usb-fastboot-other /system/bin/sh "
+                    "/system/bin/rmx3834-usb-fastboot-bind.sh",
+                ),
+                "expected exactly one rmx3834-usb-fastboot-bind service",
+            ),
+            (
+                "helper-service-enabled",
+                lambda root: replace_text(
+                    root / rc,
+                    "    group root system\n    disabled\n    oneshot\n",
+                    "    group root system\n    # disabled\n    # oneshot\n",
+                ),
+                "helper service options",
+            ),
+            (
+                "helper-trigger-wrong",
+                lambda root: replace_text(
+                    root / rc,
+                    "on property:sys.usb.state=fastboot && "
+                    "property:sys.usb.config=fastboot && ",
+                    "on property:sys.usb.state=fastboot && ",
+                ),
+                "expected exactly one fastboot helper trigger",
+            ),
+            (
+                "helper-trigger-extra-action",
+                lambda root: replace_text(
+                    root / rc,
+                    "    start rmx3834-usb-fastboot-bind\n",
+                    "    start rmx3834-usb-fastboot-bind\n"
+                    "    write /config/usb_gadget/g1/UDC ${sys.usb.controller}\n",
+                ),
+                "helper trigger actions",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run17_rejects_theme_tool_and_test_errors(self) -> None:
+        tool = self.THEME_TOOL
+        test = self.THEME_TEST
+        cases = (
+            (
+                "missing-theme-tool",
+                lambda root: (root / tool).unlink(),
+                "run-17 theme patch tool invalid: missing",
+            ),
+            (
+                "wrong-theme-tool-mode",
+                lambda root: (root / tool).chmod(0o644),
+                "mode 0644, expected 0755",
+            ),
+            (
+                "missing-theme-tool-marker",
+                lambda root: replace_text(
+                    root / tool, "--dry-run", "--dryrun"
+                ),
+                "missing tool marker: --dry-run",
+            ),
+            (
+                "non-atomic-theme-tool",
+                lambda root: replace_text(
+                    root / tool, "os.replace", "os.rename"
+                ),
+                "missing tool marker: os.replace",
+            ),
+            (
+                "missing-theme-target-path",
+                lambda root: replace_text(
+                    root / tool,
+                    "gui/theme/portrait_hdpi/pages/install.xml",
+                    "gui/theme/portrait_hdpi/pages/other.xml",
+                ),
+                "missing tool marker: gui/theme/portrait_hdpi/pages/install.xml",
+            ),
+            (
+                "missing-theme-height-marker",
+                lambda root: replace_text(
+                    root / tool,
+                    "if (height_res_attr) {",
+                    "if (height_attr) {",
+                ),
+                "missing tool marker: if (height_res_attr) {",
+            ),
+            (
+                "missing-theme-tests",
+                lambda root: (root / test).unlink(),
+                "run-17 theme patch tests invalid: missing",
+            ),
+            (
+                "missing-theme-test-marker",
+                lambda root: replace_text(
+                    root / test,
+                    "test_upstream_reference_temp_copy",
+                    "test_renamed",
+                ),
+                "missing test marker: test_upstream_reference_temp_copy",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run17_rejects_audit_errors(self) -> None:
+        audit = self.AUDIT
+        heading = self.AUDIT_HEADING
+        cases = (
+            (
+                "missing-audit",
+                lambda root: (root / audit).unlink(),
+                "run-17 audit missing",
+            ),
+            (
+                "missing-audit-heading",
+                lambda root: replace_text(
+                    root / audit, heading, "## 20. Run-17 other"
+                ),
+                "run-17 audit section 20 missing or mistitled",
+            ),
+            (
+                "missing-audit-term",
+                lambda root: replace_text(
+                    root / audit,
+                    "Unable to find device keyring",
+                    "no device keyring",
+                ),
+                "run-17 audit section 20 is incomplete",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run17_rejects_build_wiring_errors(self) -> None:
+        build = self.BUILD
+        cases = (
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "run-17 build wiring invalid: missing ci/build_orangefox.sh",
+            ),
+            (
+                "wrong-run-number-default",
+                lambda root: replace_text(
+                    root / build,
+                    'RUN_NUMBER="${RUN_NUMBER:-17}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-16}"',
+                ),
+                "RUN_NUMBER default 17",
+            ),
+            (
+                "missing-patch-fox-theme",
+                lambda root: replace_text(
+                    root / build, "patch_fox_theme", "patch_fox_other"
+                ),
+                "missing marker patch_fox_theme",
+            ),
+            (
+                "missing-verify-run17-stage",
+                lambda root: replace_text(
+                    root / build,
+                    "verify_run17_stage",
+                    "verify_other_stage",
+                ),
+                "missing marker verify_run17_stage",
+            ),
+            (
+                "missing-run17-status",
+                lambda root: replace_text(
+                    root / build, "RUN17_STATUS", "RUN17_OTHER"
+                ),
+                "missing marker RUN17_STATUS",
+            ),
+            (
+                "missing-run17-result",
+                lambda root: replace_text(
+                    root / build, "RUN17_RESULT", "RUN17_OTHER"
+                ),
+                "missing marker RUN17_RESULT",
+            ),
+            (
+                "missing-fox-theme-patch-summary",
+                lambda root: replace_text(
+                    root / build, "fox_theme_patch:", "fox_theme_removed:"
+                ),
+                "missing marker fox_theme_patch:",
+            ),
+            (
+                "missing-run17-overlay-summary",
+                lambda root: replace_text(
+                    root / build,
+                    "run17_fbe_fastboot_ui_overlay:",
+                    "run17_removed:",
+                ),
+                "missing marker run17_fbe_fastboot_ui_overlay:",
+            ),
+            (
+                "missing-run17-verify-summary",
+                lambda root: replace_text(
+                    root / build, "run17_verify:", "run17_removed:"
+                ),
+                "missing marker run17_verify:",
+            ),
+            (
+                "missing-theme-log",
+                lambda root: replace_text(
+                    root / build,
+                    "FOX_THEME_PATCHED.txt",
+                    "FOX_THEME_OTHER.txt",
+                ),
+                "missing marker FOX_THEME_PATCHED.txt",
+            ),
+            (
+                "missing-install-keyring-in-build",
+                lambda root: replace_text(
+                    root / build, "install_keyring", "install_key_removed"
+                ),
+                "missing marker install_keyring",
+            ),
+            (
+                "missing-theme-applied-marker",
+                lambda root: replace_text(
+                    root / build,
+                    "theme patch applied and verified",
+                    "theme patch finished",
+                ),
+                "missing marker theme patch applied and verified",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run17_rejects_github_workflow_errors(self) -> None:
+        workflow = self.WORKFLOW
+        cases = (
+            (
+                "wrong-workflow-run-number",
+                lambda root: replace_text(
+                    root / workflow,
+                    'RUN_NUMBER: "17"',
+                    'RUN_NUMBER: "16"',
+                ),
+                'must define RUN_NUMBER: "17"',
+            ),
+            (
+                "missing-theme-tool-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "patch_fox_theme.py",
+                    "patch_other.py",
+                ),
+                "workflow payload verification missing patch_fox_theme.py",
+            ),
+            (
+                "missing-theme-log-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "FOX_THEME_PATCHED.txt",
+                    "FOX_THEME_OTHER.txt",
+                ),
+                "workflow payload verification missing FOX_THEME_PATCHED.txt",
+            ),
+            (
+                "missing-install-keyring-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "install_keyring",
+                    "install_key_removed",
+                ),
+                "workflow payload verification missing install_keyring",
+            ),
+            (
+                "missing-helper-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "rmx3834-usb-fastboot-bind.sh",
+                    "rmx3834-usb-fastboot-other.sh",
+                ),
+                "workflow payload verification missing "
+                "rmx3834-usb-fastboot-bind.sh",
+            ),
+            (
+                "missing-service-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "service rmx3834-usb-fastboot-bind",
+                    "service rmx3834-usb-fastboot-other",
+                ),
+                "workflow payload verification missing "
+                "service rmx3834-usb-fastboot-bind",
+            ),
+            (
+                "missing-twres-marker",
+                lambda root: replace_text(
+                    root / workflow, "twres", "theme_res"
+                ),
+                "workflow payload verification missing twres",
+            ),
+            (
+                "missing-resolution-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    '<resolution width="1080" height="1920"/>',
+                    '<resolution width="720" height="1600"/>',
+                ),
+                "workflow payload verification missing "
+                '<resolution width="1080" height="1920"/>',
+            ),
+            (
+                "missing-payload-artifact-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "RUN14_RUN15_RUN16_RUN17_PAYLOAD_VERIFIED.txt",
+                    "RUN14_RUN15_RUN16_PAYLOAD_VERIFIED.txt",
+                ),
+                "workflow payload verification missing "
+                "RUN14_RUN15_RUN16_RUN17_PAYLOAD_VERIFIED.txt",
             ),
         )
         self.assertMutationFails(cases, "")

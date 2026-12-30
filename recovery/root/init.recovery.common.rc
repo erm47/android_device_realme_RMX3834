@@ -28,6 +28,8 @@ service rmx3834-diag /system/bin/sh /system/bin/rmx3834-diag.sh
     seclabel u:r:recovery:s0
 
 on init
+    # Run-17 FBE keyring fix: create the "fscrypt" session keyring before recovery/vold.
+    install_keyring
     # Apply strict SELinux checking of PROT_EXEC on mmap/mprotect calls.
     write /sys/fs/selinux/checkreqprot 0
     start create_splloader_dual_slot_byname_path

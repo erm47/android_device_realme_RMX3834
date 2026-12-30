@@ -548,10 +548,10 @@ def check_gitlab_ci_config(root: Path, report: Report) -> None:
         report.ok(".gitlab-ci.yml invokes ci/build_orangefox.sh for the manual build")
     else:
         report.fail(".gitlab-ci.yml must invoke ci/build_orangefox.sh")
-    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?16["\']?\s*$', text):
-        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "16"')
+    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?17["\']?\s*$', text):
+        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "17"')
     else:
-        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "16"')
+        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "17"')
     if re.search(r"(?m)^\s*when:\s*manual\s*$", active):
         report.ok(".gitlab-ci.yml keeps the OrangeFox build job manual-only")
     else:
@@ -3679,8 +3679,8 @@ def check_run14_prop_override(root: Path, report: Report) -> None:
                 for raw in build_text.splitlines()
             )
             missing_wiring: List[str] = []
-            if 'RUN_NUMBER="${RUN_NUMBER:-16}"' not in build_active:
-                missing_wiring.append("RUN_NUMBER default 16")
+            if 'RUN_NUMBER="${RUN_NUMBER:-17}"' not in build_active:
+                missing_wiring.append("RUN_NUMBER default 17")
             for marker in (
                 "verify_run14_stage",
                 "RUN14_STATUS",
@@ -3701,7 +3701,7 @@ def check_run14_prop_override(root: Path, report: Report) -> None:
                 )
             else:
                 report.ok(
-                    "ci/build_orangefox.sh defaults RUN_NUMBER to 16, verifies "
+                    "ci/build_orangefox.sh defaults RUN_NUMBER to 17, verifies "
                     "prepared prop.default overrides 2026-11-01/2026-07-01 and "
                     "records run-14 summary fields"
                 )
@@ -4315,8 +4315,8 @@ def check_run15_boot_hal(root: Path, report: Report) -> None:
                 for raw in build_text.splitlines()
             )
             missing_wiring: List[str] = []
-            if 'RUN_NUMBER="${RUN_NUMBER:-16}"' not in build_active:
-                missing_wiring.append("RUN_NUMBER default 16")
+            if 'RUN_NUMBER="${RUN_NUMBER:-17}"' not in build_active:
+                missing_wiring.append("RUN_NUMBER default 17")
             for marker in (
                 "verify_run15_stage",
                 "RUN15_STATUS",
@@ -4341,7 +4341,7 @@ def check_run15_boot_hal(root: Path, report: Report) -> None:
                 )
             else:
                 report.ok(
-                    "ci/build_orangefox.sh defaults RUN_NUMBER to 16, verifies "
+                    "ci/build_orangefox.sh defaults RUN_NUMBER to 17, verifies "
                     "prepared boot-compat libs (ELF + stock SHA-256) and "
                     "boot-hal-1-2 rc, and records run-15 summary fields"
                 )
@@ -4659,8 +4659,8 @@ def check_run16_boot_hal_provider(root: Path, report: Report) -> None:
                 strip_line_comment(raw, False)
                 for raw in build_text.splitlines()
             )
-            if 'RUN_NUMBER="${RUN_NUMBER:-16}"' not in build_active:
-                build_errors.append("RUN_NUMBER default 16")
+            if 'RUN_NUMBER="${RUN_NUMBER:-17}"' not in build_active:
+                build_errors.append("RUN_NUMBER default 17")
             for marker in (
                 "verify_run16_stage",
                 "RUN16_STATUS",
@@ -4683,7 +4683,7 @@ def check_run16_boot_hal_provider(root: Path, report: Report) -> None:
         )
     else:
         report.ok(
-            "run-16 ci/build_orangefox.sh defaults RUN_NUMBER to 16, defines/"
+            "run-16 ci/build_orangefox.sh defaults RUN_NUMBER to 17, defines/"
             "calls verify_run16_stage and records run-16 summary fields"
         )
 
@@ -4705,11 +4705,11 @@ def check_run16_boot_hal_provider(root: Path, report: Report) -> None:
                 for raw in github_text.splitlines()
             )
             if not re.search(
-                r'(?m)^\s*RUN_NUMBER:\s*["\']?16["\']?\s*$', github_active
+                r'(?m)^\s*RUN_NUMBER:\s*["\']?17["\']?\s*$', github_active
             ):
                 github_errors.append(
                     '.github/workflows/build-orangefox.yml must define '
-                    'RUN_NUMBER: "16"'
+                    'RUN_NUMBER: "17"'
                 )
             for marker in (
                 RUN16_WRAPPER_REL,
@@ -4731,8 +4731,631 @@ def check_run16_boot_hal_provider(root: Path, report: Report) -> None:
     else:
         report.ok(
             "run-16 .github/workflows/build-orangefox.yml defines "
-            'RUN_NUMBER "16" and verifies the prepared wrapper/rc/hwservice '
+            'RUN_NUMBER "17" and verifies the prepared wrapper/rc/hwservice '
             "label/impl payload"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Run-17 checks: FBE keyring fix, fastboot UDC retry helper, 720x1600 theme patch
+
+RUN17_FBE_RC_REL = "recovery/root/init.recovery.common.rc"
+RUN17_USB_RC_REL = "recovery/root/init.recovery.usb.rc"
+RUN17_HELPER_REL = "recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh"
+RUN17_FASTBOOT_TEST_REL = "tests/test_fastboot_bind_helper.py"
+RUN17_THEME_TOOL_REL = "tools/patch_fox_theme.py"
+RUN17_THEME_TEST_REL = "tests/test_patch_fox_theme.py"
+RUN17_AUDIT_REL = "recovery/OVERLAY_AUDIT.md"
+RUN17_AUDIT_HEADING = (
+    "## 20. Run-17 FBE keyring, fastboot UDC retry and 720x1600 UI patch"
+)
+RUN17_HELPER_SERVICE = "rmx3834-usb-fastboot-bind"
+RUN17_HELPER_SERVICE_HEADER = (
+    "service rmx3834-usb-fastboot-bind /system/bin/sh "
+    "/system/bin/rmx3834-usb-fastboot-bind.sh"
+)
+RUN17_HELPER_TRIGGER = (
+    "on property:sys.usb.state=fastboot && "
+    "property:sys.usb.config=fastboot && "
+    "property:sys.usb.ffs.ready=1 && property:sys.usb.configfs=1"
+)
+RUN17_HELPER_FORBIDDEN = (
+    "idProduct",
+    "idVendor",
+    "symlink",
+    "unbind",
+    "/f1",
+    "configs/b.1",
+    "musb-hdrc",
+    ".auto",
+    "/sys/class/android_usb",
+)
+RUN17_THEME_MARKERS = (
+    '<variable name="ws_cards_y5" value="%cutout_w%+1380"/>',
+    '<variable name="card4_btn_y" value="1432+%cutout_w%"/>',
+    '<placement x="0" y="%row1_2_y%" w="%screen_w%" h="540"/>',
+    '<placement x="%gl_text_x%" y="916"/>',
+    '<placement x="%col1_x%" y="286" />',
+    '<placement x="0" y="%row2_2a_y%" w="%screen_w%" h="360"/>',
+    '<resolution width="1080" height="1920"/>',
+    "if (height_res_attr) {",
+)
+
+
+def _run17_read_regular(
+    root: Path, rel: str, errors: List[str]
+):
+    path = root / rel
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        errors.append("missing %s: %s" % (rel, exc))
+        return None, None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        errors.append("%s must be a regular non-symlink file" % rel)
+        return None, st
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        errors.append("cannot read %s: %s" % (rel, exc))
+        return None, st
+    if b"\x00" in data:
+        errors.append("%s contains NUL bytes" % rel)
+        return None, st
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        errors.append("%s is not valid UTF-8" % rel)
+        return None, st
+    return text, st
+
+
+def _run17_active_shell_lines(text: str) -> List[str]:
+    result: List[str] = []
+    for raw in text.splitlines():
+        code = strip_line_comment(raw, False).strip()
+        if code:
+            result.append(code)
+    return result
+
+
+def check_run17_recovery_fixes(root: Path, report: Report) -> None:
+    """Validate run-17 FBE keyring, fastboot UDC retry and theme patch."""
+    # ---- FBE keyring: exactly one active bare install_keyring under on init.
+    fbe_errors: List[str] = []
+    fbe_text, _ = _run17_read_regular(root, RUN17_FBE_RC_REL, fbe_errors)
+    if fbe_text is not None:
+        sections = _parse_rc_sections(fbe_text)
+        hits: List[Tuple[str, str]] = []
+        for section in sections:
+            header = str(section["header"])
+            for command in _section_command_texts(section):
+                if "install_keyring" in command.split():
+                    hits.append((header, command))
+        if hits != [("on init", "install_keyring")]:
+            fbe_errors.append(
+                "expected exactly one active bare install_keyring under "
+                "'on init', found %r" % (hits,)
+            )
+        on_init = [s for s in sections if s["header"] == "on init"]
+        if len(on_init) != 1:
+            fbe_errors.append(
+                "expected exactly one 'on init' section, found %d"
+                % len(on_init)
+            )
+        else:
+            commands = _section_command_texts(on_init[0])
+            if not commands or commands[0] != "install_keyring":
+                fbe_errors.append(
+                    "install_keyring must be the first command under on init "
+                    "(found %r)" % (commands[:2],)
+                )
+    if fbe_errors:
+        report.fail(
+            "run-17 FBE keyring validation failed: %s"
+            % "; ".join(fbe_errors)
+        )
+    else:
+        report.ok(
+            "run-17 %s has exactly one active bare install_keyring as the "
+            "first command under on init" % RUN17_FBE_RC_REL
+        )
+
+    # ---- Fastboot-only bounded configfs UDC bind retry helper.
+    helper_errors: List[str] = []
+    helper_text, helper_st = _run17_read_regular(
+        root, RUN17_HELPER_REL, helper_errors
+    )
+    if helper_st is not None and stat.S_ISREG(helper_st.st_mode):
+        mode = helper_st.st_mode & 0o777
+        if mode != 0o755:
+            helper_errors.append(
+                "%s mode %04o, expected 0755"
+                % (RUN17_HELPER_REL, mode)
+            )
+        if helper_st.st_size == 0:
+            helper_errors.append("%s is empty" % RUN17_HELPER_REL)
+    if helper_text is not None:
+        if not helper_text.startswith("#!/system/bin/sh\n"):
+            helper_errors.append(
+                "%s must start with #!/system/bin/sh" % RUN17_HELPER_REL
+            )
+        if "\r\n" in helper_text:
+            helper_errors.append(
+                "%s must use LF line endings" % RUN17_HELPER_REL
+            )
+        if not helper_text.endswith("\n"):
+            helper_errors.append(
+                "%s must be newline-terminated" % RUN17_HELPER_REL
+            )
+        active_lines = _run17_active_shell_lines(helper_text)
+        active = "\n".join(active_lines)
+        for marker in (
+            "getprop sys.usb.controller",
+            "sys.usb.state",
+            "sys.usb.config",
+            "sys.usb.configfs",
+            "sys.usb.ffs.ready",
+            "UDC_PATH=${RMX3834_USB_UDC_PATH:-/config/usb_gadget/g1/UDC}",
+            "UDC_CLASS_DIR=${RMX3834_USB_UDC_CLASS_DIR:-/sys/class/udc}",
+            'log -t "$TAG"',
+            "MAX_ATTEMPTS=50",
+            "INTERVAL=0.2",
+            'sleep "$INTERVAL"',
+            "attempt=$((attempt + 1))",
+        ):
+            if marker not in active:
+                helper_errors.append("missing helper marker: %s" % marker)
+        if active.count('> "$UDC_PATH"') != 1:
+            helper_errors.append(
+                "helper must contain exactly one UDC write, found %d"
+                % active.count('> "$UDC_PATH"')
+            )
+        max_attempts = re.findall(
+            r"(?m)^MAX_ATTEMPTS=(\d+)\s*$", helper_text
+        )
+        if max_attempts != ["50"]:
+            helper_errors.append(
+                "helper MAX_ATTEMPTS must be exactly 50 (found %r)"
+                % (max_attempts,)
+            )
+        intervals = re.findall(
+            r"(?m)^INTERVAL=([0-9.]+)\s*$", helper_text
+        )
+        if intervals != ["0.2"]:
+            helper_errors.append(
+                "helper INTERVAL must be exactly 0.2 (found %r)"
+                % (intervals,)
+            )
+        if not re.search(
+            r"while\s+\[\s*\"\$attempt\"\s+-le\s+\"\$MAX_ATTEMPTS\"\s*\]",
+            active,
+        ):
+            helper_errors.append(
+                "helper retry loop must be bounded by MAX_ATTEMPTS"
+            )
+        for forbidden in RUN17_HELPER_FORBIDDEN:
+            if forbidden in active:
+                helper_errors.append(
+                    "helper active code must not touch or hardcode %s"
+                    % forbidden
+                )
+        try:
+            result = subprocess.run(
+                ["sh", "-n", str(root / RUN17_HELPER_REL)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=15,
+            )
+        except OSError as exc:
+            report.warn(
+                "could not run sh -n on %s: %s" % (RUN17_HELPER_REL, exc)
+            )
+        except subprocess.SubprocessError as exc:
+            helper_errors.append(
+                "could not complete sh -n on helper: %s" % exc
+            )
+        else:
+            if result.returncode != 0:
+                helper_errors.append(
+                    "sh -n failed on helper: %s"
+                    % (result.stderr.strip() or "exit %d" % result.returncode)
+                )
+
+    usb_errors: List[str] = []
+    usb_text, _ = _run17_read_regular(root, RUN17_USB_RC_REL, usb_errors)
+    if usb_text is not None:
+        sections = _parse_rc_sections(usb_text)
+        services = _service_blocks(usb_text)
+        helpers = services.get(RUN17_HELPER_SERVICE, [])
+        if len(helpers) != 1:
+            usb_errors.append(
+                "expected exactly one %s service, found %d"
+                % (RUN17_HELPER_SERVICE, len(helpers))
+            )
+        else:
+            svc = helpers[0]
+            if str(svc["header"]) != RUN17_HELPER_SERVICE_HEADER:
+                usb_errors.append(
+                    "helper service header %r != expected %r"
+                    % (svc["header"], RUN17_HELPER_SERVICE_HEADER)
+                )
+            expected_options = [
+                "user root",
+                "group root system",
+                "disabled",
+                "oneshot",
+                "seclabel u:r:recovery:s0",
+            ]
+            options = _section_command_texts(svc)
+            if options != expected_options:
+                usb_errors.append(
+                    "helper service options %r != expected %r"
+                    % (options, expected_options)
+                )
+        triggers = [
+            s for s in sections if str(s["header"]) == RUN17_HELPER_TRIGGER
+        ]
+        if len(triggers) != 1:
+            usb_errors.append(
+                "expected exactly one fastboot helper trigger, found %d"
+                % len(triggers)
+            )
+        else:
+            actions = _section_command_texts(triggers[0])
+            if actions != ["start %s" % RUN17_HELPER_SERVICE]:
+                usb_errors.append(
+                    "helper trigger actions %r != expected ['start %s']"
+                    % (actions, RUN17_HELPER_SERVICE)
+                )
+        all_commands: List[str] = []
+        for section in sections:
+            all_commands.extend(_section_command_texts(section))
+        if any("/sys/class/android_usb" in cmd for cmd in all_commands):
+            usb_errors.append(
+                "active init.recovery.usb.rc references legacy android_usb"
+            )
+        if all_commands.count(
+            "write /config/usb_gadget/g1/idProduct 0xD001"
+        ) != 2:
+            usb_errors.append(
+                "init.recovery.usb.rc must keep exactly two upstream "
+                "combined-ADB idProduct writes"
+            )
+        if all_commands.count(
+            "write /config/usb_gadget/g1/UDC ${sys.usb.controller}"
+        ) != 2:
+            usb_errors.append(
+                "init.recovery.usb.rc must keep exactly two upstream "
+                "combined-ADB UDC writes"
+            )
+
+    if helper_errors or usb_errors:
+        report.fail(
+            "run-17 fastboot UDC retry validation failed: %s"
+            % "; ".join(helper_errors + usb_errors)
+        )
+    else:
+        report.ok(
+            "run-17 fastboot helper %s is a 0755 POSIX script with bounded "
+            "50x0.2s UDC retry, runtime sys.usb.controller, one UDC write and "
+            "no f1/product/state writes; %s defines the disabled oneshot "
+            "service and exact trigger"
+            % (RUN17_HELPER_REL, RUN17_USB_RC_REL)
+        )
+
+    # ---- Fastboot helper host tests.
+    fb_test_errors: List[str] = []
+    fb_test_text, _ = _run17_read_regular(
+        root, RUN17_FASTBOOT_TEST_REL, fb_test_errors
+    )
+    if fb_test_text is not None:
+        try:
+            compile(fb_test_text, RUN17_FASTBOOT_TEST_REL, "exec")
+        except SyntaxError as exc:
+            fb_test_errors.append("syntax error: %s" % exc)
+        for marker in (
+            "class FastbootBindHelperTests",
+            "class FastbootBindStaticContractTests",
+            "test_delayed_success_on_second_attempt",
+            "test_already_bound_exits_zero_without_writes",
+            "test_mode_change_during_retry_aborts_without_writing",
+            "test_controller_appears_late",
+            "test_controller_missing_from_udc_class_retries",
+            "test_timeout_on_unwritable_udc_is_bounded",
+            "test_usb_rc_service_trigger_and_no_duplicate_bind",
+        ):
+            if marker not in fb_test_text:
+                fb_test_errors.append("missing test marker: %s" % marker)
+    if fb_test_errors:
+        report.fail(
+            "run-17 fastboot helper tests invalid: %s"
+            % "; ".join(fb_test_errors)
+        )
+    else:
+        report.ok(
+            "run-17 %s covers delayed bind, already-bound, mode change, late "
+            "controller, bounded timeout and rc contract"
+            % RUN17_FASTBOOT_TEST_REL
+        )
+
+    # ---- OrangeFox 720x1600 theme patch tool.
+    theme_errors: List[str] = []
+    theme_text, theme_st = _run17_read_regular(
+        root, RUN17_THEME_TOOL_REL, theme_errors
+    )
+    if theme_st is not None and stat.S_ISREG(theme_st.st_mode):
+        mode = theme_st.st_mode & 0o777
+        if mode != 0o755:
+            theme_errors.append(
+                "%s mode %04o, expected 0755" % (RUN17_THEME_TOOL_REL, mode)
+            )
+        if theme_st.st_size == 0:
+            theme_errors.append("%s is empty" % RUN17_THEME_TOOL_REL)
+    if theme_text is not None:
+        try:
+            compile(theme_text, RUN17_THEME_TOOL_REL, "exec")
+        except SyntaxError as exc:
+            theme_errors.append("syntax error: %s" % exc)
+        for marker in (
+            "--check",
+            "--dry-run",
+            "os.replace",
+            "ET.fromstring",
+            "gui/theme/portrait_hdpi/resources/vars.xml",
+            "gui/theme/portrait_hdpi/pages/settings.xml",
+            "gui/theme/portrait_hdpi/pages/customization.xml",
+            "gui/theme/portrait_hdpi/pages/install.xml",
+            "gui/theme/portrait_hdpi/splash.xml",
+            "gui/pages.cpp",
+            "workshop_row_y",
+            "about_card_text_y",
+            "about_card_y",
+            "about_mtag_y",
+            "about_card_img_y",
+            "workshop_fox_caption_y",
+            "workshop_custom_caption_y",
+            "workshop_accent_caption_y",
+            "ext_time_tz_list_height",
+            "ext_time_options_y",
+            "ext_time_offset_y",
+            "ext_time_language_y",
+            "flash_confirm_partitionlist_h",
+            "flash_confirm_options_caption_y",
+            "flash_confirm_options_list_y",
+            "splash_resolution_height",
+            "pages_cpp_missing_height_guard",
+        ) + RUN17_THEME_MARKERS:
+            if marker not in theme_text:
+                theme_errors.append("missing tool marker: %s" % marker)
+    if theme_errors:
+        report.fail(
+            "run-17 theme patch tool invalid: %s" % "; ".join(theme_errors)
+        )
+    else:
+        report.ok(
+            "run-17 %s is a 0755 deterministic atomic idempotent patcher with "
+            "--check/--dry-run, exact upstream anchors for About, time zone, "
+            "theme workshop, flash-image confirm, splash height and "
+            "gui/pages.cpp guard" % RUN17_THEME_TOOL_REL
+        )
+
+    # ---- Theme patch tests.
+    theme_test_errors: List[str] = []
+    theme_test_text, _ = _run17_read_regular(
+        root, RUN17_THEME_TEST_REL, theme_test_errors
+    )
+    if theme_test_text is not None:
+        try:
+            compile(theme_test_text, RUN17_THEME_TEST_REL, "exec")
+        except SyntaxError as exc:
+            theme_test_errors.append("syntax error: %s" % exc)
+        for marker in (
+            "class PatchFoxThemeTests",
+            "test_dry_run_reports_but_does_not_modify",
+            "test_check_fails_on_pristine_then_passes_and_detects_drift",
+            "test_idempotent_second_run_does_not_rewrite",
+            "test_missing_anchor_fails_atomically_for_every_target",
+            "test_partial_patch_state_is_refused_without_writing",
+            "test_mixed_patched_and_pristine_tree_is_refused",
+            "test_about_cards_layout_fits_above_gesture_strip",
+            "test_workshop_rows_and_captions_fit_above_gesture_strip",
+            "test_regional_time_and_language_layout",
+            "test_flash_image_confirm_layout",
+            "test_splash_typo_and_pages_cpp_height_guard",
+            "test_upstream_reference_temp_copy",
+        ):
+            if marker not in theme_test_text:
+                theme_test_errors.append("missing test marker: %s" % marker)
+    if theme_test_errors:
+        report.fail(
+            "run-17 theme patch tests invalid: %s"
+            % "; ".join(theme_test_errors)
+        )
+    else:
+        report.ok(
+            "run-17 %s covers deterministic apply, idempotence, dry-run, "
+            "check drift, atomic failure, XML validity, layout coordinates, "
+            "splash/pages.cpp guard and upstream reference copy"
+            % RUN17_THEME_TEST_REL
+        )
+
+    # ---- Audit section 20.
+    audit_errors: List[str] = []
+    audit_text, _ = _run17_read_regular(root, RUN17_AUDIT_REL, audit_errors)
+    if audit_text is not None:
+        lines = audit_text.splitlines()
+        heading_index = None
+        for index, line in enumerate(lines):
+            if line.strip() == RUN17_AUDIT_HEADING:
+                heading_index = index
+                break
+        if heading_index is None:
+            report.fail(
+                "run-17 audit section 20 missing or mistitled "
+                "(expected %r)" % RUN17_AUDIT_HEADING
+            )
+        else:
+            section_lines: List[str] = []
+            for line in lines[heading_index + 1:]:
+                if line.startswith("## "):
+                    break
+                section_lines.append(line)
+            section_text = "\n".join(section_lines)
+            required_terms = (
+                "install_keyring",
+                "on init",
+                "Unable to find device keyring",
+                "fscrypt-provisioning",
+                "wrappedkey",
+                "sys.usb.controller",
+                "-19",
+                "ENODEV",
+                "rmx3834-usb-fastboot-bind",
+                "MAX_ATTEMPTS=50",
+                "INTERVAL=0.2",
+                "/config/usb_gadget/g1/UDC",
+                "f1",
+                "patch_fox_theme.py",
+                "ws_cards_y5",
+                "card4_y",
+                "card4_btn_y",
+                "h=\"1920\"",
+                "height=\"1920\"",
+                "if (height_res_attr)",
+                "gui/pages.cpp",
+                "tests/test_fastboot_bind_helper.py",
+                "tests/test_patch_fox_theme.py",
+                "720x1600",
+            )
+            missing_terms = [
+                term for term in required_terms if term not in section_text
+            ]
+            if not section_text.strip() or missing_terms:
+                report.fail(
+                    "run-17 audit section 20 is incomplete; missing: %s"
+                    % (
+                        ", ".join(missing_terms)
+                        if missing_terms
+                        else "content"
+                    )
+                )
+            else:
+                report.ok(
+                    "run-17 audit section 20 documents install_keyring/FBE "
+                    "keyring failure, fastboot UDC retry helper/service, "
+                    "720x1600 theme patch markers/tests and limitations"
+                )
+    if audit_errors and audit_text is None:
+        report.fail(
+            "run-17 audit missing: %s" % "; ".join(audit_errors)
+        )
+
+    # ---- Build script wiring.
+    build_script = root / "ci" / "build_orangefox.sh"
+    build_errors: List[str] = []
+    if not build_script.is_file():
+        build_errors.append("missing ci/build_orangefox.sh")
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            build_errors.append("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            if 'RUN_NUMBER="${RUN_NUMBER:-17}"' not in build_active:
+                build_errors.append("RUN_NUMBER default 17")
+            for marker in (
+                "patch_fox_theme",
+                "verify_run17_stage",
+                "RUN17_STATUS",
+                "RUN17_RESULT",
+                "fox_theme_patch:",
+                "run17_fbe_fastboot_ui_overlay:",
+                "run17_verify:",
+                "FOX_THEME_PATCHED.txt",
+                "tools/patch_fox_theme.py",
+                "theme patch applied and verified",
+                "install_keyring",
+                "rmx3834-usb-fastboot-bind.sh",
+                "service rmx3834-usb-fastboot-bind",
+                "if (height_res_attr) {",
+                "--check",
+            ):
+                if marker not in build_active:
+                    build_errors.append("missing marker %s" % marker)
+            if build_active.count("patch_fox_theme") < 2:
+                build_errors.append("patch_fox_theme definition and call")
+            if build_active.count("verify_run17_stage") < 2:
+                build_errors.append("verify_run17_stage definition and call")
+    if build_errors:
+        report.fail(
+            "run-17 build wiring invalid: %s" % "; ".join(build_errors)
+        )
+    else:
+        report.ok(
+            "run-17 ci/build_orangefox.sh defaults RUN_NUMBER to 17, applies "
+            "tools/patch_fox_theme.py with --check/FOX_THEME_PATCHED.txt, "
+            "defines/calls verify_run17_stage and records run-17 summary "
+            "fields"
+        )
+
+    # ---- GitHub Actions workflow wiring.
+    github_ci = root / ".github" / "workflows" / "build-orangefox.yml"
+    github_errors: List[str] = []
+    if not github_ci.is_file():
+        github_errors.append(
+            "missing .github/workflows/build-orangefox.yml"
+        )
+    else:
+        github_text = read_text_safe(github_ci)
+        if github_text is None:
+            github_errors.append(
+                ".github/workflows/build-orangefox.yml is unreadable or binary"
+            )
+        else:
+            github_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in github_text.splitlines()
+            )
+            if not re.search(
+                r'(?m)^\s*RUN_NUMBER:\s*["\']?17["\']?\s*$', github_active
+            ):
+                github_errors.append(
+                    '.github/workflows/build-orangefox.yml must define '
+                    'RUN_NUMBER: "17"'
+                )
+            for marker in (
+                "patch_fox_theme.py",
+                "FOX_THEME_PATCHED.txt",
+                "theme patch applied and verified",
+                "if (height_res_attr) {",
+                "install_keyring",
+                "rmx3834-usb-fastboot-bind.sh",
+                "service rmx3834-usb-fastboot-bind",
+                "twres",
+                "parse_rc_sections",
+                '<resolution width="1080" height="1920"/>',
+                "RUN14_RUN15_RUN16_RUN17_PAYLOAD_VERIFIED.txt",
+            ):
+                if marker not in github_active:
+                    github_errors.append(
+                        "workflow payload verification missing %s" % marker
+                    )
+    if github_errors:
+        report.fail(
+            "run-17 GitHub Actions workflow invalid: %s"
+            % "; ".join(github_errors)
+        )
+    else:
+        report.ok(
+            "run-17 .github/workflows/build-orangefox.yml defines "
+            'RUN_NUMBER "17", applies tools/patch_fox_theme.py and verifies '
+            "prepared install_keyring, fastboot helper/service and patched "
+            "720x1600 twres payload"
         )
 
 
@@ -4781,6 +5404,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run14_prop_override(root, report)
     check_run15_boot_hal(root, report)
     check_run16_boot_hal_provider(root, report)
+    check_run17_recovery_fixes(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

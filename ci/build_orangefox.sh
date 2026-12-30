@@ -4,7 +4,7 @@
 # Runs only from the manual `build-orangefox` GitLab CI job (never automatic
 # on push or merge request).  It reproduces the former GitHub Actions build
 # job with GitLab CI variables:
-#   RUN_NUMBER                     internal build number (default 16)
+#   RUN_NUMBER                     internal build number (default 17)
 #   RUN_ATTEMPT                    internal attempt suffix (default 1)
 #   REFERENCE_VENDOR_BOOT_URL      optional HTTPS stock vendor_boot URL
 #   OF_DEFAULT_KEYMASTER_VERSION   optional KeyMint version, empty by default
@@ -36,7 +36,18 @@
 # minimal one-line vendor/etc/selinux/vendor_hwservice_contexts label for
 # vendor.sprd.hardware.boot::IBootControl -> hal_bootctl_hwservice.  The build
 # verifies the prepared wrapper ELF/size/SHA-256, rc, hwservice label and
-# stock boot impl in verify_run16_stage.
+# stock boot impl in verify_run16_stage.  Run-17 adds three fixes: a single
+# install_keyring under on init in recovery/root/init.recovery.common.rc so
+# the fscrypt-provisioning keyring exists before vold; the fastboot-only
+# bounded configfs UDC bind retry helper
+# recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh with disabled oneshot
+# service rmx3834-usb-fastboot-bind in recovery/root/init.recovery.usb.rc; and
+# tools/patch_fox_theme.py applied to the synced bootable/recovery tree to fix
+# over-1600 OrangeFox stock-theme layouts on the 720x1600 panel, the
+# splash.xml h="1920" typo and a missing-height guard in gui/pages.cpp.  The
+# patch writes FOX_THEME_PATCHED.txt and verify_run17_stage checks the
+# prepared install_keyring, executable fastboot helper/service and patched
+# theme payload.
 # The default GitLab.com shared runner may not have enough disk or RAM or the
 # long job timeout needed for a full AOSP/OrangeFox build; the capacity check
 # fails before syncing when that is the case.  See README.md.
@@ -50,7 +61,7 @@ ARTIFACTS_DIR="${RMX3834_CI_ARTIFACTS_DIR:-$REPO_ROOT/artifacts}"
 DEVICE_DEST="$WORK_ROOT/workspace/device/realme/RMX3834"
 OUT_DIR="$WORK_ROOT/workspace/out/target/product/RMX3834"
 
-RUN_NUMBER="${RUN_NUMBER:-16}"
+RUN_NUMBER="${RUN_NUMBER:-17}"
 RUN_ATTEMPT="${RUN_ATTEMPT:-1}"
 REFERENCE_VENDOR_BOOT_URL="${REFERENCE_VENDOR_BOOT_URL:-}"
 OF_DEFAULT_KEYMASTER_VERSION="${OF_DEFAULT_KEYMASTER_VERSION:-}"
@@ -67,6 +78,8 @@ RUN15_STATUS=0
 RUN15_RESULT="not run"
 RUN16_STATUS=0
 RUN16_RESULT="not run"
+RUN17_STATUS=0
+RUN17_RESULT="not run"
 BUILD_RESULT="not run"
 REF_VERIFY_DONE=0
 FINALIZE_DONE=0
@@ -86,7 +99,7 @@ fail() {
 
 validate_inputs() {
   if ! [[ "$RUN_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
-    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 16)"
+    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 17)"
   fi
   if ! [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]; then
     fail "RUN_ATTEMPT must be a positive integer (1-10 digits, default 1)"
@@ -459,6 +472,87 @@ PY
   if [ -f "$legacy" ]; then
     echo "WARNING: issue_atomic/graphics_drm.cpp exists in the device tree but is NOT copied or applied; the audited run-8/run-11 patch edits upstream minuitwrp/graphics_drm.cpp instead." >&2
   fi
+}
+
+patch_fox_theme() {
+  echo "== Apply RMX3834 run-17 fox_12.1 720x1600 theme patch =="
+  local theme_root="$WORK_ROOT/workspace/bootable/recovery"
+  local vars="$theme_root/gui/theme/portrait_hdpi/resources/vars.xml"
+  local settings="$theme_root/gui/theme/portrait_hdpi/pages/settings.xml"
+  local customization="$theme_root/gui/theme/portrait_hdpi/pages/customization.xml"
+  local install="$theme_root/gui/theme/portrait_hdpi/pages/install.xml"
+  local splash="$theme_root/gui/theme/portrait_hdpi/splash.xml"
+  local pages_cpp="$theme_root/gui/pages.cpp"
+  local rel
+  for rel in \
+    gui/theme/portrait_hdpi/resources/vars.xml \
+    gui/theme/portrait_hdpi/pages/settings.xml \
+    gui/theme/portrait_hdpi/pages/customization.xml \
+    gui/theme/portrait_hdpi/pages/install.xml \
+    gui/theme/portrait_hdpi/splash.xml \
+    gui/pages.cpp; do
+    if [ ! -s "$theme_root/$rel" ]; then
+      fail "Synced OrangeFox tree is missing $rel"
+    fi
+  done
+  local patch_tool="$REPO_ROOT/tools/patch_fox_theme.py"
+  if [ ! -f "$patch_tool" ]; then
+    patch_tool="$DEVICE_DEST/tools/patch_fox_theme.py"
+  fi
+  if [ ! -f "$patch_tool" ]; then
+    fail "tools/patch_fox_theme.py not found in the checked-out device tree"
+  fi
+  mkdir -p "$ARTIFACTS_DIR"
+  local log="$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt"
+  local before after
+  before=$(sha256sum "$vars" "$settings" "$customization" "$install" "$splash" "$pages_cpp" | awk '{print $1}' | paste -sd, -)
+  {
+    echo "fox_12.1 720x1600 theme patched with tools/patch_fox_theme.py"
+    echo "theme_root: $theme_root"
+    echo "patch_tool: $patch_tool"
+    echo "sha256_before: $before"
+  } > "$log"
+  if ! python3 "$patch_tool" "$theme_root" >> "$log" 2>&1; then
+    cat "$log" >&2
+    fail "tools/patch_fox_theme.py failed"
+  fi
+  if ! python3 "$patch_tool" --check "$theme_root" >> "$log" 2>&1; then
+    cat "$log" >&2
+    fail "tools/patch_fox_theme.py --check failed after patch"
+  fi
+  after=$(sha256sum "$vars" "$settings" "$customization" "$install" "$splash" "$pages_cpp" | awk '{print $1}' | paste -sd, -)
+  echo "sha256_after: $after" >> "$log"
+  for marker in \
+    '<variable name="ws_cards_y5" value="%cutout_w%+1380"/>' \
+    '<variable name="card4_btn_y" value="1432+%cutout_w%"/>'; do
+    if ! grep -qF "$marker" "$vars"; then
+      fail "Patched vars.xml missing expected run-17 marker: $marker"
+    fi
+  done
+  if ! grep -qF '<placement x="0" y="%row1_2_y%" w="%screen_w%" h="540"/>' "$settings" \
+    || ! grep -qF '<placement x="%gl_text_x%" y="916"/>' "$settings"; then
+    fail "Patched settings.xml missing expected run-17 timezone markers"
+  fi
+  local caption
+  for caption in 286 560 816; do
+    if ! grep -qF "<placement x=\"%col1_x%\" y=\"${caption}\" />" "$customization"; then
+      fail "Patched customization.xml missing expected run-17 workshop caption y=${caption}"
+    fi
+  done
+  if ! grep -qF '<placement x="0" y="%row2_2a_y%" w="%screen_w%" h="360"/>' "$install"; then
+    fail "Patched install.xml missing expected run-17 flash-image list height"
+  fi
+  if ! grep -qF '<resolution width="1080" height="1920"/>' "$splash"; then
+    fail "Patched splash.xml missing height=\"1920\" resolution"
+  fi
+  if grep -qF 'h="1920"' "$splash" || grep -qF 'resizing' "$splash"; then
+    fail "Patched splash.xml still has h= typo or unexpected resizing"
+  fi
+  if ! grep -qF 'if (height_res_attr) {' "$pages_cpp"; then
+    fail "Patched gui/pages.cpp missing run-17 missing-height guard"
+  fi
+  echo "fox_12.1 720x1600 theme patch applied and verified" >> "$log"
+  echo "fox_12.1 720x1600 theme patch applied and verified"
 }
 
 prepare_workspace_stubs() {
@@ -1012,6 +1106,382 @@ print(
 PY
 }
 
+verify_run17_stage() {
+  echo "== Verify run-17 FBE keyring, fastboot UDC retry helper and theme payload =="
+  local root_dir="$OUT_DIR/recovery/root"
+  local workspace_recovery="$WORK_ROOT/workspace/bootable/recovery"
+  local theme_tool="$REPO_ROOT/tools/patch_fox_theme.py"
+  if [ ! -f "$theme_tool" ]; then
+    theme_tool="$DEVICE_DEST/tools/patch_fox_theme.py"
+  fi
+  if [ ! -f "$theme_tool" ]; then
+    echo "ERROR: tools/patch_fox_theme.py not found for run-17 verification" >&2
+    return 1
+  fi
+  if [ ! -f "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt" ]; then
+    echo "ERROR: missing run-17 theme patch log FOX_THEME_PATCHED.txt" >&2
+    return 1
+  fi
+  if ! python3 "$theme_tool" --check "$workspace_recovery"; then
+    echo "ERROR: patched workspace theme tree failed patch_fox_theme.py --check" >&2
+    return 1
+  fi
+  python3 - "$root_dir" "$workspace_recovery" <<'PY'
+import os
+import stat
+import sys
+import xml.etree.ElementTree as ET
+
+root_dir, workspace_recovery = sys.argv[1:3]
+errors = []
+
+
+def read_text(path, label):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        errors.append("missing prepared %s: %s" % (label, exc))
+        return None, None
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        errors.append("prepared %s is not a regular non-symlink file" % label)
+        return None, st
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        errors.append("cannot read prepared %s: %s" % (label, exc))
+        return None, st
+    if b"\x00" in data:
+        errors.append("prepared %s contains NUL bytes" % label)
+        return None, st
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        errors.append("prepared %s is not UTF-8" % label)
+        return None, st
+    return text, st
+
+
+def parse_rc_sections(text):
+    sections = []
+    current = None
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[:1].isspace():
+            current = {
+                "header": raw.strip(),
+                "commands": [],
+            }
+            sections.append(current)
+        elif current is not None:
+            current["commands"].append(raw.strip())
+    return sections
+
+
+# 1) FBE keyring fix: exactly one install_keyring, first command under on init.
+common_text, _ = read_text(
+    os.path.join(root_dir, "init.recovery.common.rc"),
+    "init.recovery.common.rc",
+)
+if common_text is not None:
+    sections = parse_rc_sections(common_text)
+    install_hits = []
+    for section in sections:
+        for command in section["commands"]:
+            normalized = " ".join(command.split())
+            if (
+                normalized == "install_keyring"
+                or normalized.startswith("install_keyring ")
+            ):
+                install_hits.append((section["header"], normalized))
+    if len(install_hits) != 1:
+        errors.append(
+            "prepared init.recovery.common.rc must contain exactly one active "
+            "install_keyring command (found %d: %r)"
+            % (len(install_hits), install_hits)
+        )
+    elif install_hits[0] != ("on init", "install_keyring"):
+        errors.append(
+            "prepared init.recovery.common.rc install_keyring must be a bare "
+            "command under on init (found %r)" % (install_hits[0],)
+        )
+    on_init = [s for s in sections if s["header"] == "on init"]
+    if len(on_init) != 1:
+        errors.append(
+            "prepared init.recovery.common.rc must have exactly one on init "
+            "section (found %d)" % len(on_init)
+        )
+    else:
+        commands = [
+            " ".join(command.split()) for command in on_init[0]["commands"]
+        ]
+        if not commands or commands[0] != "install_keyring":
+            errors.append(
+                "prepared init.recovery.common.rc must have install_keyring "
+                "as the first command under on init"
+            )
+
+# 2) Fastboot-only bounded configfs UDC bind retry helper + rc service/trigger.
+helper_rel = "system/bin/rmx3834-usb-fastboot-bind.sh"
+helper_text, helper_st = read_text(
+    os.path.join(root_dir, helper_rel), helper_rel
+)
+if helper_st is not None:
+    mode = helper_st.st_mode & 0o777
+    if mode != 0o755:
+        errors.append("prepared fastboot helper mode %04o, expected 0755" % mode)
+    if helper_st.st_size == 0:
+        errors.append("prepared fastboot helper is empty")
+if helper_text is not None:
+    if not helper_text.startswith("#!/system/bin/sh\n"):
+        errors.append("prepared fastboot helper lacks #!/system/bin/sh shebang")
+    if "\r\n" in helper_text:
+        errors.append("prepared fastboot helper has CRLF line endings")
+    if not helper_text.endswith("\n"):
+        errors.append("prepared fastboot helper is not newline-terminated")
+    active_lines = [
+        line for line in helper_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    active = "\n".join(active_lines)
+    for marker in (
+        "getprop sys.usb.controller",
+        "sys.usb.state",
+        "sys.usb.config",
+        "sys.usb.configfs",
+        "sys.usb.ffs.ready",
+        "UDC_PATH=${RMX3834_USB_UDC_PATH:-/config/usb_gadget/g1/UDC}",
+        "UDC_CLASS_DIR=${RMX3834_USB_UDC_CLASS_DIR:-/sys/class/udc}",
+        'log -t "$TAG"',
+        "MAX_ATTEMPTS=50",
+        "INTERVAL=0.2",
+    ):
+        if marker not in active:
+            errors.append("prepared fastboot helper missing marker: %s" % marker)
+    if active.count('> "$UDC_PATH"') != 1:
+        errors.append("prepared fastboot helper must have exactly one UDC write")
+    for forbidden in (
+        "idProduct",
+        "idVendor",
+        "symlink",
+        "/f1",
+        "configs/b.1",
+        "musb-hdrc",
+    ):
+        if forbidden in active:
+            errors.append(
+                "prepared fastboot helper must not touch or hardcode %s"
+                % forbidden
+            )
+
+usb_rc_text, _ = read_text(
+    os.path.join(root_dir, "init.recovery.usb.rc"),
+    "init.recovery.usb.rc",
+)
+if usb_rc_text is not None:
+    sections = parse_rc_sections(usb_rc_text)
+    svc_header = (
+        "service rmx3834-usb-fastboot-bind /system/bin/sh "
+        "/system/bin/rmx3834-usb-fastboot-bind.sh"
+    )
+    svc_blocks = [
+        s for s in sections
+        if s["header"].startswith("service rmx3834-usb-fastboot-bind ")
+    ]
+    if len(svc_blocks) != 1:
+        errors.append(
+            "prepared init.recovery.usb.rc must define exactly one helper "
+            "service (found %d)" % len(svc_blocks)
+        )
+    else:
+        block = svc_blocks[0]
+        if block["header"] != svc_header:
+            errors.append(
+                "prepared helper service header %r != expected %r"
+                % (block["header"], svc_header)
+            )
+        expected_options = [
+            "user root",
+            "group root system",
+            "disabled",
+            "oneshot",
+            "seclabel u:r:recovery:s0",
+        ]
+        if block["commands"] != expected_options:
+            errors.append(
+                "prepared helper service options %r != expected %r"
+                % (block["commands"], expected_options)
+            )
+    trigger = (
+        "on property:sys.usb.state=fastboot && "
+        "property:sys.usb.config=fastboot && "
+        "property:sys.usb.ffs.ready=1 && property:sys.usb.configfs=1"
+    )
+    triggers = [s for s in sections if s["header"] == trigger]
+    if len(triggers) != 1:
+        errors.append(
+            "prepared init.recovery.usb.rc must have exactly one fastboot "
+            "helper trigger (found %d)" % len(triggers)
+        )
+    elif triggers[0]["commands"] != ["start rmx3834-usb-fastboot-bind"]:
+        errors.append(
+            "prepared helper trigger actions %r != expected single start"
+            % (triggers[0]["commands"],)
+        )
+    active_lines = [
+        line.strip()
+        for line in usb_rc_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if any("/sys/class/android_usb" in line for line in active_lines):
+        errors.append(
+            "prepared init.recovery.usb.rc references legacy android_usb"
+        )
+    if sum(
+        1 for line in active_lines
+        if line.startswith("write /config/usb_gadget/g1/idProduct ")
+    ) != 2:
+        errors.append(
+            "prepared init.recovery.usb.rc must keep exactly two upstream "
+            "combined-ADB idProduct bind actions"
+        )
+    if sum(
+        1 for line in active_lines
+        if line.startswith("write /config/usb_gadget/g1/UDC ")
+    ) != 2:
+        errors.append(
+            "prepared init.recovery.usb.rc must keep exactly two upstream "
+            "combined-ADB UDC writes"
+        )
+
+# 3) Patched OrangeFox theme payload in prepared twres and workspace pages.cpp.
+twres_dir = os.path.join(root_dir, "twres")
+theme_relpaths = (
+    "resources/vars.xml",
+    "pages/settings.xml",
+    "pages/customization.xml",
+    "pages/install.xml",
+    "splash.xml",
+)
+theme_texts = {}
+for rel in theme_relpaths:
+    text, _ = read_text(os.path.join(twres_dir, rel), "twres/" + rel)
+    theme_texts[rel] = text
+    if text is not None:
+        try:
+            ET.fromstring(text)
+        except ET.ParseError as exc:
+            errors.append("prepared twres/%s is not well formed XML: %s" % (rel, exc))
+
+expected_markers = {
+    "resources/vars.xml": (
+        '<variable name="ws_cards_y1" value="%cutout_w%+430"/>',
+        '<variable name="ws_cards_y2" value="%cutout_w%+690"/>',
+        '<variable name="ws_cards_y3" value="%cutout_w%+940"/>',
+        '<variable name="ws_cards_y4" value="%cutout_w%+1160"/>',
+        '<variable name="ws_cards_y5" value="%cutout_w%+1380"/>',
+        '<variable name="card1_y" value="516+%cutout_w%"/>',
+        '<variable name="card2_y" value="744+%cutout_w%"/>',
+        '<variable name="card3_y" value="972+%cutout_w%"/>',
+        '<variable name="card4_y" value="1200+%cutout_w%"/>',
+        '<variable name="card4_btn_y" value="1432+%cutout_w%"/>',
+        '<variable name="cardtxt_1" value="624+%cutout_w%"/>',
+        '<variable name="cardtxt_7" value="1308+%cutout_w%"/>',
+        '<variable name="card_img4_y" value="1248+%cutout_w%"/>',
+    ),
+    "pages/settings.xml": (
+        '<placement x="0" y="%row1_2_y%" w="%screen_w%" h="540"/>',
+        '<placement x="%gl_text_x%" y="916"/>',
+        '<placement x="0" y="966" w="%screen_w%" h="%lb_group_l2%"/>',
+        '<placement x="%gl_text_x%" y="1246"/>',
+        '<placement x="%gl_text_x%" y="1296"/>',
+        '<placement x="%gl_text_x%" y="1390"/>',
+        '<placement x="%gl_text_x%" y="1440"/>',
+    ),
+    "pages/customization.xml": (
+        '<placement x="%col1_x%" y="286" />',
+        '<placement x="%col1_x%" y="560" />',
+        '<placement x="%col1_x%" y="816" />',
+    ),
+    "pages/install.xml": (
+        '<placement x="0" y="%row2_2a_y%" w="%screen_w%" h="360"/>',
+        '<placement x="%col1_x_caption%" y="950"/>',
+        '<placement x="0" y="995" w="%screen_w%" h="%lb_l1%"/>',
+    ),
+    "splash.xml": (
+        '<resolution width="1080" height="1920"/>',
+    ),
+}
+old_markers = {
+    "resources/vars.xml": (
+        '<variable name="ws_cards_y5" value="%cutout_w%+1720"/>',
+        '<variable name="card4_y" value="1440+%cutout_w%"/>',
+        '<variable name="card4_btn_y" value="1604+%cutout_w%"/>',
+    ),
+    "pages/settings.xml": (
+        '<placement x="0" y="%row1_2_y%" w="%screen_w%" h="%lb_group_l7%"/>',
+        '<placement x="%gl_text_x%" y="%row5_2a_y%"/>',
+        '<placement x="%gl_text_x%" y="%row8_2a_y%"/>',
+    ),
+    "pages/customization.xml": (
+        '<placement x="%col1_x%" y="%row1_1_y%" />',
+        '<placement x="%col1_x%" y="%row3_1_y%" />',
+        '<placement x="%col1_x%" y="%row5_1_y%" />',
+    ),
+    "pages/install.xml": (
+        '<placement x="0" y="%row2_2a_y%" w="%screen_w%" h="%options_list_num_2%"/>',
+        '<placement x="%col1_x_caption%" y="%row7_3_y%"/>',
+        '<placement x="0" y="%row8_1_y%" w="%screen_w%" h="%lb_l1%"/>',
+    ),
+}
+for rel, markers in expected_markers.items():
+    text = theme_texts.get(rel)
+    if text is None:
+        continue
+    for marker in markers:
+        if marker not in text:
+            errors.append("prepared twres/%s missing marker: %s" % (rel, marker))
+for rel, markers in old_markers.items():
+    text = theme_texts.get(rel)
+    if text is None:
+        continue
+    for marker in markers:
+        if marker in text:
+            errors.append("prepared twres/%s still has old marker: %s" % (rel, marker))
+splash_text = theme_texts.get("splash.xml")
+if splash_text:
+    if 'h="1920"' in splash_text:
+        errors.append('prepared twres/splash.xml still has malformed h="1920"')
+    if "resizing" in splash_text:
+        errors.append("prepared twres/splash.xml unexpectedly has resizing")
+
+pages_text, _ = read_text(
+    os.path.join(workspace_recovery, "gui", "pages.cpp"),
+    "workspace gui/pages.cpp",
+)
+if pages_text is not None:
+    if pages_text.count("if (height_res_attr) {") != 1:
+        errors.append(
+            "patched workspace gui/pages.cpp must contain exactly one "
+            "if (height_res_attr) missing-height guard"
+        )
+
+if errors:
+    print(
+        "ERROR: run-17 recovery fixes verification failed: %s"
+        % "; ".join(errors),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(
+    "run-17 recovery fixes verified: install_keyring under on init, "
+    "executable fastboot UDC retry helper with disabled oneshot service and "
+    "trigger, patched 720x1600 theme payload and pages.cpp guard"
+)
+PY
+}
+
 inspect_outputs_stage() {
   echo "== Inspect build outputs (unpack_bootimg / avbtool) =="
   shopt -s nullglob
@@ -1216,6 +1686,18 @@ stock SPRD descriptor and boot-hal-1-2 exited with status 1 while /data
 stayed unmounted); run-16 targets that descriptor mismatch and the
 unlabeled hwservice with the stock SPRD wrapper, updated rc and minimal
 vendor_hwservice_contexts label pending build and hardware testing.
+Run-17 adds three fixes: a single install_keyring under on init in
+recovery/root/init.recovery.common.rc so init creates the fscrypt
+keyring before vold (run-16 logs showed 'Unable to find device
+keyring' and vold wrappedkey fallback), a fastboot-only bounded
+configfs UDC bind retry helper recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh
+with disabled oneshot service rmx3834-usb-fastboot-bind in
+recovery/root/init.recovery.usb.rc (the upstream configfs bind is
+one-shot and can fail -19 before the UDC is ready), and
+tools/patch_fox_theme.py applied to the synced bootable/recovery tree
+to fix over-1600 OrangeFox stock-theme layouts on the 720x1600 panel,
+the splash.xml h="1920" typo and a missing-height guard in
+gui/pages.cpp. Run-17 awaits build and hardware testing.
 EOF
   local reference_requested="not requested"
   if [ "$HAS_REFERENCE" = "true" ]; then
@@ -1244,6 +1726,27 @@ EOF
     else
       drm_blank_guard="missing marker (see GRAPHICS_DRM_PATCHED.txt)"
     fi
+  fi
+  local fox_theme_patch="not applied"
+  if [ -f "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt" ]; then
+    if grep -qF 'theme patch applied and verified' "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt"; then
+      fox_theme_patch="applied (see FOX_THEME_PATCHED.txt)"
+    else
+      fox_theme_patch="incomplete (see FOX_THEME_PATCHED.txt)"
+    fi
+  fi
+  local run17_overlay="incomplete (run validate job)"
+  local run17_fbe_rc="$REPO_ROOT/recovery/root/init.recovery.common.rc"
+  local run17_usb_rc="$REPO_ROOT/recovery/root/init.recovery.usb.rc"
+  local run17_helper="$REPO_ROOT/recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh"
+  local run17_theme_tool="$REPO_ROOT/tools/patch_fox_theme.py"
+  if [ -f "$run17_fbe_rc" ] \
+    && [ -x "$run17_helper" ] \
+    && [ -f "$run17_usb_rc" ] \
+    && [ -f "$run17_theme_tool" ] \
+    && grep -Eq '^[[:space:]]*install_keyring[[:space:]]*$' "$run17_fbe_rc" \
+    && grep -qF 'service rmx3834-usb-fastboot-bind ' "$run17_usb_rc"; then
+    run17_overlay="present (validated by ci/validate_static.py)"
   fi
   local run11_overlay="incomplete (run validate job)"
   local run11_required=(
@@ -1338,6 +1841,7 @@ EOF
     echo "diag_payload_verify: ${DIAG_RESULT:-not run}"
     echo "graphics_drm_patch: ${graphics_patch}"
     echo "drm_blank_state_guard: ${drm_blank_guard}"
+    echo "fox_theme_patch: ${fox_theme_patch}"
     echo "run11_vintf_selinux_ueventd_overlay: ${run11_overlay}"
     echo "run12_linkerconfig_env_selinux_boot_overlay: ${run12_overlay}"
     echo "run14_patchlevel_prop_override: present (validated by ci/validate_static.py)"
@@ -1346,6 +1850,8 @@ EOF
     echo "run15_boot_hal_compat_verify: ${RUN15_RESULT}"
     echo "run16_boot_hal_provider: ${run16_overlay}"
     echo "run16_boot_hal_verify: ${RUN16_RESULT}"
+    echo "run17_fbe_fastboot_ui_overlay: ${run17_overlay}"
+    echo "run17_verify: ${RUN17_RESULT}"
     echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
     echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
     echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"
@@ -1442,6 +1948,7 @@ main() {
   place_device_tree
   download_reference_vendor_boot
   patch_graphics_drm
+  patch_fox_theme
   prepare_workspace_stubs
 
   set +e
@@ -1533,6 +2040,22 @@ main() {
     RUN16_RESULT="skipped (build failed)"
   fi
 
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    set +e
+    ( set -euo pipefail; verify_run17_stage )
+    RUN17_STATUS=$?
+    set -e
+    if [ "$RUN17_STATUS" -eq 0 ]; then
+      RUN17_RESULT="passed (prepared install_keyring, fastboot UDC retry helper/service and patched 720x1600 theme payload verified)"
+    else
+      RUN17_RESULT="failed (exit ${RUN17_STATUS})"
+      echo "ERROR: run-17 FBE/fastboot/theme verification failed" >&2
+    fi
+  else
+    RUN17_STATUS=0
+    RUN17_RESULT="skipped (build failed)"
+  fi
+
   set +e
   finalize_artifacts
   FINALIZE_STATUS=$?
@@ -1546,13 +2069,14 @@ main() {
     || [ "$RUN14_STATUS" -ne 0 ] \
     || [ "$RUN15_STATUS" -ne 0 ] \
     || [ "$RUN16_STATUS" -ne 0 ] \
+    || [ "$RUN17_STATUS" -ne 0 ] \
     || [ "$FINALIZE_STATUS" -ne 0 ]; then
     overall=1
   fi
   if [ "$overall" -eq 0 ]; then
     echo "== Build job succeeded: OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT} =="
   else
-    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, run15_verify=${RUN15_STATUS}, run16_verify=${RUN16_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
+    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, run15_verify=${RUN15_STATUS}, run16_verify=${RUN16_STATUS}, run17_verify=${RUN17_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
   fi
   exit "$overall"
 }

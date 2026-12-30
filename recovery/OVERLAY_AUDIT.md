@@ -2479,3 +2479,149 @@ init: Service 'boot-hal-1-2' (pid ...) exited with status 1
   `/odm/firmware/gatekeeper.elf` is present, but the stock userspace TAM
   loader (`vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads
   `com.android.trusty.gatekeeper` from `gatekeeper.elf` is missing.
+
+## 20. Run-17 FBE keyring, fastboot UDC retry and 720x1600 UI patch
+
+Run 17 targets the three remaining run-16 hardware issues: FBE user-storage
+decryption, fastbootd server detection and over-1600 OrangeFox theme layouts.
+The run-16 build booted with the stock SPRD HIDL boot wrapper registered,
+`/metadata` and `/data` (metadata-encrypted, `/dev/block/dm-14`) mounted, and
+the OrangeFox UI loaded; FBE keys, fastbootd USB binding and a few fixed
+720x1600 theme pages still failed.
+
+### 20.1 FBE keyring fix (`init.recovery.common.rc`)
+
+- Run-16 live logs (`logcat.txt`, `recovery.log`): vold reached metadata
+  decryption and KeyMint keyblob cmds 4/8/12 and the raw DE-key ioctl
+  `0xC0506617` succeeded, then `keyctl_search(-3, "keyring", "fscrypt", 0)`
+  returned `ENOKEY` with `Unable to find device keyring`; `installKey` failed
+  and vold retried wrappedkey, whose KeyMint cmd24 `-33` was only secondary.
+- Root cause: the built init binary already supports and links the
+  `install_keyring` builtin (with `libkeyutils.so`), but the recovered init rc
+  never invoked it, so the fscrypt session keyring did not exist before
+  recovery/vold ran.
+- Fix: `recovery/root/init.recovery.common.rc` adds exactly one active bare
+  `install_keyring` as the first command under `on init` (line 32). No init
+  rebuild, linker config, fstab, KeyMint, SELinux or TAM/gatekeeper change is
+  made. Expected logs are `Keyring created with id ...` /
+  `Command 'install_keyring' succeeded` and `Added fscrypt-provisioning
+  key`; no `Unable to find device keyring`, no wrappedkey fallback and no
+  KeyMint cmd24 `-33`.
+- Hardware acceptance: `/data/media` is readable and user storage decrypts
+  after the keyring is created; gatekeeper/TAM stays unchanged unless CE or
+  credential unlock still fails after the DE keyring fix.
+
+### 20.2 Fastboot-only bounded configfs UDC bind retry
+
+- Run-16 fastbootd was not detected on the PC. Audit of OrangeFox
+  `init.rc` and run-16 logs showed the upstream fastboot configfs bind action
+  writes the UDC once; during early musb bring-up that write can fail `-19`
+  (`ENODEV`), yet the action still sets `sys.usb.state=fastboot`. Normal ADB
+  recovers only because `service.adb.root` restarts adbd, re-triggering
+  `sys.usb.ffs.ready=1` and a second bind about 5 s later. The stale static
+  `system.prop` controller ending in `.0.auto` is not causal: the runtime
+  `sys.usb.controller` is used by the bind path. DRM `-22` is display-only.
+- Fix: new executable POSIX helper
+  `recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh` (mode `0755`) reads
+  the runtime `sys.usb.controller` property from `getprop` and retries only
+  the final write to `/config/usb_gadget/g1/UDC` with bounded
+  `MAX_ATTEMPTS=50` and `INTERVAL=0.2` (~10 s). It exits when the mode is no
+  longer fastboot, when the UDC is already bound, or when the controller
+  appears in `/sys/class/udc`; every write attempt is logged with tag
+  `rmx3834-usb-fastboot`. It has exactly one UDC write, never touches `f1`,
+  `idProduct`, `idVendor`, configuration/symlink/state attributes, never
+  unbinds and never hardcodes the controller.
+- `recovery/root/init.recovery.usb.rc` adds the disabled oneshot service
+  `rmx3834-usb-fastboot-bind` running `/system/bin/sh
+  /system/bin/rmx3834-usb-fastboot-bind.sh` with `user root`, `group root
+  system` and recovery seclabel, triggered only after the upstream state:
+  `on property:sys.usb.state=fastboot && property:sys.usb.config=fastboot &&
+  property:sys.usb.ffs.ready=1 && property:sys.usb.configfs=1` starts the
+  helper. The upstream developer-only combined-ADB `idProduct`/UDC actions
+  remain the sole binders of product/configuration/symlink/state.
+- Host tests: `tests/test_fastboot_bind_helper.py` covers delayed success,
+  already bound, mode change before/during retry, late controller, missing
+  `/sys/class/udc` entry, bounded timeout, missing gadget, untouched
+  pre-existing links/attributes, logger failure, and the rc service/trigger
+  contract without duplicate binds.
+
+### 20.3 OrangeFox 720x1600 theme layout patch
+
+- Run-16 rendered on a 720x1600 panel. The stock OrangeFox `fox_12.1`
+  `portrait_hdpi` theme is authored at 1080x1920 and keeps stock height
+  scaling 1.0 because `ui.xml`/`splash.xml` omit `resizing` (gopartner's
+  0.833333 value is TWRP 3.7.1, not this fox_12.1 behavior). Width scale is
+  720/1080. Fixed coordinates above 1600 and the About card4 background at
+  `card4_y=1440+%cutout_w%` with a 224 px scaled card height overflow the
+  visible area and get covered by the bottom gesture strip (1552..1600).
+  `OF_SCREEN_W/H` stay 720/1600; no global `resizing="1"` is added.
+- `tools/patch_fox_theme.py` is a deterministic, exact-match anchored,
+  atomic (same-directory temp files + `os.replace`), idempotent CI patcher
+  applied to the synced `bootable/recovery` tree after `patch_graphics_drm`.
+  It supports `--check` and `--dry-run`, updates only upstream
+  `gui/theme/portrait_hdpi` files and `gui/pages.cpp`, and leaves shared
+  variables used by other pages untouched:
+  - Settings -> About (`vars.xml`): workshop row/card variables
+    `ws_cards_y1..ws_cards_y5` -> 430/690/940/1160/1380; About
+    `card1_y..card4_y` -> 516/744/972/1200 (including `card4_y` and
+    `ws_cards_y5` above the gesture strip), `card4_btn_y` -> 1432; images
+    564/792/1020/1248, maintainer chips 552/780/1008 and card text
+    624/676/852/904/1080/1132/1308 all end above the gesture strip.
+  - Settings -> Time zone/language (`pages/settings.xml`): timezone list
+    height `h="540"`, options caption y=916 and options list y=966
+    (`%lb_group_l2%`=260), offset caption/value y=1246/1296 and language
+    caption/value y=1390/1440.
+  - Customization -> Theme workshop (`pages/customization.xml`): rows moved
+    to 430/690/940/1160/1380 with captions at y=286/560/816.
+  - Install -> flash-image confirm (`pages/install.xml`): partition list
+    `h="360"`, conditional VAB caption y=950 and listbox y=995
+    (`%lb_l1%`=90) in the free area before the advanced button.
+  - `splash.xml`: malformed resolution attribute `h="1920"` is fixed to
+    `height="1920"` without adding `resizing`.
+  - `gui/pages.cpp`: adds the defensive missing-height guard
+    `if (height_res_attr) {` under `if (resize_attr)` so a missing height
+    attribute falls back to `screen_original_h` instead of a null
+    dereference; behavior with a valid height attribute is unchanged.
+- Tests: `tests/test_patch_fox_theme.py` covers expected file specs and
+  upstream anchors, successful atomic apply/report/XML parsing, idempotent
+  second run, `--dry-run`, `--check` pristine/drift detection, atomic
+  failure on every missing/ambiguous anchor, partial/mixed tree refusal,
+  layout coordinate assertions for About, workshop, regional time/language
+  and flash-image confirm, splash typo/pages.cpp guard, and a real upstream
+  `origin/fox_12.1` temp-copy test. Visual hardware confirmation of the
+  affected OrangeFox pages remains required.
+
+### 20.4 Wiring, validation and limitations
+
+- `ci/build_orangefox.sh` defaults `RUN_NUMBER` to 17, applies
+  `tools/patch_fox_theme.py` with `--check` and writes
+  `FOX_THEME_PATCHED.txt` with before/after hashes and markers, and defines
+  and calls `verify_run17_stage` (`RUN17_STATUS`/`RUN17_RESULT`) to inspect
+  the prepared root: `install_keyring` under `on init` in
+  `init.recovery.common.rc`, the executable helper and exact service/trigger
+  in `init.recovery.usb.rc`, and patched theme markers in prepared
+  `twres/{resources/vars.xml,pages/settings.xml,pages/customization.xml,pages/install.xml,splash.xml}`
+  plus the workspace `gui/pages.cpp` guard. `BUILD_SUMMARY.txt` records
+  `fox_theme_patch`, `run17_fbe_fastboot_ui_overlay` and `run17_verify`.
+- `.github/workflows/build-orangefox.yml` mirrors the theme patch step and
+  prepared run-17 payload checks; `.gitlab-ci.yml` defaults `RUN_NUMBER` to
+  `"17"`. `ci/validate_static.py` adds fail-closed run-17 checks for all
+  three fixes, their tests, audit section 20, build wiring and GitHub
+  workflow; `tests/test_validate_static.py` adds run-17 mutation coverage.
+- **Hardware not yet tested:** run 17 has not been built or flashed at the
+  time of writing. Hardware testing must capture init keyring logs and FBE
+  mount/decrypt results, a fastbootd-mode USB/configfs trace and `fastboot
+  devices` detection, and visual checks of the four patched OrangeFox pages.
+  Gatekeeper `err=110` / missing userspace TAM loader remains unchanged and
+  unresolved unless credential unlock still fails after the DE keyring fix.
+
+### 20.5 File inventory
+
+| File | Change | Size | Mode | SHA-256 |
+| --- | --- | ---: | --- | --- |
+| `recovery/root/init.recovery.common.rc` | run-17 install_keyring under on init | 7,101 B | `0644` | `4652c451134687ce9946ff671989ab44f85a9c4dbf1edaf5a253c43648458285` |
+| `recovery/root/init.recovery.usb.rc` | run-17 disabled oneshot helper service + trigger | 3,388 B | `0644` | `99fc23c6675c9a1904735cefbe8dfa948c26d79785416cf69043b10c1a66428f` |
+| `recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh` | new bounded UDC bind retry helper | 3,926 B | `0755` | `6cec6749fb14d33ac98c828700aa215c17083bf1e3a1804f0aa1971dc851db10` |
+| `tools/patch_fox_theme.py` | new deterministic 720x1600 theme patcher | 31,968 B | `0755` | `2f6684441052ffa77aa10a14bcd54ac5ee6edfc890bdd717a30fc0a3a041671f` |
+| `tests/test_fastboot_bind_helper.py` | new helper host tests | 17,059 B | `0644` | `7fceac079a541be741a280a0e4bb0dc8bf57a28d2f2132831dfb2484eabe8556` |
+| `tests/test_patch_fox_theme.py` | new theme patcher tests | 33,806 B | `0644` | `c11c8cf71d980e2cb0c1d4edff7bfa349f14ba3394335f1b6314c9e0c3aa1e86` |
