@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Tests for ci/validate_static.py (stdlib unittest only).
 
-Covers the run-11, run-12, run-14 and run-15 fail-closed checks: VINTF
-manifests and conflicts, SELinux/init labels/restorecon/ordering/rc
+Covers the run-11, run-12, run-14, run-15 and run-16 fail-closed checks:
+VINTF manifests and conflicts, SELinux/init labels/restorecon/ordering/rc
 overrides/policy overlays, ueventd syntax, DRM audit/guard coverage/build
 wiring, run-12 linker config/service env/SELinux/boot AIDL/audit/replacement
 guards, run-14 KEYMINT_PATCHLEVEL_OVERRIDES contract/test/audit/build
-guards, run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards, and
-the CLI root error path.  Every test copies the relevant repository files
-into a temporary fixture and mutates only that copy.
+guards, run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards,
+run-16 stock SPRD wrapper/rc/hwservice label/audit/build/CI guards, and the
+CLI root error path.  Every test copies the relevant repository files into
+a temporary fixture and mutates only that copy.
 """
 
 from __future__ import annotations
@@ -334,6 +335,7 @@ class ValidateStaticRun11SelinuxInitTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (
         "recovery/root/vendor_file_contexts",
         "recovery/root/vendor_service_contexts",
+        "recovery/root/vendor/etc/selinux/vendor_hwservice_contexts",
         "recovery/root/init.recovery.common.rc",
         "recovery/root/init.recovery.ums9230_hulk.rc",
         "recovery/root/vendor/etc/init/trusty-default.rc",
@@ -789,6 +791,7 @@ class ValidateStaticRun11DrmGuardTests(Run11ValidatorTestCase):
 class ValidateStaticRun12OverlayTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (
         "recovery/root/init.recovery.ldconfig.rc",
+        "recovery/root/vendor/etc/selinux/vendor_hwservice_contexts",
         "recovery/root/vendor/etc/init/"
         "android.hardware.security.keymint@2.0-unisoc.service.trusty.rc",
         "recovery/root/vendor/etc/init/"
@@ -962,6 +965,26 @@ class ValidateStaticRun12OverlayTests(Run11ValidatorTestCase):
                     "cp /system/lib64/libc++.so recovery/root/system/lib64/libc++.so\n",
                 ),
                 "manipulates SELinux/libc++ replacement",
+            ),
+            (
+                "overlay-other-hwservice-contexts",
+                lambda root: write_file(
+                    root / "recovery/root/vendor/etc/selinux/"
+                    "plat_hwservice_contexts",
+                    "vendor.example.foo::IFoo u:object_r:foo_hwservice:s0\n",
+                ),
+                "forbidden SELinux config overlay path: "
+                "vendor/etc/selinux/plat_hwservice_contexts",
+            ),
+            (
+                "overlay-extra-hwservice-mapping",
+                lambda root: append_text(
+                    root
+                    / "recovery/root/vendor/etc/selinux/"
+                    "vendor_hwservice_contexts",
+                    "vendor.example.foo::IFoo u:object_r:foo_hwservice:s0\n",
+                ),
+                "run-12 sepolicy/libc++ replacement guard failed:",
             ),
         )
         self.assertMutationFails(cases, "")
@@ -1155,13 +1178,13 @@ class ValidateStaticRun14PropOverrideTests(Run11ValidatorTestCase):
                 "run-14 audit section 17 is incomplete",
             ),
             (
-                "section-17-without-gatekeeper-odm-limit",
+                "section-17-without-tam-loader-limit",
                 lambda root: replace_text(
                     root / audit,
-                    "not mounted",
-                    "available",
+                    "missing userspace TAM loader",
+                    "missing userspace loader",
                 ),
-                "gatekeeper /odm not mounted",
+                "run-14 audit section 17 is incomplete",
             ),
         )
         self.assertMutationFails(cases, "")
@@ -1205,10 +1228,10 @@ class ValidateStaticRun14PropOverrideTests(Run11ValidatorTestCase):
                 "run-number-default-14",
                 lambda root: replace_text(
                     root / build,
-                    'RUN_NUMBER="${RUN_NUMBER:-15}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-16}"',
                     'RUN_NUMBER="${RUN_NUMBER:-14}"',
                 ),
-                "RUN_NUMBER default 15",
+                "RUN_NUMBER default 16",
             ),
         )
         self.assertMutationFails(cases, "")
@@ -1218,19 +1241,19 @@ class ValidateStaticRun15GitlabCiTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (".gitlab-ci.yml",)
     CHECK = "check_gitlab_ci_config"
 
-    def test_gitlab_ci_run_number_15_passes(self) -> None:
+    def test_gitlab_ci_run_number_16_passes(self) -> None:
         self.assertCheckPasses(self.root)
 
-    def test_gitlab_ci_rejects_run_number_14(self) -> None:
+    def test_gitlab_ci_rejects_run_number_15(self) -> None:
         self.assertCheckFails(
             self.mutated_root(
                 lambda root: replace_text(
                     root / ".gitlab-ci.yml",
+                    'RUN_NUMBER: "16"',
                     'RUN_NUMBER: "15"',
-                    'RUN_NUMBER: "14"',
                 )
             ),
-            'must define RUN_NUMBER default "15"',
+            'must define RUN_NUMBER default "16"',
         )
 
 
@@ -1411,7 +1434,8 @@ class ValidateStaticRun15BootHalTests(Run11ValidatorTestCase):
         )
         expected_setenv = (
             "    setenv LD_LIBRARY_PATH /system/lib64/boot-compat:"
-            "/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin\n"
+            "/vendor/lib64:/vendor/lib:/system/lib64:/system/lib64/hw:"
+            "/system/lib:/sbin\n"
         )
 
         def move_setenv_to_on(root: Path) -> None:
@@ -1455,8 +1479,8 @@ class ValidateStaticRun15BootHalTests(Run11ValidatorTestCase):
                 "wrong-service-binary",
                 lambda root: replace_text(
                     root / rc,
-                    "/system/bin/android.hardware.boot@1.2-service",
-                    "/system/bin/android.hardware.boot@1.1-service",
+                    "/system/bin/vendor.sprd.hardware.boot@1.2-service",
+                    "/system/bin/vendor.sprd.hardware.boot@1.1-service",
                 ),
                 "binary",
             ),
@@ -1673,10 +1697,327 @@ class ValidateStaticRun15BootHalTests(Run11ValidatorTestCase):
                 "run-number-default-14",
                 lambda root: replace_text(
                     root / build,
-                    'RUN_NUMBER="${RUN_NUMBER:-15}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-16}"',
                     'RUN_NUMBER="${RUN_NUMBER:-14}"',
                 ),
-                "RUN_NUMBER default 15",
+                "RUN_NUMBER default 16",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticRun16BootHalTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/system/bin/vendor.sprd.hardware.boot@1.2-service",
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot@1.2-service.rc",
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot-service.default_recovery.rc",
+        "recovery/root/system/etc/init/"
+        "vendor.sprd.hardware.boot-service.default_recovery.rc",
+        "recovery/root/vendor/etc/selinux/vendor_hwservice_contexts",
+        "recovery/OVERLAY_AUDIT.md",
+        "ci/build_orangefox.sh",
+        ".github/workflows/build-orangefox.yml",
+    )
+    CHECK = "check_run16_boot_hal_provider"
+    WRAPPER = (
+        "recovery/root/system/bin/"
+        "vendor.sprd.hardware.boot@1.2-service"
+    )
+    RC = (
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot@1.2-service.rc"
+    )
+    HWSVC = (
+        "recovery/root/vendor/etc/selinux/"
+        "vendor_hwservice_contexts"
+    )
+
+    def test_run16_boot_hal_provider_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_run16_rejects_wrapper_errors(self) -> None:
+        wrapper = self.WRAPPER
+
+        def make_symlink(root: Path) -> None:
+            path = root / wrapper
+            path.unlink()
+            path.symlink_to("missing-target")
+
+        cases = (
+            (
+                "missing-wrapper",
+                lambda root: (root / wrapper).unlink(),
+                "run-16 boot wrapper validation failed: missing wrapper",
+            ),
+            (
+                "wrong-wrapper-mode",
+                lambda root: (root / wrapper).chmod(0o644),
+                "mode 0644, expected 0755",
+            ),
+            (
+                "non-elf-wrapper",
+                lambda root: (root / wrapper).write_bytes(b"not elf\n"),
+                "is not ELF",
+            ),
+            (
+                "wrong-wrapper-sha",
+                lambda root: (root / wrapper).write_bytes(
+                    (root / wrapper).read_bytes() + b"x"
+                ),
+                "SHA-256",
+            ),
+            (
+                "symlink-wrapper",
+                make_symlink,
+                "must be a regular non-symlink file",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run16_rejects_rc_errors(self) -> None:
+        rc = self.RC
+        aidl_rc = (
+            "recovery/root/system/etc/init/"
+            "android.hardware.boot-service.default_recovery.rc"
+        )
+        cases = (
+            (
+                "old-aosp-binary",
+                lambda root: replace_text(
+                    root / rc,
+                    "/system/bin/vendor.sprd.hardware.boot@1.2-service",
+                    "/system/bin/android.hardware.boot@1.2-service",
+                ),
+                "binary",
+            ),
+            (
+                "ld-missing-hw-dir",
+                lambda root: replace_text(
+                    root / rc,
+                    "/system/lib64:/system/lib64/hw:/system/lib:",
+                    "/system/lib64:/system/lib:",
+                ),
+                "setenv options",
+            ),
+            (
+                "service-enabled",
+                lambda root: replace_text(
+                    root / rc, "    disabled\n", "    # disabled\n"
+                ),
+                "must be disabled",
+            ),
+            (
+                "aidl-boot-enabled",
+                lambda root: replace_text(
+                    root / aidl_rc, "    disabled\n", "    # disabled\n"
+                ),
+                "AIDL boot service vendor.boot-default is not disabled",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run16_rejects_hwservice_contexts_errors(self) -> None:
+        hwsvc = self.HWSVC
+        cases = (
+            (
+                "missing-hwsvc",
+                lambda root: (root / hwsvc).unlink(),
+                "run-16 vendor_hwservice_contexts validation failed: missing",
+            ),
+            (
+                "wrong-hwsvc-fqname",
+                lambda root: replace_text(
+                    root / hwsvc,
+                    "vendor.sprd.hardware.boot::IBootControl",
+                    "vendor.example.boot::IBootControl",
+                ),
+                "unexpected active mapping fqname",
+            ),
+            (
+                "wrong-hwsvc-context",
+                lambda root: replace_text(
+                    root / hwsvc,
+                    "u:object_r:hal_bootctl_hwservice:s0",
+                    "u:object_r:hal_bootctl_service:s0",
+                ),
+                "expected u:object_r:hal_bootctl_hwservice:s0",
+            ),
+            (
+                "extra-hwsvc-mapping",
+                lambda root: append_text(
+                    root / hwsvc,
+                    "vendor.example.foo::IFoo u:object_r:foo_hwservice:s0\n",
+                ),
+                "exactly one active mapping",
+            ),
+            (
+                "hwsvc-comment",
+                lambda root: append_text(root / hwsvc, "# run-16 label\n"),
+                "must not contain comments",
+            ),
+            (
+                "wrong-hwsvc-mode",
+                lambda root: (root / hwsvc).chmod(0o600),
+                "mode 0600, expected 0644",
+            ),
+            (
+                "hwsvc-no-newline",
+                lambda root: (root / hwsvc).write_text(
+                    (root / hwsvc).read_text().rstrip("\n"),
+                    encoding="utf-8",
+                ),
+                "newline-terminated",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run16_rejects_missing_or_incomplete_audit_section_19(self) -> None:
+        audit = "recovery/OVERLAY_AUDIT.md"
+        heading = "## 19. Run-16 stock SPRD HIDL boot wrapper"
+        cases = (
+            (
+                "missing-audit",
+                lambda root: (root / audit).unlink(),
+                "run-16 audit missing",
+            ),
+            (
+                "missing-section-19",
+                lambda root: replace_text(
+                    root / audit, heading, "## 19. Run-16 other"
+                ),
+                "run-16 audit section 19 missing or mistitled",
+            ),
+            (
+                "missing-unresolved-term",
+                lambda root: replace_text(
+                    root / audit, "0 unresolved", "zero unresolved"
+                ),
+                "run-16 audit section 19 is incomplete",
+            ),
+            (
+                "missing-wrapper-hash",
+                lambda root: replace_text(
+                    root / audit,
+                    "691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368",
+                    "0" * 64,
+                ),
+                "run-16 audit section 19 is incomplete",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run16_rejects_build_wiring_errors(self) -> None:
+        build = "ci/build_orangefox.sh"
+        cases = (
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "run-16 build wiring invalid: missing ci/build_orangefox.sh",
+            ),
+            (
+                "wrong-default-15",
+                lambda root: replace_text(
+                    root / build,
+                    'RUN_NUMBER="${RUN_NUMBER:-16}"',
+                    'RUN_NUMBER="${RUN_NUMBER:-15}"',
+                ),
+                "RUN_NUMBER default 16",
+            ),
+            (
+                "missing-verify-run16-stage",
+                lambda root: replace_text(
+                    root / build,
+                    "verify_run16_stage",
+                    "verify_run16_removed",
+                ),
+                "verify_run16_stage",
+            ),
+            (
+                "missing-run16-status",
+                lambda root: replace_text(
+                    root / build, "RUN16_STATUS", "RUN16_OTHER"
+                ),
+                "RUN16_STATUS",
+            ),
+            (
+                "missing-run16-result",
+                lambda root: replace_text(
+                    root / build, "RUN16_RESULT", "RUN16_OTHER"
+                ),
+                "RUN16_RESULT",
+            ),
+            (
+                "missing-run16-provider-summary",
+                lambda root: replace_text(
+                    root / build,
+                    "run16_boot_hal_provider:",
+                    "run16_provider_removed:",
+                ),
+                "run16_boot_hal_provider:",
+            ),
+            (
+                "missing-wrapper-sha",
+                lambda root: replace_text(
+                    root / build,
+                    "691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368",
+                    "0" * 64,
+                ),
+                "691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368",
+            ),
+            (
+                "missing-hwservice-marker",
+                lambda root: replace_text(
+                    root / build,
+                    "vendor_hwservice_contexts",
+                    "vendor_hwservice_file",
+                ),
+                "vendor_hwservice_contexts",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_run16_rejects_github_workflow_errors(self) -> None:
+        workflow = ".github/workflows/build-orangefox.yml"
+        cases = (
+            (
+                "wrong-workflow-run-number",
+                lambda root: replace_text(
+                    root / workflow,
+                    'RUN_NUMBER: "16"',
+                    'RUN_NUMBER: "15"',
+                ),
+                'must define RUN_NUMBER: "16"',
+            ),
+            (
+                "missing-wrapper-sha",
+                lambda root: replace_text(
+                    root / workflow,
+                    "691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368",
+                    "0" * 64,
+                ),
+                "workflow payload verification missing "
+                "691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368",
+            ),
+            (
+                "missing-hwservice-label",
+                lambda root: replace_text(
+                    root / workflow,
+                    "hal_bootctl_hwservice",
+                    "hal_bootctl_other",
+                ),
+                "workflow payload verification missing hal_bootctl_hwservice",
+            ),
+            (
+                "missing-boot-impl",
+                lambda root: replace_text(
+                    root / workflow,
+                    "android.hardware.boot@1.0-impl-1.2.so",
+                    "android.hardware.boot@1.0-impl-other.so",
+                ),
+                "workflow payload verification missing "
+                "android.hardware.boot@1.0-impl-1.2.so",
             ),
         )
         self.assertMutationFails(cases, "")

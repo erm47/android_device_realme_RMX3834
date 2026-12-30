@@ -2177,13 +2177,24 @@ performed.
   patchlevel `202611` and vendor patchlevel `20260701`, KeyMint no longer
   returns `-33` for the `/data` metadata keyblob, and `/data` decryption
   proceeds.
-- Separate unresolved issue: the gatekeeper `/odm` not mounted condition and
-  `tam_load_request` failed `-2` remain an independent gatekeeper/Trusty
-  problem and are not addressed by these patchlevel overrides. They must be
-  evaluated separately from the KeyMint patchlevel alignment if recovery
-  still fails after run 14.
+- Separate unresolved issue: gatekeeper `err=110` (`tam_load_request` failed
+  `-2` for `com.android.trusty.gatekeeper`) remains an independent
+  gatekeeper/Trusty problem and is not addressed by these patchlevel
+  overrides. Run-15 audit correction: `/odm` mounts at 19.032 (dm-4) before
+  the first TA request at 23.740 and `/odm/firmware/gatekeeper.elf` is
+  present; the cause is the missing userspace TAM loader (stock
+  `vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads
+  `com.android.trusty.gatekeeper` from `/odm/firmware/gatekeeper.elf`. This
+  must be evaluated separately from the KeyMint patchlevel alignment if
+  recovery still fails after run 14.
 
 ## 18. Run-15 boot HAL compatibility libraries
+
+> **Superseded by run 16:** run-15 hardware testing proved the stock
+> `libc++.so`/`libbase.so` boot-compat libraries load, but the AOSP 1.2 HIDL
+> wrapper rejects the stock SPRD implementation on a descriptor mismatch.
+> See section 19 for the run-16 stock SPRD wrapper, rc and minimal
+> `vendor_hwservice_contexts` fix.
 
 Run 15 targets the remaining `/data` metadata decryption blocker after run
 14's KeyMint patchlevel fix. Run-14 hardware testing confirmed the patchlevel
@@ -2333,3 +2344,138 @@ flash, reboot, download or device access was performed.
 - Static/local checks do not prove runtime bionic symbol resolution,
   SELinux/permission behavior of the new rc/directory, or that no other
   pre-UI blocker remains after the boot HAL path succeeds.
+
+## 19. Run-16 stock SPRD HIDL boot wrapper
+
+Run 16 targets the run-15 normal-recovery hardware failure that kept `/data`
+unmounted and the OrangeFox UI on the splash screen. Run-15's per-service
+stock `libc++.so`/`libbase.so` boot-compat libraries loaded and the KeyMint
+patchlevel properties remained correct, and `/metadata` mounted, but
+`/data` stayed unmounted. The live logcat repeated every ~2 s:
+
+```text
+LegacySupport: Implementation of android.hardware.boot@1.0::IBootControl/default is actually vendor.sprd.hardware.boot@1.2::IBootControl, not a android.hardware.boot@1.2::IBootControl!
+init: Service 'boot-hal-1-2' (pid ...) exited with status 1
+```
+
+### 19.1 Run-15 hardware evidence and root cause
+
+- The AOSP 1.2 wrapper `/system/bin/android.hardware.boot@1.2-service`
+  registers/validates `android.hardware.boot@1.2::IBootControl` and rejects
+  the stock SPRD implementation whose actual leaf descriptor is
+  `vendor.sprd.hardware.boot@1.2::IBootControl`; this descriptor mismatch
+  made `boot-hal-1-2` exit with status 1 every time `cp_needsCheckpoint()`
+  retried `IBootControl/default`.
+- Run 16 replaces only the service binary with the stock SPRD HIDL wrapper
+  from the stock vendor tree. It calls the 3-argument
+  `registerPassthroughServiceImplementation`:
+  `registerPassthroughServiceImplementation("android.hardware.boot@1.0::IBootControl::descriptor", "vendor.sprd.hardware.boot@1.2::IBootControl::descriptor", "default")`,
+  so the service is registered under the parent 1.0/1.1/1.2 interfaces with
+  the stock SPRD 1.2 descriptor.
+
+### 19.2 Wrapper provenance and closure
+
+- Provenance: stock vendor tree
+  `/opt/rmx3834/rmx3834-work/rootfs/vendor_a/bin/hw/vendor.sprd.hardware.boot@1.2-service`
+  copied byte-exact to
+  `recovery/root/system/bin/vendor.sprd.hardware.boot@1.2-service`. Size
+  26,080 B, mode `0755`, ELF, SHA-256
+  `691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368`
+  (`cmp` identical; binary unmodified).
+- Closure audit for the stock wrapper + stock
+  `android.hardware.boot@1.0-impl-1.2.so` with stock boot-compat
+  `libc++.so`/`libbase.so`, `/system/lib64/hw` and the built system
+  libraries: 24 libraries, **0 unresolved** strong symbols, 0 symbol
+  version mismatches.
+- The stock wrapper also directly NEEDs
+  `android.hardware.boot@1.0-impl-1.2.so`, which lives in
+  `/system/lib64/hw`, and that directory is not in the built `[recovery]`
+  `ld.config` search paths. The `boot-hal-1-2` service rc
+  (`recovery/root/system/etc/init/android.hardware.boot@1.2-service.rc`,
+  16 lines, 952 B, mode `0644`, SHA-256
+  `e472826b966c8e8b1dcb1d03ab2d9bb1f9d1423258c87c1f3ba8f0aef9c1716d`)
+  therefore keeps the run-15 boot-compat-first
+  `LD_LIBRARY_PATH` semantics and adds `/system/lib64/hw`:
+
+  ```text
+  setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib64/hw:/system/lib:/sbin
+  ```
+
+  Bionic's `[recovery]` `ld.config` leaves service `LD_LIBRARY_PATH`
+  intact, so only `boot-hal-1-2` gets the stock compat libs and the `/hw`
+  impl directory; other recovery processes keep the built libraries. The rc
+  still defines exactly one lazy `boot-hal-1-2` service with all three
+  interfaces (`android.hardware.boot@1.0::IBootControl default`,
+  `@1.1`, `@1.2`), `user root`, `group root`, `disabled` and
+  `seclabel u:r:recovery:s0`. Both AIDL boot rc files remain disabled.
+
+### 19.3 Minimal vendor_hwservice_contexts label
+
+- Root cause: the built/live `/vendor/etc/selinux/vendor_hwservice_contexts`
+  was 0 B. `hwservicemanager` `AccessControl::canAdd` performs
+  `selabel_lookup(fqName)` and returns false with `No match for interface`
+  for an unlabeled fqName, so even a descriptor-compatible service cannot be
+  registered.
+- The needed mapping `vendor.sprd.hardware.boot::IBootControl` exists only
+  in the stock `vendor_a/etc/selinux/vendor_hwservice_contexts`:
+
+  ```text
+  vendor.sprd.hardware.boot::IBootControl   u:object_r:hal_bootctl_hwservice:s0
+  ```
+
+- The built `/sepolicy` defines `hal_bootctl_hwservice` but does not define
+  most other types referenced by the 26-line stock file. Overlaying the
+  whole stock file would fail at load time, so run 16 overlays only the
+  single needed line in
+  `recovery/root/vendor/etc/selinux/vendor_hwservice_contexts` (78 B, mode
+  `0644`, one newline-terminated active line, no comments, SHA-256
+  `db20e89d7fc5120445a36ff5833bd6868a71c009663610d68e2e10540a94e29a`).
+  No `restorecon` and no sepolicy replacement is added.
+- `tools/prepare_recovery.py`'s overlay merge runs after stock extraction
+  and atomically replaces the existing 0-byte `/vendor/etc/selinux/vendor_hwservice_contexts`
+  with this overlay line; the stock full file is never installed.
+
+### 19.4 Manifest unchanged
+
+- The manifest is unchanged: the live
+  `/vendor/etc/vintf/manifest/android.hardware.boot@1.2.xml` declares the
+  HIDL 1.2 hwbinder HAL, the run-11
+  `recovery/root/vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml`
+  overlay stays empty, and the leaf `vendor.sprd.hardware.boot@1.2::IBootControl`
+  fqName is absent from the manifest. After the ACL check passes,
+  `hwservicemanager` skips the parent-manifest check for this leaf fqName,
+  and the client (`kEnforceVintfManifest=false`) retries `sm->get`. No
+  manifest edit is needed.
+
+### 19.5 File inventory
+
+| File under `recovery/root/` | Change | Size | Mode | SHA-256 |
+| --- | --- | ---: | --- | --- |
+| `system/bin/vendor.sprd.hardware.boot@1.2-service` | new stock SPRD wrapper | 26,080 B | `0755` | `691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368` |
+| `system/etc/init/android.hardware.boot@1.2-service.rc` | updated rc binary, comments, LD path | 952 B | `0644` | `e472826b966c8e8b1dcb1d03ab2d9bb1f9d1423258c87c1f3ba8f0aef9c1716d` |
+| `vendor/etc/selinux/vendor_hwservice_contexts` | new one-line hwservice label | 78 B | `0644` | `db20e89d7fc5120445a36ff5833bd6868a71c009663610d68e2e10540a94e29a` |
+| `system/etc/init/android.hardware.boot-service.default_recovery.rc` | unchanged, disabled | 500 B | `0644` | `14cc4498a56d70920455eebc8a8e361f031db86f783530ca4cbe22934985d9fa` |
+| `system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc` | unchanged, disabled | 532 B | `0644` | `26ea4b2c712a2401ef3ff300b308d9e5260686a6b54f0f0e5d7046158d5b491e` |
+| `vendor/etc/vintf/manifest/android.hardware.boot@1.1.xml` | unchanged, empty overlay | 51 B | `0644` | `35a68dbf7f8d08195eb3afc5cd10814de4ad81604e18aae60e14ebc87a268442` |
+| `vendor/etc/vintf/manifest.xml` | unchanged | 306 B | `0644` | `4785feec7eeee12d476e65808b071a88d5ed7a9751dd145142c6ba48c3a08070` |
+
+### 19.6 Verification and limitations
+
+- Static validation (`ci/validate_static.py`) checks the wrapper ELF
+  size/hash/mode, the exact rc service/binary/interfaces/disabled/seclabel/new
+  `LD_LIBRARY_PATH`, both AIDL services disabled, the exact one-line
+  `vendor_hwservice_contexts` mapping, this section, and build/GitHub/GitLab
+  run-16 wiring. `tests/test_ramdisk_tools.py` checks the prepared overlay
+  replaces a pre-existing 0-byte `vendor_hwservice_contexts` target with the
+  exact overlay line.
+- **Hardware not yet tested:** no build, flash or boot has been run for run
+  16. Normal recovery testing must confirm `boot-hal-1-2` stays up, the
+  descriptor mismatch/`exited with status 1` loop disappears, the
+  `vendor.sprd.hardware.boot::IBootControl` hwservice registers without
+  `No match for interface`, `cp_needsCheckpoint()` returns, `/data` mounts
+  and the OrangeFox UI loads. Gatekeeper `err=110` remains unchanged and
+  unresolved: as corrected by the run-15 audit, `/odm` mounts at 19.032
+  (dm-4) before the first TA request at 23.740 and
+  `/odm/firmware/gatekeeper.elf` is present, but the stock userspace TAM
+  loader (`vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads
+  `com.android.trusty.gatekeeper` from `gatekeeper.elf` is missing.

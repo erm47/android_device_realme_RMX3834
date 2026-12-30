@@ -19,6 +19,7 @@ import ast
 import hashlib
 import json
 import re
+import stat
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -547,10 +548,10 @@ def check_gitlab_ci_config(root: Path, report: Report) -> None:
         report.ok(".gitlab-ci.yml invokes ci/build_orangefox.sh for the manual build")
     else:
         report.fail(".gitlab-ci.yml must invoke ci/build_orangefox.sh")
-    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?15["\']?\s*$', text):
-        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "15"')
+    if re.search(r'(?m)^\s*RUN_NUMBER:\s*["\']?16["\']?\s*$', text):
+        report.ok('.gitlab-ci.yml defines RUN_NUMBER default "16"')
     else:
-        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "15"')
+        report.fail('.gitlab-ci.yml must define RUN_NUMBER default "16"')
     if re.search(r"(?m)^\s*when:\s*manual\s*$", active):
         report.ok(".gitlab-ci.yml keeps the OrangeFox build job manual-only")
     else:
@@ -1968,6 +1969,109 @@ def _section_command_texts(section: Dict[str, object]) -> List[str]:
     return [" ".join(str(item[1]).split()) for item in commands]
 
 
+RUN16_WRAPPER_REL = "system/bin/vendor.sprd.hardware.boot@1.2-service"
+RUN16_WRAPPER_SIZE = 26080
+RUN16_WRAPPER_SHA256 = (
+    "691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368"
+)
+RUN16_BOOT_BINARY = "/system/bin/vendor.sprd.hardware.boot@1.2-service"
+RUN16_LD_LIBRARY_PATH = (
+    "/system/lib64/boot-compat:/vendor/lib64:/vendor/lib:"
+    "/system/lib64:/system/lib64/hw:/system/lib:/sbin"
+)
+RUN16_HWSERVICE_REL = "vendor/etc/selinux/vendor_hwservice_contexts"
+RUN16_HWSERVICE_FQNAME = "vendor.sprd.hardware.boot::IBootControl"
+RUN16_HWSERVICE_CONTEXT = "u:object_r:hal_bootctl_hwservice:s0"
+RUN16_HWSERVICE_LINE = (
+    RUN16_HWSERVICE_FQNAME + "   " + RUN16_HWSERVICE_CONTEXT
+)
+
+
+def _vendor_hwservice_contexts_errors(path: Path) -> List[str]:
+    """Strictly validate the run-16 one-line vendor hwservice label overlay."""
+    errors: List[str] = []
+    if path.is_symlink():
+        return ["%s must be a regular file, not a symlink" % RUN16_HWSERVICE_REL]
+    if not path.is_file():
+        return ["missing %s" % RUN16_HWSERVICE_REL]
+    try:
+        st = path.lstat()
+        data = path.read_bytes()
+    except OSError as exc:
+        return ["cannot read %s: %s" % (RUN16_HWSERVICE_REL, exc)]
+    if not stat.S_ISREG(st.st_mode):
+        errors.append("%s is not a regular file" % RUN16_HWSERVICE_REL)
+    if (st.st_mode & 0o777) != 0o644:
+        errors.append(
+            "%s mode %04o, expected 0644"
+            % (RUN16_HWSERVICE_REL, st.st_mode & 0o777)
+        )
+    if not data.endswith(b"\n"):
+        errors.append("%s must be newline-terminated" % RUN16_HWSERVICE_REL)
+    if b"\x00" in data:
+        errors.append("%s contains NUL bytes" % RUN16_HWSERVICE_REL)
+        return errors
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        errors.append("%s is not valid UTF-8" % RUN16_HWSERVICE_REL)
+        return errors
+    lines = text.splitlines()
+    if len(lines) != 1:
+        errors.append(
+            "%s must contain exactly one line, found %d"
+            % (RUN16_HWSERVICE_REL, len(lines))
+        )
+    active: List[Tuple[int, str]] = []
+    comments = 0
+    for number, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            comments += 1
+            continue
+        active.append((number, stripped))
+    if comments:
+        errors.append("%s must not contain comments" % RUN16_HWSERVICE_REL)
+    if len(active) != 1:
+        errors.append(
+            "%s must contain exactly one active mapping, found %d"
+            % (RUN16_HWSERVICE_REL, len(active))
+        )
+    else:
+        _number, line = active[0]
+        tokens = line.split()
+        if len(tokens) != 2:
+            errors.append(
+                "%s active mapping is malformed: %r"
+                % (RUN16_HWSERVICE_REL, line)
+            )
+        else:
+            if tokens[0] != RUN16_HWSERVICE_FQNAME:
+                errors.append(
+                    "%s unexpected active mapping fqname %r"
+                    % (RUN16_HWSERVICE_REL, tokens[0])
+                )
+            if tokens[1] != RUN16_HWSERVICE_CONTEXT:
+                errors.append(
+                    "%s maps %s to %r, expected %s"
+                    % (
+                        RUN16_HWSERVICE_REL,
+                        tokens[0],
+                        tokens[1],
+                        RUN16_HWSERVICE_CONTEXT,
+                    )
+                )
+    expected_text = RUN16_HWSERVICE_LINE + "\n"
+    if data != expected_text.encode("utf-8") and not errors:
+        errors.append(
+            "%s content %r, expected exactly %r"
+            % (RUN16_HWSERVICE_REL, text, expected_text)
+        )
+    return errors
+
+
 def _aidl_fqnames(hal: ET.Element) -> Set[str]:
     result: Set[str] = set()
     for fqname in hal.findall("fqname"):
@@ -2694,7 +2798,11 @@ def check_run11_selinux_init(root: Path, report: Report) -> None:
                 )
 
     policy_errors: List[str] = []
-    allowed_selinux_files = {"vendor_file_contexts", "vendor_service_contexts"}
+    allowed_selinux_files = {
+        "vendor_file_contexts",
+        "vendor_service_contexts",
+        RUN16_HWSERVICE_REL,
+    }
     forbidden_names = {
         "file_contexts",
         "plat_file_contexts",
@@ -2718,6 +2826,8 @@ def check_run11_selinux_init(root: Path, report: Report) -> None:
                         "forbidden SELinux config overlay path: %s" % rel
                     )
                     continue
+            if rel == RUN16_HWSERVICE_REL:
+                policy_errors.extend(_vendor_hwservice_contexts_errors(path))
             if rel in allowed_selinux_files:
                 continue
             if (
@@ -3221,7 +3331,11 @@ def check_run12_overlay(root: Path, report: Report) -> None:
                     )
 
     replacement_errors: List[str] = []
-    allowed_selinux_files = {"vendor_file_contexts", "vendor_service_contexts"}
+    allowed_selinux_files = {
+        "vendor_file_contexts",
+        "vendor_service_contexts",
+        RUN16_HWSERVICE_REL,
+    }
     forbidden_policy_names = {
         "file_contexts",
         "plat_file_contexts",
@@ -3247,6 +3361,10 @@ def check_run12_overlay(root: Path, report: Report) -> None:
                         "forbidden SELinux config overlay path: %s" % rel
                     )
                     continue
+            if rel == RUN16_HWSERVICE_REL:
+                replacement_errors.extend(
+                    _vendor_hwservice_contexts_errors(path)
+                )
             if rel in allowed_selinux_files:
                 continue
             if (
@@ -3521,15 +3639,14 @@ def check_run14_prop_override(root: Path, report: Report) -> None:
                     "2026-07-01",
                     "gatekeeper",
                     "/odm",
+                    "TAM loader",
+                    "vendor.tsupplicant",
+                    "com.android.trusty.tamanager",
+                    "19.032",
                 )
                 missing_terms = [
                     term for term in required_terms if term not in section_text
                 ]
-                if not (
-                    "not mounted" in section_text
-                    or "unmounted" in section_text
-                ):
-                    missing_terms.append("gatekeeper /odm not mounted")
                 if not section_text.strip() or missing_terms:
                     report.fail(
                         "run-14 audit section 17 is incomplete; missing: %s"
@@ -3543,8 +3660,10 @@ def check_run14_prop_override(root: Path, report: Report) -> None:
                     report.ok(
                         "run-14 audit section 17 documents the Android 17 "
                         "keyblob tags, vbmeta_b boot patchlevel, active slot "
-                        "_b, KEYMINT_PATCHLEVEL_OVERRIDES and unmounted /odm "
-                        "gatekeeper TA limitation"
+                        "_b, KEYMINT_PATCHLEVEL_OVERRIDES and the /odm "
+                        "19.032 mount with missing userspace TAM loader "
+                        "(vendor.tsupplicant/com.android.trusty.tamanager) "
+                        "gatekeeper limitation"
                     )
 
     build_script = root / "ci" / "build_orangefox.sh"
@@ -3560,8 +3679,8 @@ def check_run14_prop_override(root: Path, report: Report) -> None:
                 for raw in build_text.splitlines()
             )
             missing_wiring: List[str] = []
-            if 'RUN_NUMBER="${RUN_NUMBER:-15}"' not in build_active:
-                missing_wiring.append("RUN_NUMBER default 15")
+            if 'RUN_NUMBER="${RUN_NUMBER:-16}"' not in build_active:
+                missing_wiring.append("RUN_NUMBER default 16")
             for marker in (
                 "verify_run14_stage",
                 "RUN14_STATUS",
@@ -3582,7 +3701,7 @@ def check_run14_prop_override(root: Path, report: Report) -> None:
                 )
             else:
                 report.ok(
-                    "ci/build_orangefox.sh defaults RUN_NUMBER to 15, verifies "
+                    "ci/build_orangefox.sh defaults RUN_NUMBER to 16, verifies "
                     "prepared prop.default overrides 2026-11-01/2026-07-01 and "
                     "records run-14 summary fields"
                 )
@@ -3599,16 +3718,13 @@ def check_run15_boot_hal(root: Path, report: Report) -> None:
         "android.hardware.boot@1.2-service.rc"
     )
     expected_service = "boot-hal-1-2"
-    expected_binary = "/system/bin/android.hardware.boot@1.2-service"
+    expected_binary = RUN16_BOOT_BINARY
     expected_interfaces = [
         "interface android.hardware.boot@1.0::IBootControl default",
         "interface android.hardware.boot@1.1::IBootControl default",
         "interface android.hardware.boot@1.2::IBootControl default",
     ]
-    expected_ld_path = (
-        "/system/lib64/boot-compat:/vendor/lib64:/vendor/lib:"
-        "/system/lib64:/system/lib:/sbin"
-    )
+    expected_ld_path = RUN16_LD_LIBRARY_PATH
     expected_setenv = "setenv LD_LIBRARY_PATH " + expected_ld_path
     libcxx_sha = (
         "794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78afd8a647dde5b69195"
@@ -4199,8 +4315,8 @@ def check_run15_boot_hal(root: Path, report: Report) -> None:
                 for raw in build_text.splitlines()
             )
             missing_wiring: List[str] = []
-            if 'RUN_NUMBER="${RUN_NUMBER:-15}"' not in build_active:
-                missing_wiring.append("RUN_NUMBER default 15")
+            if 'RUN_NUMBER="${RUN_NUMBER:-16}"' not in build_active:
+                missing_wiring.append("RUN_NUMBER default 16")
             for marker in (
                 "verify_run15_stage",
                 "RUN15_STATUS",
@@ -4225,10 +4341,399 @@ def check_run15_boot_hal(root: Path, report: Report) -> None:
                 )
             else:
                 report.ok(
-                    "ci/build_orangefox.sh defaults RUN_NUMBER to 15, verifies "
+                    "ci/build_orangefox.sh defaults RUN_NUMBER to 16, verifies "
                     "prepared boot-compat libs (ELF + stock SHA-256) and "
                     "boot-hal-1-2 rc, and records run-15 summary fields"
                 )
+
+
+def check_run16_boot_hal_provider(root: Path, report: Report) -> None:
+    """Validate the run-16 stock SPRD HIDL boot wrapper/hwservice provider."""
+    overlay = root / "recovery" / "root"
+    expected_rc = (
+        "recovery/root/system/etc/init/"
+        "android.hardware.boot@1.2-service.rc"
+    )
+    expected_service = "boot-hal-1-2"
+    expected_interfaces = [
+        "interface android.hardware.boot@1.0::IBootControl default",
+        "interface android.hardware.boot@1.1::IBootControl default",
+        "interface android.hardware.boot@1.2::IBootControl default",
+    ]
+    expected_setenv = "setenv LD_LIBRARY_PATH " + RUN16_LD_LIBRARY_PATH
+
+    wrapper_path = overlay / RUN16_WRAPPER_REL
+    wrapper_errors: List[str] = []
+    try:
+        st = wrapper_path.lstat()
+    except OSError as exc:
+        wrapper_errors.append(
+            "missing wrapper recovery/root/%s: %s"
+            % (RUN16_WRAPPER_REL, exc)
+        )
+    else:
+        if wrapper_path.is_symlink() or not stat.S_ISREG(st.st_mode):
+            wrapper_errors.append(
+                "recovery/root/%s must be a regular non-symlink file"
+                % RUN16_WRAPPER_REL
+            )
+        else:
+            mode = st.st_mode & 0o777
+            if mode != 0o755:
+                wrapper_errors.append(
+                    "recovery/root/%s mode %04o, expected 0755"
+                    % (RUN16_WRAPPER_REL, mode)
+                )
+            if st.st_size != RUN16_WRAPPER_SIZE:
+                wrapper_errors.append(
+                    "recovery/root/%s size %d, expected %d"
+                    % (RUN16_WRAPPER_REL, st.st_size, RUN16_WRAPPER_SIZE)
+                )
+            try:
+                data = wrapper_path.read_bytes()
+            except OSError as exc:
+                wrapper_errors.append(
+                    "cannot read recovery/root/%s: %s"
+                    % (RUN16_WRAPPER_REL, exc)
+                )
+            else:
+                if data[:4] != b"\x7fELF":
+                    wrapper_errors.append(
+                        "recovery/root/%s is not ELF (magic %r)"
+                        % (RUN16_WRAPPER_REL, data[:4])
+                    )
+                digest = hashlib.sha256(data).hexdigest()
+                if digest != RUN16_WRAPPER_SHA256:
+                    wrapper_errors.append(
+                        "recovery/root/%s SHA-256 %s, expected %s"
+                        % (RUN16_WRAPPER_REL, digest, RUN16_WRAPPER_SHA256)
+                    )
+    if wrapper_errors:
+        report.fail(
+            "run-16 boot wrapper validation failed: %s"
+            % "; ".join(wrapper_errors)
+        )
+    else:
+        report.ok(
+            "run-16 stock SPRD HIDL wrapper recovery/root/%s is a regular "
+            "0755 ELF, size %d, SHA-256 %s"
+            % (RUN16_WRAPPER_REL, RUN16_WRAPPER_SIZE, RUN16_WRAPPER_SHA256)
+        )
+
+    rc_path = root / expected_rc
+    rc_errors: List[str] = []
+    if not rc_path.is_file():
+        rc_errors.append("missing " + expected_rc)
+    else:
+        rc_text = read_text_safe(rc_path)
+        if rc_text is None:
+            rc_errors.append("%s is unreadable or binary" % expected_rc)
+        else:
+            sections = _parse_rc_sections(rc_text)
+            service_sections = [
+                section
+                for section in sections
+                if section["kind"] == "service"
+            ]
+            if len(service_sections) != 1:
+                rc_errors.append(
+                    "%s: expected exactly one service block, found %d"
+                    % (expected_rc, len(service_sections))
+                )
+            elif len(sections) != 1:
+                rc_errors.append(
+                    "%s: expected only service %s, found %d sections"
+                    % (expected_rc, expected_service, len(sections))
+                )
+            else:
+                block = service_sections[0]
+                header = str(block["header"])
+                parts = header.split(None, 2)
+                if len(parts) < 2 or parts[1] != expected_service:
+                    rc_errors.append(
+                        "%s: service name %r, expected %s"
+                        % (
+                            expected_rc,
+                            parts[1] if len(parts) >= 2 else "",
+                            expected_service,
+                        )
+                    )
+                binary = parts[2] if len(parts) == 3 else ""
+                if binary != RUN16_BOOT_BINARY:
+                    rc_errors.append(
+                        "%s: service %s binary %r, expected %r"
+                        % (
+                            expected_rc,
+                            expected_service,
+                            binary,
+                            RUN16_BOOT_BINARY,
+                        )
+                    )
+                options = _section_command_texts(block)
+                interfaces = [
+                    option
+                    for option in options
+                    if option == "interface"
+                    or option.startswith("interface ")
+                ]
+                if interfaces != expected_interfaces:
+                    rc_errors.append(
+                        "%s: interfaces %r, expected only %r"
+                        % (expected_rc, interfaces, expected_interfaces)
+                    )
+                for keyword, expected_option in (
+                    ("user", "user root"),
+                    ("group", "group root"),
+                    ("seclabel", "seclabel u:r:recovery:s0"),
+                ):
+                    found_options = [
+                        option
+                        for option in options
+                        if option.split()[:1] == [keyword]
+                    ]
+                    if found_options != [expected_option]:
+                        rc_errors.append(
+                            "%s: %s options %r, expected only %r"
+                            % (
+                                expected_rc,
+                                keyword,
+                                found_options,
+                                expected_option,
+                            )
+                        )
+                disabled_options = [
+                    option
+                    for option in options
+                    if option == "disabled"
+                    or option.startswith("disabled ")
+                ]
+                if disabled_options != ["disabled"]:
+                    rc_errors.append(
+                        "%s: service %s must be disabled (found %r)"
+                        % (
+                            expected_rc,
+                            expected_service,
+                            disabled_options,
+                        )
+                    )
+                setenv_options = [
+                    option
+                    for option in options
+                    if option == "setenv" or option.startswith("setenv ")
+                ]
+                if setenv_options != [expected_setenv]:
+                    rc_errors.append(
+                        "%s: setenv options %r, expected only %r"
+                        % (expected_rc, setenv_options, expected_setenv)
+                    )
+
+    aidl_services = (
+        (
+            "recovery/root/system/etc/init/"
+            "android.hardware.boot-service.default_recovery.rc",
+            "vendor.boot-default",
+        ),
+        (
+            "recovery/root/system/etc/init/"
+            "vendor.sprd.hardware.boot-service.default_recovery.rc",
+            "vendor.sprd.boot-aidl-V1-recovery",
+        ),
+    )
+    for rel, service_name in aidl_services:
+        aidl_path = root / rel
+        if not aidl_path.is_file():
+            rc_errors.append("missing " + rel)
+            continue
+        aidl_text = read_text_safe(aidl_path)
+        if aidl_text is None:
+            rc_errors.append("%s is unreadable or binary" % rel)
+            continue
+        blocks = _service_blocks(aidl_text).get(service_name, [])
+        if len(blocks) != 1:
+            rc_errors.append(
+                "%s: expected exactly one service %s, found %d"
+                % (rel, service_name, len(blocks))
+            )
+            continue
+        if "disabled" not in _section_command_texts(blocks[0]):
+            rc_errors.append(
+                "%s: AIDL boot service %s is not disabled"
+                % (rel, service_name)
+            )
+    if rc_errors:
+        report.fail(
+            "run-16 boot-hal-1-2 rc/AIDL validation failed: %s"
+            % "; ".join(rc_errors)
+        )
+    else:
+        report.ok(
+            "run-16 boot-hal-1-2 rc uses the stock SPRD wrapper, all three "
+            "interfaces, user/group root, disabled, recovery seclabel and the "
+            "exact boot-compat+hw LD_LIBRARY_PATH; both AIDL boot services "
+            "remain disabled"
+        )
+
+    hwsvc_path = overlay / RUN16_HWSERVICE_REL
+    hwsvc_errors = _vendor_hwservice_contexts_errors(hwsvc_path)
+    if hwsvc_errors:
+        report.fail(
+            "run-16 vendor_hwservice_contexts validation failed: %s"
+            % "; ".join(hwsvc_errors)
+        )
+    else:
+        report.ok(
+            "run-16 recovery/root/%s contains exactly the single active "
+            "mapping %s -> %s"
+            % (
+                RUN16_HWSERVICE_REL,
+                RUN16_HWSERVICE_FQNAME,
+                RUN16_HWSERVICE_CONTEXT,
+            )
+        )
+
+    audit = root / "recovery" / "OVERLAY_AUDIT.md"
+    audit_heading = "## 19. Run-16 stock SPRD HIDL boot wrapper"
+    if not audit.is_file():
+        report.fail("run-16 audit missing: recovery/OVERLAY_AUDIT.md")
+    else:
+        audit_text = read_text_safe(audit)
+        if audit_text is None:
+            report.fail("recovery/OVERLAY_AUDIT.md is unreadable or binary")
+        else:
+            match = re.search(
+                r"(?m)^%s[ \t]*$" % re.escape(audit_heading), audit_text
+            )
+            if match is None:
+                report.fail(
+                    "run-16 audit section 19 missing or mistitled from "
+                    "recovery/OVERLAY_AUDIT.md"
+                )
+            else:
+                rest = audit_text[match.end():]
+                next_heading = re.search(r"(?m)^##\s+", rest)
+                section_text = (
+                    rest[:next_heading.start()] if next_heading else rest
+                )
+                required_terms = (
+                    "vendor.sprd.hardware.boot@1.2-service",
+                    RUN16_WRAPPER_SHA256,
+                    "vendor_hwservice_contexts",
+                    "hal_bootctl_hwservice",
+                    "AccessControl",
+                    "LD_LIBRARY_PATH",
+                    "boot-compat",
+                    "/system/lib64/hw",
+                    "descriptor",
+                    "android.hardware.boot@1.2.xml",
+                    "0 unresolved",
+                )
+                missing_terms = [
+                    term for term in required_terms if term not in section_text
+                ]
+                if not section_text.strip() or missing_terms:
+                    report.fail(
+                        "run-16 audit section 19 is incomplete; missing: %s"
+                        % (
+                            ", ".join(missing_terms)
+                            if missing_terms
+                            else "content"
+                        )
+                    )
+                else:
+                    report.ok(
+                        "run-16 audit section 19 documents the wrapper, "
+                        "closure audit, rc LD path, minimal hwservice label "
+                        "and unchanged manifest"
+                    )
+
+    build_script = root / "ci" / "build_orangefox.sh"
+    build_errors: List[str] = []
+    if not build_script.is_file():
+        build_errors.append("missing ci/build_orangefox.sh")
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            build_errors.append("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            if 'RUN_NUMBER="${RUN_NUMBER:-16}"' not in build_active:
+                build_errors.append("RUN_NUMBER default 16")
+            for marker in (
+                "verify_run16_stage",
+                "RUN16_STATUS",
+                "RUN16_RESULT",
+                "run16_boot_hal_provider:",
+                "run16_boot_hal_verify:",
+                RUN16_WRAPPER_REL,
+                RUN16_WRAPPER_SHA256,
+                expected_setenv,
+                RUN16_HWSERVICE_REL,
+                "hal_bootctl_hwservice",
+            ):
+                if marker not in build_active:
+                    build_errors.append("missing marker %s" % marker)
+            if build_active.count("verify_run16_stage") < 2:
+                build_errors.append("verify_run16_stage definition and call")
+    if build_errors:
+        report.fail(
+            "run-16 build wiring invalid: %s" % "; ".join(build_errors)
+        )
+    else:
+        report.ok(
+            "run-16 ci/build_orangefox.sh defaults RUN_NUMBER to 16, defines/"
+            "calls verify_run16_stage and records run-16 summary fields"
+        )
+
+    github_ci = root / ".github" / "workflows" / "build-orangefox.yml"
+    github_errors: List[str] = []
+    if not github_ci.is_file():
+        github_errors.append(
+            "missing .github/workflows/build-orangefox.yml"
+        )
+    else:
+        github_text = read_text_safe(github_ci)
+        if github_text is None:
+            github_errors.append(
+                ".github/workflows/build-orangefox.yml is unreadable or binary"
+            )
+        else:
+            github_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in github_text.splitlines()
+            )
+            if not re.search(
+                r'(?m)^\s*RUN_NUMBER:\s*["\']?16["\']?\s*$', github_active
+            ):
+                github_errors.append(
+                    '.github/workflows/build-orangefox.yml must define '
+                    'RUN_NUMBER: "16"'
+                )
+            for marker in (
+                RUN16_WRAPPER_REL,
+                RUN16_WRAPPER_SHA256,
+                "vendor_hwservice_contexts",
+                "hal_bootctl_hwservice",
+                "android.hardware.boot@1.0-impl-1.2.so",
+                expected_setenv,
+            ):
+                if marker not in github_active:
+                    github_errors.append(
+                        "workflow payload verification missing %s" % marker
+                    )
+    if github_errors:
+        report.fail(
+            "run-16 GitHub Actions workflow invalid: %s"
+            % "; ".join(github_errors)
+        )
+    else:
+        report.ok(
+            "run-16 .github/workflows/build-orangefox.yml defines "
+            'RUN_NUMBER "16" and verifies the prepared wrapper/rc/hwservice '
+            "label/impl payload"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -4275,6 +4780,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run12_overlay(root, report)
     check_run14_prop_override(root, report)
     check_run15_boot_hal(root, report)
+    check_run16_boot_hal_provider(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

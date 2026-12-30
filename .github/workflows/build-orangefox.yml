@@ -44,7 +44,7 @@ name: Build OrangeFox Recovery (RMX3834)
 
 env:
   # Internal build numbering (keep aligned with .gitlab-ci.yml / README.md).
-  RUN_NUMBER: "15"
+  RUN_NUMBER: "16"
   RUN_ATTEMPT: "1"
 
 on:
@@ -781,7 +781,7 @@ jobs:
           print(message)
           PY
 
-      - name: Verify run-14/run-15 prepared recovery payload
+      - name: Verify run-14/run-15/run-16 prepared recovery payload
         if: always() && steps.build.outcome == 'success'
         env:
           OUT_DIR: ${{ github.workspace }}/workspace/out/target/product/RMX3834
@@ -821,22 +821,85 @@ jobs:
               if digest != want:
                   errors.append("boot-compat %s SHA-256 %s != stock %s" % (name, digest, want))
 
+          wrapper_path = os.path.join(
+              root, "system", "bin", "vendor.sprd.hardware.boot@1.2-service"
+          )
+          wrapper_sha = "691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368"
+          try:
+              st = os.lstat(wrapper_path)
+              if not stat.S_ISREG(st.st_mode):
+                  errors.append("prepared wrapper is not a regular file")
+              else:
+                  if (st.st_mode & 0o111) == 0:
+                      errors.append("prepared wrapper is not executable")
+                  if st.st_size != 26080:
+                      errors.append("prepared wrapper size %d != 26080" % st.st_size)
+                  with open(wrapper_path, "rb") as fh:
+                      wrapper_data = fh.read()
+                  if wrapper_data[:4] != b"\x7fELF":
+                      errors.append("prepared wrapper is not an ELF file")
+                  digest = hashlib.sha256(wrapper_data).hexdigest()
+                  if digest != wrapper_sha:
+                      errors.append("prepared wrapper SHA-256 %s != %s" % (digest, wrapper_sha))
+          except OSError as exc:
+              errors.append("missing prepared wrapper: %s" % exc)
+
+          hwsvc_path = os.path.join(
+              root, "vendor", "etc", "selinux", "vendor_hwservice_contexts"
+          )
+          try:
+              with open(hwsvc_path, encoding="utf-8") as fh:
+                  hwsvc_text = fh.read()
+          except OSError as exc:
+              errors.append("missing prepared vendor_hwservice_contexts: %s" % exc)
+              hwsvc_text = ""
+          hwsvc_active = [
+              line.strip()
+              for line in hwsvc_text.splitlines()
+              if line.strip() and not line.lstrip().startswith("#")
+          ]
+          if hwsvc_active != [
+              "vendor.sprd.hardware.boot::IBootControl   u:object_r:hal_bootctl_hwservice:s0"
+          ]:
+              errors.append(
+                  "prepared vendor_hwservice_contexts active mappings %r != expected single IBootControl/hal_bootctl_hwservice line"
+                  % (hwsvc_active,)
+              )
+
+          impl_path = os.path.join(
+              root, "system", "lib64", "hw", "android.hardware.boot@1.0-impl-1.2.so"
+          )
+          try:
+              st = os.lstat(impl_path)
+              if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                  errors.append("prepared boot impl is not a non-empty regular file")
+              else:
+                  with open(impl_path, "rb") as fh:
+                      impl_header = fh.read(4)
+                  if impl_header != b"\x7fELF":
+                      errors.append("prepared boot impl is not an ELF file")
+          except OSError as exc:
+              errors.append("missing prepared boot impl: %s" % exc)
+
           rc_rel = os.path.join(
               "system", "etc", "init", "android.hardware.boot@1.2-service.rc"
           )
           try:
               with open(os.path.join(root, rc_rel), encoding="utf-8") as fh:
-                  rc_lines = [line.strip() for line in fh]
+                  rc_lines = [line.strip() for line in fh if line.strip()]
           except OSError as exc:
               errors.append("missing boot-hal-1-2 rc: %s" % exc)
               rc_lines = []
           required_rc = [
-              "service boot-hal-1-2 /system/bin/android.hardware.boot@1.2-service",
+              "service boot-hal-1-2 /system/bin/vendor.sprd.hardware.boot@1.2-service",
               "interface android.hardware.boot@1.0::IBootControl default",
               "interface android.hardware.boot@1.1::IBootControl default",
               "interface android.hardware.boot@1.2::IBootControl default",
+              "user root",
+              "group root",
+              "disabled",
               "seclabel u:r:recovery:s0",
-              "setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin",
+              "setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib64/hw:/system/lib:/sbin",
           ]
           for line in required_rc:
               if line not in rc_lines:
@@ -857,15 +920,17 @@ jobs:
                   errors.append("prepared prop.default missing %s" % line.decode())
 
           if errors:
-              print("::error::run-14/run-15 recovery payload verification failed: " + "; ".join(errors))
+              print("::error::run-14/run-15/run-16 recovery payload verification failed: " + "; ".join(errors))
               sys.exit(1)
           summary = (
               "run-%s recovery payload verified: boot-compat libc++.so/libbase.so match stock "
-              "SHA-256, boot-hal-1.2 rc has boot-compat-first LD_LIBRARY_PATH, and "
-              "prop.default carries KeyMint patchlevel overrides 2026-11-01/2026-07-01"
+              "SHA-256, stock SPRD wrapper SHA-256/ELF/size, boot-hal-1.2 rc has "
+              "boot-compat+hw LD_LIBRARY_PATH, vendor_hwservice_contexts maps IBootControl "
+              "to hal_bootctl_hwservice, boot impl is ELF, and prop.default carries KeyMint "
+              "patchlevel overrides 2026-11-01/2026-07-01"
               % run_label
           )
-          with open(os.path.join(artifacts_dir, "RUN14_RUN15_PAYLOAD_VERIFIED.txt"), "w", encoding="utf-8") as fh:
+          with open(os.path.join(artifacts_dir, "RUN14_RUN15_RUN16_PAYLOAD_VERIFIED.txt"), "w", encoding="utf-8") as fh:
               fh.write(summary + "\n")
           print(summary)
           PY

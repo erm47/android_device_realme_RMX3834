@@ -4,7 +4,7 @@
 # Runs only from the manual `build-orangefox` GitLab CI job (never automatic
 # on push or merge request).  It reproduces the former GitHub Actions build
 # job with GitLab CI variables:
-#   RUN_NUMBER                     internal build number (default 15)
+#   RUN_NUMBER                     internal build number (default 16)
 #   RUN_ATTEMPT                    internal attempt suffix (default 1)
 #   REFERENCE_VENDOR_BOOT_URL      optional HTTPS stock vendor_boot URL
 #   OF_DEFAULT_KEYMASTER_VERSION   optional KeyMint version, empty by default
@@ -29,7 +29,14 @@
 # per-service boot HAL compatibility directory populated at prepare time from
 # the stock ramdisk's libc++.so/libbase.so plus the boot-hal-1-2 rc; the build
 # verifies the prepared compat libraries (regular non-empty ELF matching stock
-# SHA-256) and the rc's boot-compat-first LD_LIBRARY_PATH.
+# SHA-256) and the rc's boot-compat-first LD_LIBRARY_PATH.  Run-16 replaces
+# the service binary with the stock SPRD HIDL wrapper (registered for the
+# parent 1.0/1.1/1.2 interfaces with the vendor descriptor), adds
+# /system/lib64/hw to the boot-compat-first LD_LIBRARY_PATH, and overlays a
+# minimal one-line vendor/etc/selinux/vendor_hwservice_contexts label for
+# vendor.sprd.hardware.boot::IBootControl -> hal_bootctl_hwservice.  The build
+# verifies the prepared wrapper ELF/size/SHA-256, rc, hwservice label and
+# stock boot impl in verify_run16_stage.
 # The default GitLab.com shared runner may not have enough disk or RAM or the
 # long job timeout needed for a full AOSP/OrangeFox build; the capacity check
 # fails before syncing when that is the case.  See README.md.
@@ -43,7 +50,7 @@ ARTIFACTS_DIR="${RMX3834_CI_ARTIFACTS_DIR:-$REPO_ROOT/artifacts}"
 DEVICE_DEST="$WORK_ROOT/workspace/device/realme/RMX3834"
 OUT_DIR="$WORK_ROOT/workspace/out/target/product/RMX3834"
 
-RUN_NUMBER="${RUN_NUMBER:-15}"
+RUN_NUMBER="${RUN_NUMBER:-16}"
 RUN_ATTEMPT="${RUN_ATTEMPT:-1}"
 REFERENCE_VENDOR_BOOT_URL="${REFERENCE_VENDOR_BOOT_URL:-}"
 OF_DEFAULT_KEYMASTER_VERSION="${OF_DEFAULT_KEYMASTER_VERSION:-}"
@@ -58,6 +65,8 @@ RUN14_STATUS=0
 RUN14_RESULT="not run"
 RUN15_STATUS=0
 RUN15_RESULT="not run"
+RUN16_STATUS=0
+RUN16_RESULT="not run"
 BUILD_RESULT="not run"
 REF_VERIFY_DONE=0
 FINALIZE_DONE=0
@@ -77,7 +86,7 @@ fail() {
 
 validate_inputs() {
   if ! [[ "$RUN_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
-    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 15)"
+    fail "RUN_NUMBER must be a positive integer (1-10 digits, default 16)"
   fi
   if ! [[ "$RUN_ATTEMPT" =~ ^[1-9][0-9]{0,9}$ ]]; then
     fail "RUN_ATTEMPT must be a positive integer (1-10 digits, default 1)"
@@ -694,7 +703,7 @@ rc_path, compat_dir, tools_dir = sys.argv[1:4]
 sys.path.insert(0, tools_dir)
 import prepare_recovery
 
-EXPECTED_LD_LIBRARY_PATH = "setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin"
+EXPECTED_LD_LIBRARY_PATH = "setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib64/hw:/system/lib:/sbin"
 EXPECTED = {
     "libc++.so": (
         "794eb8fafd7be35da3725e9ec0b15189c6f4f2544f5b78afd8a647dde5b69195"
@@ -730,7 +739,7 @@ code_lines = [
     if line.strip() and not line.lstrip().startswith("#")
 ]
 required_rc_lines = [
-    "service boot-hal-1-2 /system/bin/android.hardware.boot@1.2-service",
+    "service boot-hal-1-2 /system/bin/vendor.sprd.hardware.boot@1.2-service",
     "interface android.hardware.boot@1.0::IBootControl default",
     "interface android.hardware.boot@1.1::IBootControl default",
     "interface android.hardware.boot@1.2::IBootControl default",
@@ -791,6 +800,214 @@ if errors:
 print(
     "run-15 boot HAL verified: boot-compat libs match stock SHA-256 and "
     "boot-hal-1-2 rc has boot-compat-first LD_LIBRARY_PATH"
+)
+PY
+}
+
+verify_run16_stage() {
+  echo "== Verify run-16 stock SPRD boot wrapper, rc, hwservice label and impl =="
+  local root_dir="$OUT_DIR/recovery/root"
+  local wrapper_path="$root_dir/system/bin/vendor.sprd.hardware.boot@1.2-service"
+  local rc_path="$root_dir/system/etc/init/android.hardware.boot@1.2-service.rc"
+  local hwsvc_path="$root_dir/vendor/etc/selinux/vendor_hwservice_contexts"
+  local impl_path="$root_dir/system/lib64/hw/android.hardware.boot@1.0-impl-1.2.so"
+  local aidl_rc="$root_dir/system/etc/init/android.hardware.boot-service.default_recovery.rc"
+  local sprd_aidl_rc="$root_dir/system/etc/init/vendor.sprd.hardware.boot-service.default_recovery.rc"
+  python3 - "$wrapper_path" "$rc_path" "$hwsvc_path" "$impl_path" "$aidl_rc" "$sprd_aidl_rc" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+wrapper_path, rc_path, hwsvc_path, impl_path, aidl_rc, sprd_aidl_rc = sys.argv[1:7]
+EXPECTED_WRAPPER_SIZE = 26080
+EXPECTED_WRAPPER_SHA256 = "691e74eea0e34065e81650b0ca2bf12862a2310b1ba0d0c6daa126b11ec7e368"
+EXPECTED_SERVICE = "boot-hal-1-2"
+EXPECTED_BINARY = "/system/bin/vendor.sprd.hardware.boot@1.2-service"
+EXPECTED_LD_LIBRARY_PATH = "setenv LD_LIBRARY_PATH /system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib64/hw:/system/lib:/sbin"
+EXPECTED_HWSERVICE_LINE = "vendor.sprd.hardware.boot::IBootControl   u:object_r:hal_bootctl_hwservice:s0"
+errors = []
+
+
+def read_regular(path, label):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        errors.append("missing prepared %s: %s" % (label, exc))
+        return None, None
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        errors.append("prepared %s is not a regular non-symlink file" % label)
+        return None, st
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        errors.append("cannot read prepared %s: %s" % (label, exc))
+        return None, st
+    return data, st
+
+
+wrapper_data, wrapper_st = read_regular(wrapper_path, "stock SPRD boot wrapper")
+if wrapper_data is not None:
+    mode = wrapper_st.st_mode & 0o777
+    if mode != 0o755:
+        errors.append("prepared wrapper mode %04o, expected 0755" % mode)
+    if len(wrapper_data) != EXPECTED_WRAPPER_SIZE:
+        errors.append(
+            "prepared wrapper size %d, expected %d"
+            % (len(wrapper_data), EXPECTED_WRAPPER_SIZE)
+        )
+    if wrapper_data[:4] != b"\x7fELF":
+        errors.append("prepared wrapper is not ELF")
+    digest = hashlib.sha256(wrapper_data).hexdigest()
+    if digest != EXPECTED_WRAPPER_SHA256:
+        errors.append(
+            "prepared wrapper SHA-256 %s != expected %s"
+            % (digest, EXPECTED_WRAPPER_SHA256)
+        )
+
+try:
+    with open(rc_path, "r", encoding="utf-8") as handle:
+        rc_raw = handle.read().splitlines()
+except OSError as exc:
+    errors.append("cannot read prepared boot-hal-1-2 rc: %s" % exc)
+    rc_raw = []
+if rc_raw:
+    code_lines = [
+        line.strip()
+        for line in rc_raw
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    expected_service_line = "service " + EXPECTED_SERVICE + " " + EXPECTED_BINARY
+    expected_interfaces = [
+        "interface android.hardware.boot@1.0::IBootControl default",
+        "interface android.hardware.boot@1.1::IBootControl default",
+        "interface android.hardware.boot@1.2::IBootControl default",
+    ]
+    expected_lines = [
+        expected_service_line,
+        expected_interfaces[0],
+        expected_interfaces[1],
+        expected_interfaces[2],
+        "user root",
+        "group root",
+        "disabled",
+        "seclabel u:r:recovery:s0",
+    ]
+    for line in expected_lines:
+        if line not in code_lines:
+            errors.append("prepared rc missing required line: %s" % line)
+    service_lines = [line for line in code_lines if line.startswith("service ")]
+    if service_lines != [expected_service_line]:
+        errors.append("prepared rc service lines %r" % (service_lines,))
+    interface_lines = [
+        line for line in code_lines if line.startswith("interface ")
+    ]
+    if interface_lines != expected_interfaces:
+        errors.append("prepared rc interfaces %r" % (interface_lines,))
+    ld_lines = [
+        line
+        for line in code_lines
+        if line.startswith("setenv LD_LIBRARY_PATH")
+    ]
+    if ld_lines != [EXPECTED_LD_LIBRARY_PATH]:
+        errors.append(
+            "prepared rc LD_LIBRARY_PATH lines %r, expected only %r"
+            % (ld_lines, EXPECTED_LD_LIBRARY_PATH)
+        )
+
+try:
+    hwsvc_st = os.lstat(hwsvc_path)
+except OSError as exc:
+    errors.append("missing prepared hwservice contexts file: %s" % exc)
+else:
+    if not stat.S_ISREG(hwsvc_st.st_mode) or stat.S_ISLNK(hwsvc_st.st_mode):
+        errors.append(
+            "prepared hwservice contexts file is not a regular non-symlink file"
+        )
+    else:
+        try:
+            with open(hwsvc_path, "rb") as handle:
+                hwsvc_data = handle.read()
+        except OSError as exc:
+            errors.append("cannot read prepared hwservice contexts file: %s" % exc)
+        else:
+            if b"\x00" in hwsvc_data:
+                errors.append("prepared hwservice contexts file contains NUL bytes")
+            else:
+                try:
+                    hwsvc_text = hwsvc_data.decode("utf-8")
+                except UnicodeDecodeError:
+                    errors.append("prepared hwservice contexts file is not UTF-8")
+                else:
+                    active = [
+                        line.strip()
+                        for line in hwsvc_text.splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")
+                    ]
+                    if active != [EXPECTED_HWSERVICE_LINE]:
+                        errors.append(
+                            "prepared hwservice contexts active mappings %r, expected only %r"
+                            % (active, EXPECTED_HWSERVICE_LINE)
+                        )
+
+impl_data, impl_st = read_regular(
+    impl_path, "stock boot HAL impl android.hardware.boot@1.0-impl-1.2.so"
+)
+if impl_data is not None:
+    if len(impl_data) == 0:
+        errors.append("prepared boot HAL impl is empty")
+    if impl_data[:4] != b"\x7fELF":
+        errors.append("prepared boot HAL impl is not ELF")
+
+
+def service_disabled(path, service_name):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError as exc:
+        errors.append("cannot read AIDL boot rc for %s: %s" % (service_name, exc))
+        return
+    in_service = False
+    seen = False
+    disabled = False
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw[:1].isspace():
+            if in_service:
+                in_service = False
+            parts = stripped.split()
+            if (
+                len(parts) >= 2
+                and parts[0] == "service"
+                and parts[1] == service_name
+            ):
+                in_service = True
+                seen = True
+            continue
+        if in_service and stripped == "disabled":
+            disabled = True
+    if not seen:
+        errors.append("missing AIDL boot service %s" % service_name)
+    elif not disabled:
+        errors.append("AIDL boot service %s is not disabled" % service_name)
+
+
+service_disabled(aidl_rc, "vendor.boot-default")
+service_disabled(sprd_aidl_rc, "vendor.sprd.boot-aidl-V1-recovery")
+
+if errors:
+    print(
+        "ERROR: run-16 boot HAL provider verification failed: %s"
+        % "; ".join(errors),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(
+    "run-16 boot HAL verified: stock SPRD wrapper ELF/size/SHA-256, rc, "
+    "hwservice label and boot impl match"
 )
 PY
 }
@@ -939,12 +1156,27 @@ __libcpp_verbose_abort, missing from the built libc++. Run-15 keeps the
 patchlevel override and adds a per-service boot-compat directory
 populated at prepare time from stock system/lib64 libc++.so/libbase.so
 plus the boot-hal-1-2 rc with boot-compat-first LD_LIBRARY_PATH; no
-global libc++ replacement or sepolicy is added. Run-15 awaits build and
-hardware testing. The gatekeeper err=110 remains separate and
+global libc++ replacement or sepolicy is added. Run-15 was built and
+hardware-tested on normal recovery: the per-service stock
+libc++.so/libbase.so loaded, patchlevel props were correct and /metadata
+mounted, but /data stayed unmounted and the UI stayed on the splash. The
+AOSP 1.2 wrapper rejected the stock SPRD implementation descriptor
+(LegacySupport: Implementation of android.hardware.boot@1.0::IBootControl/
+default is actually vendor.sprd.hardware.boot@1.2::IBootControl, not a
+android.hardware.boot@1.2::IBootControl!) and init reported Service
+'boot-hal-1-2' exited with status 1. Run-16 uses the stock SPRD HIDL
+wrapper binary, adds /system/lib64/hw to the boot-compat-first
+LD_LIBRARY_PATH, and overlays a minimal one-line vendor_hwservice_contexts
+label mapping vendor.sprd.hardware.boot::IBootControl to
+hal_bootctl_hwservice; the VINTF manifest is unchanged. Run-16 awaits
+build and hardware testing. The gatekeeper err=110 remains separate and
 unresolved: trustos shows tam_load_request failed to load
 com.android.trusty.gatekeeper and handle_conn_req failed (-2) sending
-the response because /odm is unmounted in recovery, so
-/odm/firmware/gatekeeper.elf is absent and no tsupplicant is available.
+the response, but the run-15 audit corrected the /odm mount claim: /odm
+mounts at 19.032 (dm-4) before the first TA request at 23.740 and
+/odm/firmware/gatekeeper.elf is present. The cause is the missing
+userspace TAM loader (stock vendor.tsupplicant/com.android.trusty.tamanager)
+that uploads com.android.trusty.gatekeeper from gatekeeper.elf.
 Fastboot-path DRM/touch/torch/vibrator retests remain deferred (the
 existing fastboot-path log is from the run-10 build).
 
@@ -959,8 +1191,9 @@ applied. The device tree also carries the run-11 VINTF, SELinux/init
 targeted restorecon and ueventd overlay fixes, the run-12 linker config,
 vendor-first keymint/gatekeeper environment/SELinux and disabled boot
 AIDL service fixes, run-14's KEYMINT_PATCHLEVEL_OVERRIDES KeyMint
-patchlevel alignment in tools/prepare_recovery.py, and run-15's
-per-service boot-compat libc++/libbase population plus boot-hal-1-2 rc.
+patchlevel alignment in tools/prepare_recovery.py, run-15's per-service
+boot-compat libc++/libbase population plus boot-hal-1-2 rc, and run-16's
+stock SPRD boot wrapper plus minimal vendor hwservice label.
 Diagnostic misc slots
 cover 0x20000 (boot), 0x40000/0x60000 (heartbeats), 0x80000 (klog),
 0xA0000 (adbd) and 0xC0000/0xE0000 (adbd-late); the payload is
@@ -971,12 +1204,18 @@ failed with KeyMint ErrorCode(-33) INVALID_KEY_BLOB and gatekeeper
 err=110 remained unresolved; see caution above). Run-13 was built and
 hardware-tested (UI reached, patchlevel-format warning gone, KeyMint
 started, /data still failed -33 due to the newer installed keyblob,
-gatekeeper err=110 unresolved because /odm is not mounted). Run-14 was
+gatekeeper err=110 unresolved because the userspace TAM loader
+(vendor.tsupplicant/com.android.trusty.tamanager) is missing while /odm
+mounts at 19.032 and gatekeeper.elf is present). Run-14 was
 built and hardware-tested (KeyMint keyblob upgrade succeeded with zero
 -33 errors, but the UI stalled at the splash waiting on
 cp_needsCheckpoint()/IBootControl while boot-hal-1-2 crash-looped on
-__libcpp_verbose_abort), and run-15 targets that boot HAL compatibility
-gap pending build and hardware testing.
+__libcpp_verbose_abort). Run-15 was built and hardware-tested (boot-compat
+libs loaded, /metadata mounted, but the AOSP 1.2 wrapper rejected the
+stock SPRD descriptor and boot-hal-1-2 exited with status 1 while /data
+stayed unmounted); run-16 targets that descriptor mismatch and the
+unlabeled hwservice with the stock SPRD wrapper, updated rc and minimal
+vendor_hwservice_contexts label pending build and hardware testing.
 EOF
   local reference_requested="not requested"
   if [ "$HAS_REFERENCE" = "true" ]; then
@@ -1070,10 +1309,21 @@ EOF
   local run15_overlay="incomplete (run validate job)"
   local run15_rc="$REPO_ROOT/recovery/root/system/etc/init/android.hardware.boot@1.2-service.rc"
   if [ -f "$run15_rc" ] \
-    && grep -Eq '^service[[:space:]]+boot-hal-1-2[[:space:]]+/system/bin/android\.hardware\.boot@1\.2-service[[:space:]]*$' "$run15_rc" \
-    && grep -Eq '^[[:space:]]*setenv[[:space:]]+LD_LIBRARY_PATH[[:space:]]+/system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin[[:space:]]*$' "$run15_rc" \
+    && grep -Eq '^service[[:space:]]+boot-hal-1-2[[:space:]]+/system/bin/vendor\.sprd\.hardware\.boot@1\.2-service[[:space:]]*$' "$run15_rc" \
+    && grep -Eq '^[[:space:]]*setenv[[:space:]]+LD_LIBRARY_PATH[[:space:]]+/system/lib64/boot-compat:/vendor/lib64:/vendor/lib:/system/lib64:/system/lib64/hw:/system/lib:/sbin[[:space:]]*$' "$run15_rc" \
     && grep -Eq '^[[:space:]]*seclabel[[:space:]]+u:r:recovery:s0[[:space:]]*$' "$run15_rc"; then
     run15_overlay="present (validated by ci/validate_static.py)"
+  fi
+  local run16_overlay="incomplete (run validate job)"
+  local run16_rc="$REPO_ROOT/recovery/root/system/etc/init/android.hardware.boot@1.2-service.rc"
+  local run16_wrapper="$REPO_ROOT/recovery/root/system/bin/vendor.sprd.hardware.boot@1.2-service"
+  local run16_hwsvc="$REPO_ROOT/recovery/root/vendor/etc/selinux/vendor_hwservice_contexts"
+  if [ -f "$run16_rc" ] \
+    && [ -f "$run16_wrapper" ] \
+    && [ -f "$run16_hwsvc" ] \
+    && grep -qF 'vendor.sprd.hardware.boot::IBootControl' "$run16_hwsvc" \
+    && grep -qF 'hal_bootctl_hwservice' "$run16_hwsvc"; then
+    run16_overlay="present (validated by ci/validate_static.py)"
   fi
   local artifact_listing
   artifact_listing=$(cd "$ARTIFACTS_DIR" && ls -1 | grep -v '^BUILD_SUMMARY\.txt$' | sed 's/^/  /' || true)
@@ -1094,6 +1344,8 @@ EOF
     echo "run14_patchlevel_prop_override_verify: ${RUN14_RESULT}"
     echo "run15_boot_hal_overlay: ${run15_overlay}"
     echo "run15_boot_hal_compat_verify: ${RUN15_RESULT}"
+    echo "run16_boot_hal_provider: ${run16_overlay}"
+    echo "run16_boot_hal_verify: ${RUN16_RESULT}"
     echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
     echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
     echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"
@@ -1265,6 +1517,22 @@ main() {
     RUN15_RESULT="skipped (build failed)"
   fi
 
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    set +e
+    ( set -euo pipefail; verify_run16_stage )
+    RUN16_STATUS=$?
+    set -e
+    if [ "$RUN16_STATUS" -eq 0 ]; then
+      RUN16_RESULT="passed (prepared stock SPRD wrapper, rc, hwservice label and boot impl verified)"
+    else
+      RUN16_RESULT="failed (exit ${RUN16_STATUS})"
+      echo "ERROR: run-16 boot HAL provider verification failed" >&2
+    fi
+  else
+    RUN16_STATUS=0
+    RUN16_RESULT="skipped (build failed)"
+  fi
+
   set +e
   finalize_artifacts
   FINALIZE_STATUS=$?
@@ -1277,13 +1545,14 @@ main() {
     || [ "$DIAG_STATUS" -ne 0 ] \
     || [ "$RUN14_STATUS" -ne 0 ] \
     || [ "$RUN15_STATUS" -ne 0 ] \
+    || [ "$RUN16_STATUS" -ne 0 ] \
     || [ "$FINALIZE_STATUS" -ne 0 ]; then
     overall=1
   fi
   if [ "$overall" -eq 0 ]; then
     echo "== Build job succeeded: OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT} =="
   else
-    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, run15_verify=${RUN15_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
+    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, run15_verify=${RUN15_STATUS}, run16_verify=${RUN16_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
   fi
   exit "$overall"
 }

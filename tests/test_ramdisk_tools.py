@@ -15,7 +15,9 @@ Covers:
     priority and protections, boot HAL compatibility libs
     (system/lib64/boot-compat libc++.so/libbase.so copied byte-exact from
     stock, fail-closed on missing/invalid stock libs, protected from
-    overlay, idempotent with no inode/mode/mtime churn),
+    overlay, idempotent with no inode/mode/mtime churn), overlay replacement
+    of an empty vendor_hwservice_contexts target with the exact hwservice
+    label line,
     idempotency (including mtimes/modes), staging cleanup on success/error,
     shell wrapper, default LZ4 path, and full stock CPIO merge counts with
     temp data under /opt/rmx3834 (cleaned up).
@@ -1259,6 +1261,73 @@ class PrepareTests(TmpCase):
         self.assertEqual(report.overlay_skipped_protected, 4)
         self.assertEqual(report.overlay_applied, 0)
         self.assertEqual(report.boot_compat_files_written, 2)
+
+    def test_prepare_overlay_replaces_empty_vendor_hwservice_contexts(self):
+        root = os.path.join(self.tmp, "root-hwsvc")
+        os.mkdir(root)
+        stock_cpio = os.path.join(self.tmp, "stock-hwsvc.cpio")
+        label_line = (
+            b"vendor.sprd.hardware.boot::IBootControl   "
+            b"u:object_r:hal_bootctl_hwservice:s0\n"
+        )
+        write_file(
+            stock_cpio,
+            build_cpio(
+                [
+                    cpio_entry("vendor", stat.S_IFDIR | 0o755),
+                    cpio_entry("vendor/etc", stat.S_IFDIR | 0o755),
+                    cpio_entry("vendor/etc/selinux", stat.S_IFDIR | 0o755),
+                    cpio_entry(
+                        "vendor/etc/selinux/vendor_hwservice_contexts",
+                        stat.S_IFREG | 0o644,
+                        b"",
+                        mtime=4321,
+                    ),
+                ]
+                + boot_compat_stock_entries()
+            ),
+        )
+        overlay = os.path.join(self.tmp, "overlay-hwsvc")
+        write_file(
+            os.path.join(
+                overlay,
+                "vendor/etc/selinux/vendor_hwservice_contexts",
+            ),
+            label_line,
+            0o644,
+        )
+        staging_base = os.path.join(self.tmp, "staging-hwsvc")
+        os.mkdir(staging_base)
+        report = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        target = os.path.join(
+            root,
+            "vendor/etc/selinux/vendor_hwservice_contexts",
+        )
+        st = os.lstat(target)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertFalse(os.path.islink(target))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o644)
+        self.assertEqual(st.st_size, len(label_line))
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), label_line)
+        self.assertEqual(report.overlay_applied, 1)
+        self.assertEqual(report.overlay_unchanged, 0)
+
+        report2 = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), label_line)
+        self.assertEqual(report2.overlay_applied, 0)
+        self.assertEqual(report2.overlay_unchanged, 1)
 
     def test_prepare_prop_security_patch_overrides_and_idempotency(self):
         root = os.path.join(self.tmp, "root-patch-props")
