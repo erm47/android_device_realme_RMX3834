@@ -5,7 +5,8 @@
 # legacy /sys/class/android_usb/android0 interface.  This recovery uses the
 # configfs gadget g1 created in init.recovery.common.rc on init:
 #   idVendor 0x18D1, ADB/sideload idProduct 0xD001, fastboot idProduct 0x4EE0
-#   UDC ${sys.usb.controller} (musb-hdrc.0.auto from system.prop)
+#   UDC ${sys.usb.controller} (runtime property; the static system.prop
+#   value is not used by the bind path)
 #
 # OrangeFox system/etc/init/hw/init.rc already has the property-only
 # configfs bind/unbind triggers for sys.usb.config=adb, sideload, fastboot
@@ -46,3 +47,20 @@ on property:sys.usb.config=mass_storage,adb && property:sys.usb.ffs.ready=1 && p
     symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
     write /config/usb_gadget/g1/UDC ${sys.usb.controller}
     setprop sys.usb.state ${sys.usb.config}
+
+# Fastboot-only bounded UDC bind retry.  Upstream init.rc performs the single
+# configfs bind action (idProduct, configuration, f1 link, UDC write) and then
+# sets sys.usb.state=fastboot even if that UDC write failed with -19 during
+# musb bring-up.  This disabled oneshot helper starts only after that
+# completion state, retries just the runtime ${sys.usb.controller} UDC write
+# for ~10s, and exits as soon as the gadget is bound or the mode changes.  It
+# never writes product/config/f1/state and never adds a competing bind action.
+service rmx3834-usb-fastboot-bind /system/bin/sh /system/bin/rmx3834-usb-fastboot-bind.sh
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
+
+on property:sys.usb.state=fastboot && property:sys.usb.config=fastboot && property:sys.usb.ffs.ready=1 && property:sys.usb.configfs=1
+    start rmx3834-usb-fastboot-bind
