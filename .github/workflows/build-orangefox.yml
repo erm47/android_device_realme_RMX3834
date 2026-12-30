@@ -553,6 +553,87 @@ jobs:
             echo "::warning::issue_atomic/graphics_drm.cpp exists in the device tree but is NOT copied or applied; the audited run-8 patch edits upstream minuitwrp/graphics_drm.cpp instead."
           fi
 
+      - name: Apply RMX3834 run-17 fox_12.1 720x1600 theme patch
+        run: |
+          set -euo pipefail
+          theme_root="$GITHUB_WORKSPACE/workspace/bootable/recovery"
+          vars="$theme_root/gui/theme/portrait_hdpi/resources/vars.xml"
+          settings="$theme_root/gui/theme/portrait_hdpi/pages/settings.xml"
+          customization="$theme_root/gui/theme/portrait_hdpi/pages/customization.xml"
+          install="$theme_root/gui/theme/portrait_hdpi/pages/install.xml"
+          splash="$theme_root/gui/theme/portrait_hdpi/splash.xml"
+          pages_cpp="$theme_root/gui/pages.cpp"
+          for rel in \
+            gui/theme/portrait_hdpi/resources/vars.xml \
+            gui/theme/portrait_hdpi/pages/settings.xml \
+            gui/theme/portrait_hdpi/pages/customization.xml \
+            gui/theme/portrait_hdpi/pages/install.xml \
+            gui/theme/portrait_hdpi/splash.xml \
+            gui/pages.cpp; do
+            if [ ! -s "$theme_root/$rel" ]; then
+              echo "::error::Synced OrangeFox tree is missing $rel"
+              exit 1
+            fi
+          done
+          patch_tool="$GITHUB_WORKSPACE/tools/patch_fox_theme.py"
+          if [ ! -f "$patch_tool" ]; then
+            patch_tool="$GITHUB_WORKSPACE/workspace/device/realme/RMX3834/tools/patch_fox_theme.py"
+          fi
+          if [ ! -f "$patch_tool" ]; then
+            echo "::error::tools/patch_fox_theme.py not found in the checked-out device tree"
+            exit 1
+          fi
+          artifacts_dir="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$artifacts_dir"
+          before=$(sha256sum "$vars" "$settings" "$customization" "$install" "$splash" "$pages_cpp" | awk '{print $1}' | paste -sd, -)
+          {
+            echo "fox_12.1 720x1600 theme patched with tools/patch_fox_theme.py"
+            echo "theme_root: $theme_root"
+            echo "patch_tool: $patch_tool"
+            echo "sha256_before: $before"
+          } > "$artifacts_dir/FOX_THEME_PATCHED.txt"
+          python3 "$patch_tool" "$theme_root" >> "$artifacts_dir/FOX_THEME_PATCHED.txt" 2>&1
+          python3 "$patch_tool" --check "$theme_root" >> "$artifacts_dir/FOX_THEME_PATCHED.txt" 2>&1
+          after=$(sha256sum "$vars" "$settings" "$customization" "$install" "$splash" "$pages_cpp" | awk '{print $1}' | paste -sd, -)
+          echo "sha256_after: $after" >> "$artifacts_dir/FOX_THEME_PATCHED.txt"
+          for marker in \
+            '<variable name="ws_cards_y5" value="%cutout_w%+1380"/>' \
+            '<variable name="card4_btn_y" value="1432+%cutout_w%"/>'; do
+            if ! grep -qF "$marker" "$vars"; then
+              echo "::error::Patched vars.xml missing expected run-17 marker: $marker"
+              exit 1
+            fi
+          done
+          if ! grep -qF '<placement x="0" y="%row1_2_y%" w="%screen_w%" h="540"/>' "$settings" \
+            || ! grep -qF '<placement x="%gl_text_x%" y="916"/>' "$settings"; then
+            echo "::error::Patched settings.xml missing expected run-17 timezone markers"
+            exit 1
+          fi
+          for caption in 286 560 816; do
+            if ! grep -qF "<placement x=\"%col1_x%\" y=\"${caption}\" />" "$customization"; then
+              echo "::error::Patched customization.xml missing expected run-17 workshop caption y=${caption}"
+              exit 1
+            fi
+          done
+          if ! grep -qF '<placement x="0" y="%row2_2a_y%" w="%screen_w%" h="360"/>' "$install"; then
+            echo "::error::Patched install.xml missing expected run-17 flash-image list height"
+            exit 1
+          fi
+          if ! grep -qF '<resolution width="1080" height="1920"/>' "$splash"; then
+            echo "::error::Patched splash.xml missing height=\"1920\" resolution"
+            exit 1
+          fi
+          if grep -qF 'h="1920"' "$splash" || grep -qF 'resizing' "$splash"; then
+            echo "::error::Patched splash.xml still has h= typo or unexpected resizing"
+            exit 1
+          fi
+          if ! grep -qF 'if (height_res_attr) {' "$pages_cpp"; then
+            echo "::error::Patched gui/pages.cpp missing run-17 missing-height guard"
+            exit 1
+          fi
+          echo "fox_12.1 720x1600 theme patch applied and verified" >> "$artifacts_dir/FOX_THEME_PATCHED.txt"
+          echo "fox_12.1 720x1600 theme patch applied and verified"
+
       - name: Prepare build tree stubs and locate tools
         env:
           HAS_REFERENCE: ${{ steps.reference_vendor_boot.outputs.path != '' }}
@@ -779,6 +860,167 @@ jobs:
           )
           write_artifact("REFERENCE_MERGE_VERIFIED.txt", message)
           print(message)
+          PY
+
+      - name: Verify run-17 720x1600 UI payload
+        if: always() && steps.build.outcome == 'success'
+        env:
+          OUT_DIR: ${{ github.workspace }}/workspace/out/target/product/RMX3834
+          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACTS_DIR"
+          python3 - "$OUT_DIR" "$ARTIFACTS_DIR" "$GITHUB_WORKSPACE/workspace/bootable/recovery" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          out_dir, artifacts_dir, theme_root = sys.argv[1:4]
+          twres = os.path.join(out_dir, "recovery", "root", "twres")
+          errors = []
+
+          theme_relpaths = (
+              "resources/vars.xml",
+              "pages/settings.xml",
+              "pages/customization.xml",
+              "pages/install.xml",
+              "splash.xml",
+          )
+          theme_texts = {}
+          for rel in theme_relpaths:
+              path = os.path.join(twres, rel)
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      text = fh.read()
+              except OSError as exc:
+                  errors.append("missing prepared twres/%s: %s" % (rel, exc))
+                  text = ""
+              theme_texts[rel] = text
+              if text:
+                  try:
+                      ET.fromstring(text)
+                  except ET.ParseError as exc:
+                      errors.append("prepared twres/%s is not well formed XML: %s" % (rel, exc))
+
+          expected_markers = {
+              "resources/vars.xml": (
+                  '<variable name="ws_cards_y5" value="%cutout_w%+1380"/>',
+                  '<variable name="card4_y" value="1200+%cutout_w%"/>',
+                  '<variable name="card4_btn_y" value="1432+%cutout_w%"/>',
+                  '<variable name="cardtxt_7" value="1308+%cutout_w%"/>',
+                  '<variable name="card_img4_y" value="1248+%cutout_w%"/>',
+              ),
+              "pages/settings.xml": (
+                  '<placement x="0" y="%row1_2_y%" w="%screen_w%" h="540"/>',
+                  '<placement x="%gl_text_x%" y="916"/>',
+                  '<placement x="0" y="966" w="%screen_w%" h="%lb_group_l2%"/>',
+                  '<placement x="%gl_text_x%" y="1246"/>',
+                  '<placement x="%gl_text_x%" y="1296"/>',
+                  '<placement x="%gl_text_x%" y="1390"/>',
+                  '<placement x="%gl_text_x%" y="1440"/>',
+              ),
+              "pages/customization.xml": (
+                  '<placement x="%col1_x%" y="286" />',
+                  '<placement x="%col1_x%" y="560" />',
+                  '<placement x="%col1_x%" y="816" />',
+              ),
+              "pages/install.xml": (
+                  '<placement x="0" y="%row2_2a_y%" w="%screen_w%" h="360"/>',
+                  '<placement x="%col1_x_caption%" y="950"/>',
+                  '<placement x="0" y="995" w="%screen_w%" h="%lb_l1%"/>',
+              ),
+              "splash.xml": (
+                  '<resolution width="1080" height="1920"/>',
+              ),
+          }
+          old_markers = {
+              "resources/vars.xml": (
+                  '<variable name="ws_cards_y1" value="%cutout_w%+488"/>',
+                  '<variable name="ws_cards_y2" value="%cutout_w%+848"/>',
+                  '<variable name="ws_cards_y3" value="%cutout_w%+1208"/>',
+                  '<variable name="ws_cards_y4" value="%cutout_w%+1464"/>',
+                  '<variable name="ws_cards_y5" value="%cutout_w%+1720"/>',
+                  '<variable name="cardtxt_1" value="718+%cutout_w%"/>',
+                  '<variable name="cardtxt_2" value="778+%cutout_w%"/>',
+                  '<variable name="cardtxt_3" value="1006+%cutout_w%"/>',
+                  '<variable name="cardtxt_4" value="1066+%cutout_w%"/>',
+                  '<variable name="cardtxt_5" value="1294+%cutout_w%"/>',
+                  '<variable name="cardtxt_6" value="1354+%cutout_w%"/>',
+                  '<variable name="cardtxt_7" value="1582+%cutout_w%"/>',
+                  '<variable name="card1_y" value="576+%cutout_w%"/>',
+                  '<variable name="card2_y" value="864+%cutout_w%"/>',
+                  '<variable name="card3_y" value="1152+%cutout_w%"/>',
+                  '<variable name="card4_y" value="1440+%cutout_w%"/>',
+                  '<variable name="card4_btn_y" value="1604+%cutout_w%"/>',
+                  '<variable name="card1_mtag_y" value="636+%cutout_w%"/>',
+                  '<variable name="card2_mtag_y" value="924+%cutout_w%"/>',
+                  '<variable name="card3_mtag_y" value="1212+%cutout_w%"/>',
+                  '<variable name="card_img1_y" value="648+%cutout_w%"/>',
+                  '<variable name="card_img2_y" value="936+%cutout_w%"/>',
+                  '<variable name="card_img3_y" value="1224+%cutout_w%"/>',
+                  '<variable name="card_img4_y" value="1512+%cutout_w%"/>',
+              ),
+              "pages/settings.xml": (
+                  '<placement x="0" y="%row1_2_y%" w="%screen_w%" h="%lb_group_l7%"/>',
+                  '<placement x="%gl_text_x%" y="%row5_2a_y%"/>\n\t\t\t\t<text>{@options_cptn}</text>',
+                  '<placement x="0" y="%row5_3a_y%" w="%screen_w%" h="%lb_group_l2%"/>',
+                  '<placement x="%gl_text_x%" y="%row7_2a_y%"/>',
+                  '<placement x="%gl_text_x%" y="%row7_3a_y%"/>',
+                  '<placement x="%gl_text_x%" y="%row7_2a_y%" w="%input_w%" h="%mb_h_hide%"/>',
+                  '<placement x="%gl_text_x%" y="%row8_2a_y%"/>',
+                  '<placement x="%gl_text_x%" y="%row8_3a_y%"/>',
+                  '<placement x="%gl_text_x%" y="%row8_2a_y%" w="%input_w%" h="%mb_h_hide%"/>',
+              ),
+              "pages/customization.xml": (
+                  '<placement x="%col1_x%" y="%row1_1_y%" />',
+                  '<placement x="%col1_x%" y="%row3_1_y%" />',
+                  '<placement x="%col1_x%" y="%row5_1_y%" />',
+              ),
+              "pages/install.xml": (
+                  '<placement x="0" y="%row2_2a_y%" w="%screen_w%" h="%options_list_num_2%"/>',
+                  '<placement x="%col1_x_caption%" y="%row7_3_y%"/>',
+                  '<placement x="0" y="%row8_1_y%" w="%screen_w%" h="%lb_l1%"/>',
+              ),
+              "splash.xml": (
+                  'h="1920"',
+                  'resizing',
+              ),
+          }
+          for rel, markers in expected_markers.items():
+              text = theme_texts.get(rel, "")
+              if not text:
+                  continue
+              for marker in markers:
+                  if marker not in text:
+                      errors.append("prepared twres/%s missing marker: %s" % (rel, marker))
+          for rel, markers in old_markers.items():
+              text = theme_texts.get(rel, "")
+              if not text:
+                  continue
+              for marker in markers:
+                  if marker in text:
+                      errors.append("prepared twres/%s still has old marker: %s" % (rel, marker))
+
+          pages_cpp = os.path.join(theme_root, "gui", "pages.cpp")
+          try:
+              with open(pages_cpp, encoding="utf-8") as fh:
+                  pages_text = fh.read()
+          except OSError as exc:
+              errors.append("missing workspace gui/pages.cpp: %s" % exc)
+              pages_text = ""
+          if pages_text:
+              guard_count = pages_text.count("if (height_res_attr) {")
+              if guard_count != 1:
+                  errors.append("workspace gui/pages.cpp must contain exactly one 'if (height_res_attr) {' guard (found %d)" % guard_count)
+
+          patch_log = os.path.join(artifacts_dir, "FOX_THEME_PATCHED.txt")
+          if not os.path.isfile(patch_log) or os.path.getsize(patch_log) == 0:
+              errors.append("missing or empty run-17 theme patch log FOX_THEME_PATCHED.txt")
+
+          if errors:
+              print("::error::run-17 720x1600 UI payload verification failed: " + "; ".join(errors))
+              sys.exit(1)
+          print("run-17 720x1600 UI payload verified: twres XML parse + expected markers + old-marker absence, gui/pages.cpp has exactly one missing-height guard, and FOX_THEME_PATCHED.txt exists")
           PY
 
       - name: Verify run-14/run-15/run-16 prepared recovery payload
@@ -1168,7 +1410,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: OrangeFox-RMX3834-fox_12.1-run-${{ env.RUN_NUMBER }}-${{ env.RUN_ATTEMPT }}-fbe-only
+          name: OrangeFox-RMX3834-fox_12.1-run-${{ env.RUN_NUMBER }}-${{ env.RUN_ATTEMPT }}-fbe-ui
           path: artifacts/
           if-no-files-found: warn
           retention-days: 14
