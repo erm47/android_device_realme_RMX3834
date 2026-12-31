@@ -102,10 +102,12 @@ device tree. Keep these facts current as hardware/CI verification advances.
   start (fastbootd's `IHealth::getService` was blocking before ep0 and
   `sys.usb.ffs.ready=1`), fastboot configfs UDC bind retry helper, 720x1600
   `fox_12.1` theme patch, battery legacy sysfs flag and raw SPRD torch patch.
-  It adds only the deferred FBE keyring trigger
+  It adds the deferred FBE keyring trigger
   (`on property:ro.crypto.state=encrypted && property:ro.crypto.type=file`
   running `install_keyring`) at the end of
-  `recovery/root/init.recovery.common.rc`. The proven run-17/fbe-only root
+  `recovery/root/init.recovery.common.rc` and the Stage 1 stock
+  `tsupplicant`/Gatekeeper TA closure (three overlay files; see the Stage 1
+  section below). The proven run-17/fbe-only root
   cause was the early `on init install_keyring`: the init wrapper pre-filled
   `ro.crypto.state=encrypted` and `ro.crypto.type=file`, so init tried to
   apply an fscrypt policy to `/data/misc` while `/data` was unmounted, failed
@@ -1384,6 +1386,78 @@ recovery ADB: `"0x0012\n"` turns the torch on, `"0x0013\n"` turns it off, and
   enforce tool/config/CI wiring.
 - **Hardware status:** raw node protocol user-tested via recovery ADB; the
   integrated OrangeFox UI toggle on RMX3834 is **not yet hardware-tested**.
+
+## Stage 1: stock tsupplicant TAM loader and Gatekeeper TA closure
+
+Stage 1 addresses the recovery Gatekeeper Trusty `err=110` TIPC/TAM failure
+(`tam_load_request ... failed (-2) to send response`) by adding the missing
+userspace TAM loader and its dynamic TA image. It adds exactly three files
+under `recovery/root/`:
+
+| Overlay file | Source/provenance | Size | Mode | SHA-256 |
+| --- | --- | ---: | --- | --- |
+| `vendor/bin/tsupplicant` | stock `vendor_a/bin/tsupplicant`, byte-exact | 11,232 B | `0755` | `2b9fd66cf8d3e45ac51690ac0d80042c3d79408c9b07e36fd721b063e1c7e343` |
+| `vendor/firmware/gatekeeper.elf` | stock `odm_a/firmware/gatekeeper.elf`, whole ASTO container | 90,448 B | `0644` | `6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d` |
+| `vendor/etc/init/tsupplicant.rc` | authored minimal recovery rc | 420 B | `0644` | `97bd2ba828755142189bd4c97ac554ba5ebbddbeb08193b4d991196adc4dfae4` |
+
+The TA must stay the whole 90,448 B ASTO image (magic `ASTO`, embedded ELF at
+offset `0x30`); the 90,400 B bare ELF extraction is not accepted as the
+container. The authored rc has the exact stock arguments and recovery
+options:
+
+```rc
+service vendor.tsupplicant /vendor/bin/tsupplicant odm/firmware odm/firmware/fingerprint vendor/firmware
+    class core
+    user system
+    group system
+    seclabel u:r:recovery:s0
+```
+
+It contains a concise comment explaining the class-core recovery start and no
+`disabled`, `oneshot`, stock factorytest/cali/property triggers, duplicate
+service name, storage proxy/`sprdstorageproxyd`, or Stage 2 files/rc. The
+existing board rc already runs `class_start core` before `class_start hal`,
+the gatekeeper rc stays `class hal`, and the deferred `install_keyring` block
+at the end of `recovery/root/init.recovery.common.rc` remains unchanged. Do
+not modify UI files, board rc ordering, gatekeeper rc, keymint, linker/ld.config,
+fstab, SELinux policy or VINTF manifest for Stage 1. The optional ns/prodnv
+storage proxies are not included; the separate storage-proxy Stage 2 is
+deferred.
+
+Expected logs on hardware: `tsupplicant` must log
+`fopen (/vendor/firmware/gatekeeper.elf) success!` and `fize_sizse is 90448`;
+gatekeeper HAL must register `IGatekeeper/default` without
+`tipc_connect ... (err=110)` / `Error initializing trusty session: -110`, and
+Trusty must stop repeating `tam_load_request ... failed (-2) to send
+response`. Registration alone is not success; the TAM load evidence matters.
+
+Before any PIN entry, run this verbatim command twice a few seconds apart:
+
+```bash
+adb -s YOUR_DEVICE_SERIAL shell "ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'"
+```
+
+Require `hwservicemanager`, the gatekeeper HAL and `tsupplicant` present in
+both outputs with identical PIDs. If missing, restarting, or PIDs differ, do
+not attempt the PIN: capture `dmesg`/`/tmp/recovery.log` (and logcat/Trusty
+log if available) and stop.
+
+Validation wiring: `tests/test_tsupplicant_closure.py` covers the exact
+artifact size/hash/mode, ASTO + embedded ELF, exact rc service/options,
+service-name uniqueness and no Stage 2, gatekeeper `class hal`, board ordering
+and deferred `install_keyring`; `ci/validate_static.py`
+(`check_stage1_tsupplicant_closure`) and
+`ValidateStaticStage1TsupplicantTests` in `tests/test_validate_static.py`
+enforce those checks plus docs/audit/build/workflow markers with mutation
+cases; `ci/build_orangefox.sh` runs `verify_stage1_tsupplicant_closure`
+(`STAGE1_STATUS`/`STAGE1_RESULT`, summary `stage1_gatekeeper_tam_closure`/
+`stage1_gatekeeper_tam_verify`); `.github/workflows/build-orangefox.yml`
+verifies the prepared payload and writes
+`STAGE1_GATEKEEPER_TAM_PAYLOAD_VERIFIED.txt`. **Hardware status: statically
+validated and unit-tested only; not built or hardware-tested.** TAM
+acceptance in recovery, recovery's Verify request version (v0/v1 vs v2), and
+whether storage proxies are ever required remain unproven until hardware
+evidence.
 
 ## test/next-fbe: deferred FBE keyring trigger
 

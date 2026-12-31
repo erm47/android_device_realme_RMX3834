@@ -1257,6 +1257,284 @@ jobs:
           print(summary)
           PY
 
+      - name: Verify Stage 1 tsupplicant and ASTO Gatekeeper TA payload
+        if: always() && steps.build.outcome == 'success'
+        env:
+          OUT_DIR: ${{ github.workspace }}/workspace/out/target/product/RMX3834
+          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACTS_DIR"
+          python3 - "$OUT_DIR" "$ARTIFACTS_DIR" "${RUN_NUMBER}-${RUN_ATTEMPT}" <<'PY'
+          import hashlib
+          import os
+          import stat
+          import sys
+
+          out_dir, artifacts_dir, run_label = sys.argv[1:4]
+          root = os.path.join(out_dir, "recovery", "root")
+          errors = []
+
+
+          def read_regular(rel, label, expected_mode):
+              path = os.path.join(root, rel)
+              try:
+                  st = os.lstat(path)
+              except OSError as exc:
+                  errors.append("missing prepared %s (%s): %s" % (label, rel, exc))
+                  return None
+              if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                  errors.append("prepared %s is not a regular non-symlink file" % label)
+                  return None
+              mode = st.st_mode & 0o777
+              if mode != expected_mode:
+                  errors.append(
+                      "prepared %s mode %04o, expected %04o"
+                      % (label, mode, expected_mode)
+                  )
+              try:
+                  with open(path, "rb") as fh:
+                      return fh.read()
+              except OSError as exc:
+                  errors.append("cannot read prepared %s: %s" % (label, exc))
+                  return None
+
+
+          def strip_comment(line):
+              if line.lstrip().startswith("#"):
+                  return ""
+              return line.split("#", 1)[0]
+
+
+          def parse_sections(text):
+              sections = []
+              current = None
+              for raw in text.splitlines():
+                  code_raw = strip_comment(raw).rstrip()
+                  if not code_raw.strip():
+                      continue
+                  if not code_raw[:1].isspace():
+                      header = " ".join(code_raw.strip().split())
+                      current = {
+                          "kind": header.split(None, 1)[0],
+                          "header": header,
+                          "commands": [],
+                      }
+                      sections.append(current)
+                  elif current is not None:
+                      current["commands"].append(" ".join(code_raw.strip().split()))
+              return sections
+
+
+          ts_data = read_regular("vendor/bin/tsupplicant", "stock tsupplicant", 0o755)
+          if ts_data is not None:
+              if len(ts_data) != 11232:
+                  errors.append(
+                      "stock tsupplicant size %d != 11232" % len(ts_data)
+                  )
+              if ts_data[:4] != b"\x7fELF":
+                  errors.append("stock tsupplicant is not an ELF file")
+              digest = hashlib.sha256(ts_data).hexdigest()
+              if digest != "2b9fd66cf8d3e45ac51690ac0d80042c3d79408c9b07e36fd721b063e1c7e343":
+                  errors.append("stock tsupplicant SHA-256 %s != expected" % digest)
+
+          ta_data = read_regular(
+              "vendor/firmware/gatekeeper.elf", "whole ASTO gatekeeper.elf", 0o644
+          )
+          if ta_data is not None:
+              if len(ta_data) != 90448:
+                  errors.append(
+                      "gatekeeper.elf size %d != 90448 (must be whole ASTO container, not bare ELF)"
+                      % len(ta_data)
+                  )
+              if ta_data[:4] != b"ASTO":
+                  errors.append(
+                      "gatekeeper.elf magic %r != ASTO" % (ta_data[:4],)
+                  )
+              if ta_data[0x30:0x34] != b"\x7fELF":
+                  errors.append(
+                      "gatekeeper.elf lacks embedded ELF magic at offset 0x30"
+                  )
+              digest = hashlib.sha256(ta_data).hexdigest()
+              if digest != "6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d":
+                  errors.append("gatekeeper.elf SHA-256 %s != expected" % digest)
+
+          ts_rc_data = read_regular(
+              "vendor/etc/init/tsupplicant.rc", "tsupplicant.rc", 0o644
+          )
+          ts_rc_text = None
+          if ts_rc_data is not None:
+              if b"\x00" in ts_rc_data:
+                  errors.append("tsupplicant.rc contains NUL bytes")
+              elif not ts_rc_data.endswith(b"\n"):
+                  errors.append("tsupplicant.rc must end with a trailing newline")
+              else:
+                  try:
+                      ts_rc_text = ts_rc_data.decode("utf-8")
+                  except UnicodeDecodeError:
+                      errors.append("tsupplicant.rc is not valid UTF-8")
+          if ts_rc_text is not None:
+              comments = [
+                  line.strip()
+                  for line in ts_rc_text.splitlines()
+                  if line.lstrip().startswith("#")
+              ]
+              comment_text = " ".join(comments).lower()
+              if not comments or "recovery" not in comment_text or "core" not in comment_text:
+                  errors.append(
+                      "tsupplicant.rc must comment the class-core recovery start"
+                  )
+              for raw in ts_rc_text.splitlines():
+                  code = strip_comment(raw).strip()
+                  if not code:
+                      continue
+                  tokens = code.split()
+                  if tokens and tokens[0] in ("on", "disabled", "oneshot"):
+                      errors.append(
+                          "tsupplicant.rc has forbidden trigger/option: %s" % code
+                      )
+                  for marker in (
+                      "factorytest",
+                      "ro.bootmode=cali",
+                      "vendor.sprd.tsupplicant.enabled",
+                      "vendor.tsupplicant-cali",
+                      "storageproxy",
+                      "sprdstorageproxyd",
+                      "vendor.rpmbproxy",
+                      "vendor.nsproxy",
+                      "vendor.prodproxy",
+                      "vendor.teensproxy",
+                  ):
+                      if marker in code:
+                          errors.append(
+                              "tsupplicant.rc references forbidden %s: %s"
+                              % (marker, code)
+                          )
+              sections = parse_sections(ts_rc_text)
+              expected_service = "service vendor.tsupplicant /vendor/bin/tsupplicant odm/firmware odm/firmware/fingerprint vendor/firmware"
+              expected_options = [
+                  "class core",
+                  "user system",
+                  "group system",
+                  "seclabel u:r:recovery:s0",
+              ]
+              if len(sections) != 1:
+                  errors.append(
+                      "tsupplicant.rc must contain exactly one service section, found %d"
+                      % len(sections)
+                  )
+              else:
+                  section = sections[0]
+                  if section["kind"] != "service":
+                      errors.append("tsupplicant.rc section is not a service")
+                  if section["header"] != expected_service:
+                      errors.append(
+                          "tsupplicant.rc service header %r != %r"
+                          % (section["header"], expected_service)
+                      )
+                  if section["commands"] != expected_options:
+                      errors.append(
+                          "tsupplicant.rc options %r != %r"
+                          % (section["commands"], expected_options)
+                      )
+
+          gk_rc_data = read_regular(
+              "vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc",
+              "gatekeeper rc",
+              0o644,
+          )
+          if gk_rc_data is not None:
+              digest = hashlib.sha256(gk_rc_data).hexdigest()
+              if digest != "01029ab02448dfb0977ccbd178b4a303c6655d156ae031cfd3ee9fb80d11ccb8":
+                  errors.append("gatekeeper rc SHA-256 %s != unchanged expected" % digest)
+              try:
+                  gk_text = gk_rc_data.decode("utf-8")
+              except UnicodeDecodeError:
+                  errors.append("gatekeeper rc is not valid UTF-8")
+                  gk_text = ""
+              gk_blocks = [
+                  section
+                  for section in parse_sections(gk_text)
+                  if section["kind"] == "service"
+                  and section["header"].split()[:2]
+                  == ["service", "vendor.gatekeeper-1-0"]
+              ]
+              if len(gk_blocks) != 1:
+                  errors.append("gatekeeper rc must define exactly one vendor.gatekeeper-1-0 service")
+              elif "class hal" not in gk_blocks[0]["commands"]:
+                  errors.append("gatekeeper rc must keep class hal")
+
+          board_data = read_regular(
+              "init.recovery.ums9230_hulk.rc", "board recovery rc", 0o644
+          )
+          if board_data is not None:
+              try:
+                  board_text = board_data.decode("utf-8")
+              except UnicodeDecodeError:
+                  board_text = ""
+                  errors.append("board recovery rc is not valid UTF-8")
+              boot_commands = []
+              for section in parse_sections(board_text):
+                  if section["kind"] == "on" and section["header"] == "on boot":
+                      boot_commands.extend(section["commands"])
+              core_count = boot_commands.count("class_start core")
+              hal_count = boot_commands.count("class_start hal")
+              if core_count != 1 or hal_count != 1:
+                  errors.append(
+                      "board rc must contain one class_start core and one class_start hal (found %d/%d)"
+                      % (core_count, hal_count)
+                  )
+              elif boot_commands.index("class_start core") > boot_commands.index("class_start hal"):
+                  errors.append("board rc must run class_start core before class_start hal")
+
+          common_data = read_regular(
+              "init.recovery.common.rc", "common recovery rc", 0o644
+          )
+          if common_data is not None:
+              try:
+                  common_text = common_data.decode("utf-8")
+              except UnicodeDecodeError:
+                  common_text = ""
+                  errors.append("common recovery rc is not valid UTF-8")
+              common_sections = parse_sections(common_text)
+              deferred_trigger = (
+                  "on property:ro.crypto.state=encrypted && property:ro.crypto.type=file"
+              )
+              if (
+                  not common_sections
+                  or common_sections[-1]["kind"] != "on"
+                  or common_sections[-1]["header"] != deferred_trigger
+                  or common_sections[-1]["commands"] != ["install_keyring"]
+              ):
+                  errors.append(
+                      "common recovery rc final deferred install_keyring block changed"
+                  )
+
+          if errors:
+              print(
+                  "::error::Stage 1 tsupplicant/Gatekeeper payload verification failed: "
+                  + "; ".join(errors)
+              )
+              sys.exit(1)
+          pre_pin_command = '''adb -s YOUR_DEVICE_SERIAL shell "ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'"'''
+          summary = (
+              "run-%s Stage 1 Gatekeeper/TAM payload verified: stock tsupplicant 11232 B 0755 "
+              "SHA-256 2b9fd66cf8d3e45ac51690ac0d80042c3d79408c9b07e36fd721b063e1c7e343, whole "
+              "ASTO gatekeeper.elf 90448 B 0644 ELF at 0x30 SHA-256 "
+              "6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d, exact "
+              "tsupplicant.rc class core/user system/group system/recovery seclabel with no "
+              "disabled/oneshot/triggers/storage proxies, gatekeeper rc class hal, core-before-hal "
+              "board order, deferred install_keyring unchanged; expected tsupplicant logs "
+              "'fopen (/vendor/firmware/gatekeeper.elf) success!' and 'fize_sizse is 90448' "
+              "with no TIPC err=110; storage proxies are not included; pre-PIN gate (run twice, "
+              "require identical PIDs for hwservicemanager, gatekeeper HAL and tsupplicant): %s"
+              % (run_label, pre_pin_command)
+          )
+          with open(os.path.join(artifacts_dir, "STAGE1_GATEKEEPER_TAM_PAYLOAD_VERIFIED.txt"), "w", encoding="utf-8") as fh:
+              fh.write(summary + "\n")
+          print(summary)
+          PY
+
       - name: Verify run-8 diagnostic payload in vendor_boot.img
         if: always() && steps.build.outcome == 'success'
         env:

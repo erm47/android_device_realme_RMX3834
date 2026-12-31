@@ -18,6 +18,7 @@ import argparse
 import ast
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -4979,6 +4980,764 @@ def check_run16_boot_hal_provider(root: Path, report: Report) -> None:
         )
 
 
+STAGE1_TSUPPLICANT_REL = "vendor/bin/tsupplicant"
+STAGE1_TSUPPLICANT_SIZE = 11232
+STAGE1_TSUPPLICANT_SHA256 = (
+    "2b9fd66cf8d3e45ac51690ac0d80042c3d79408c9b07e36fd721b063e1c7e343"
+)
+STAGE1_TSUPPLICANT_MODE = 0o755
+STAGE1_GATEKEEPER_TA_REL = "vendor/firmware/gatekeeper.elf"
+STAGE1_GATEKEEPER_TA_SIZE = 90448
+STAGE1_GATEKEEPER_TA_SHA256 = (
+    "6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d"
+)
+STAGE1_GATEKEEPER_TA_MODE = 0o644
+STAGE1_RC_REL = "vendor/etc/init/tsupplicant.rc"
+STAGE1_RC_SERVICE_LINE = (
+    "service vendor.tsupplicant /vendor/bin/tsupplicant "
+    "odm/firmware odm/firmware/fingerprint vendor/firmware"
+)
+STAGE1_RC_OPTIONS = (
+    "class core",
+    "user system",
+    "group system",
+    "seclabel u:r:recovery:s0",
+)
+STAGE1_GATEKEEPER_RC_REL = (
+    "vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc"
+)
+STAGE1_GATEKEEPER_RC_SHA256 = (
+    "01029ab02448dfb0977ccbd178b4a303c6655d156ae031cfd3ee9fb80d11ccb8"
+)
+STAGE1_BOARD_RC_REL = "init.recovery.ums9230_hulk.rc"
+STAGE1_TEST_REL = "tests/test_tsupplicant_closure.py"
+STAGE1_AUDIT_HEADING = (
+    "## 20. Stage 1: stock tsupplicant TAM loader closure"
+)
+STAGE1_PRE_PIN_COMMAND = (
+    "adb -s YOUR_DEVICE_SERIAL shell "
+    '"ps -A | grep -iE \'tsupp|storageproxy|gatekeeper|hwservicemanager\'"'
+)
+
+
+def check_stage1_tsupplicant_closure(root: Path, report: Report) -> None:
+    """Validate the Stage 1 stock tsupplicant / Gatekeeper TAM closure."""
+    overlay = root / "recovery" / "root"
+
+    def read_artifact(
+        rel: str, label: str
+    ) -> Tuple[Optional[bytes], Optional[os.stat_result], List[str]]:
+        path = overlay / rel
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            return None, None, [
+                "missing %s recovery/root/%s: %s" % (label, rel, exc)
+            ]
+        if path.is_symlink() or not stat.S_ISREG(st.st_mode):
+            return None, None, [
+                "recovery/root/%s must be a regular non-symlink file" % rel
+            ]
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            return None, st, [
+                "cannot read recovery/root/%s: %s" % (rel, exc)
+            ]
+        return data, st, []
+
+    artifact_errors: List[str] = []
+    ts_data, ts_st, ts_errors = read_artifact(
+        STAGE1_TSUPPLICANT_REL, "stock tsupplicant"
+    )
+    artifact_errors.extend(ts_errors)
+    if ts_data is not None and ts_st is not None:
+        mode = ts_st.st_mode & 0o777
+        if mode != STAGE1_TSUPPLICANT_MODE:
+            artifact_errors.append(
+                "recovery/root/%s mode %04o, expected 0755"
+                % (STAGE1_TSUPPLICANT_REL, mode)
+            )
+        if len(ts_data) != STAGE1_TSUPPLICANT_SIZE:
+            artifact_errors.append(
+                "recovery/root/%s size %d, expected %d"
+                % (
+                    STAGE1_TSUPPLICANT_REL,
+                    len(ts_data),
+                    STAGE1_TSUPPLICANT_SIZE,
+                )
+            )
+        if ts_data[:4] != b"\x7fELF":
+            artifact_errors.append(
+                "recovery/root/%s is not ELF (magic %r)"
+                % (STAGE1_TSUPPLICANT_REL, ts_data[:4])
+            )
+        digest = hashlib.sha256(ts_data).hexdigest()
+        if digest != STAGE1_TSUPPLICANT_SHA256:
+            artifact_errors.append(
+                "recovery/root/%s SHA-256 %s, expected %s"
+                % (
+                    STAGE1_TSUPPLICANT_REL,
+                    digest,
+                    STAGE1_TSUPPLICANT_SHA256,
+                )
+            )
+
+    ta_data, ta_st, ta_errors = read_artifact(
+        STAGE1_GATEKEEPER_TA_REL, "whole ASTO gatekeeper.elf"
+    )
+    artifact_errors.extend(ta_errors)
+    if ta_data is not None and ta_st is not None:
+        mode = ta_st.st_mode & 0o777
+        if mode != STAGE1_GATEKEEPER_TA_MODE:
+            artifact_errors.append(
+                "recovery/root/%s mode %04o, expected 0644"
+                % (STAGE1_GATEKEEPER_TA_REL, mode)
+            )
+        if len(ta_data) != STAGE1_GATEKEEPER_TA_SIZE:
+            artifact_errors.append(
+                "recovery/root/%s size %d, expected %d (whole ASTO, not bare ELF)"
+                % (
+                    STAGE1_GATEKEEPER_TA_REL,
+                    len(ta_data),
+                    STAGE1_GATEKEEPER_TA_SIZE,
+                )
+            )
+        if ta_data[:4] != b"ASTO":
+            artifact_errors.append(
+                "recovery/root/%s is not an ASTO container (magic %r)"
+                % (STAGE1_GATEKEEPER_TA_REL, ta_data[:4])
+            )
+        if ta_data[0x30:0x34] != b"\x7fELF":
+            artifact_errors.append(
+                "recovery/root/%s lacks the embedded ELF magic at offset 0x30"
+                % STAGE1_GATEKEEPER_TA_REL
+            )
+        digest = hashlib.sha256(ta_data).hexdigest()
+        if digest != STAGE1_GATEKEEPER_TA_SHA256:
+            artifact_errors.append(
+                "recovery/root/%s SHA-256 %s, expected %s"
+                % (STAGE1_GATEKEEPER_TA_REL, digest, STAGE1_GATEKEEPER_TA_SHA256)
+            )
+
+    if artifact_errors:
+        report.fail(
+            "Stage 1 tsupplicant/Gatekeeper TA artifact validation failed: %s"
+            % "; ".join(artifact_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 stock tsupplicant is a regular 0755 ELF, size %d, "
+            "SHA-256 %s; whole ASTO gatekeeper.elf is a regular 0644 file, "
+            "size %d, embedded ELF at 0x30, SHA-256 %s"
+            % (
+                STAGE1_TSUPPLICANT_SIZE,
+                STAGE1_TSUPPLICANT_SHA256,
+                STAGE1_GATEKEEPER_TA_SIZE,
+                STAGE1_GATEKEEPER_TA_SHA256,
+            )
+        )
+
+    rc_errors: List[str] = []
+    rc_path = overlay / STAGE1_RC_REL
+    rc_text: Optional[str] = None
+    try:
+        rc_st = rc_path.lstat()
+    except OSError as exc:
+        rc_errors.append(
+            "missing recovery/root/%s: %s" % (STAGE1_RC_REL, exc)
+        )
+    else:
+        if rc_path.is_symlink() or not stat.S_ISREG(rc_st.st_mode):
+            rc_errors.append(
+                "recovery/root/%s must be a regular non-symlink file"
+                % STAGE1_RC_REL
+            )
+        else:
+            mode = rc_st.st_mode & 0o777
+            if mode != 0o644:
+                rc_errors.append(
+                    "recovery/root/%s mode %04o, expected 0644"
+                    % (STAGE1_RC_REL, mode)
+                )
+            try:
+                rc_bytes = rc_path.read_bytes()
+            except OSError as exc:
+                rc_errors.append(
+                    "cannot read recovery/root/%s: %s" % (STAGE1_RC_REL, exc)
+                )
+            else:
+                if not rc_bytes:
+                    rc_errors.append(
+                        "recovery/root/%s is empty" % STAGE1_RC_REL
+                    )
+                if b"\x00" in rc_bytes:
+                    rc_errors.append(
+                        "recovery/root/%s contains NUL bytes"
+                        % STAGE1_RC_REL
+                    )
+                if rc_bytes and not rc_bytes.endswith(b"\n"):
+                    rc_errors.append(
+                        "recovery/root/%s must end with a trailing newline"
+                        % STAGE1_RC_REL
+                    )
+                try:
+                    rc_text = rc_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    rc_errors.append(
+                        "recovery/root/%s is not valid UTF-8"
+                        % STAGE1_RC_REL
+                    )
+
+    if rc_text is not None:
+        comment_lines = [
+            raw.strip()
+            for raw in rc_text.splitlines()
+            if raw.lstrip().startswith("#")
+        ]
+        if not comment_lines:
+            rc_errors.append(
+                "recovery/root/%s must include a concise comment explaining "
+                "the class-core recovery start" % STAGE1_RC_REL
+            )
+        else:
+            comment_text = " ".join(comment_lines).lower()
+            if "recovery" not in comment_text or "core" not in comment_text:
+                rc_errors.append(
+                    "recovery/root/%s comment must explain the class-core "
+                    "recovery start" % STAGE1_RC_REL
+                )
+
+        for raw in rc_text.splitlines():
+            code = strip_line_comment(raw, False).strip()
+            if not code:
+                continue
+            tokens = code.split()
+            if tokens and tokens[0] == "on":
+                rc_errors.append(
+                    "recovery/root/%s must not define action triggers: %s"
+                    % (STAGE1_RC_REL, code)
+                )
+            if tokens and tokens[0] in ("disabled", "oneshot"):
+                rc_errors.append(
+                    "recovery/root/%s must not contain %s: %s"
+                    % (STAGE1_RC_REL, tokens[0], code)
+                )
+            if any(
+                marker in code
+                for marker in (
+                    "factorytest",
+                    "ro.bootmode=cali",
+                    "vendor.sprd.tsupplicant.enabled",
+                    "vendor.tsupplicant-cali",
+                )
+            ):
+                rc_errors.append(
+                    "recovery/root/%s must not contain stock factorytest/"
+                    "cali/property triggers or services: %s"
+                    % (STAGE1_RC_REL, code)
+                )
+            if "sprdstorageproxyd" in code or "storageproxy" in code:
+                rc_errors.append(
+                    "recovery/root/%s must not reference storage proxies/"
+                    "sprdstorageproxyd: %s" % (STAGE1_RC_REL, code)
+                )
+
+        sections = _parse_rc_sections(rc_text)
+        if len(sections) != 1:
+            rc_errors.append(
+                "recovery/root/%s: expected exactly one service section and "
+                "no triggers, found %d sections"
+                % (STAGE1_RC_REL, len(sections))
+            )
+        else:
+            section = sections[0]
+            header = " ".join(str(section["header"]).split())
+            if section["kind"] != "service":
+                rc_errors.append(
+                    "recovery/root/%s: expected a single service section, "
+                    "found %s" % (STAGE1_RC_REL, section["kind"])
+                )
+            if header != STAGE1_RC_SERVICE_LINE:
+                rc_errors.append(
+                    "recovery/root/%s: service header %r, expected %r"
+                    % (STAGE1_RC_REL, header, STAGE1_RC_SERVICE_LINE)
+                )
+            options = _section_command_texts(section)
+            if options != list(STAGE1_RC_OPTIONS):
+                rc_errors.append(
+                    "recovery/root/%s: options %r, expected exactly %r"
+                    % (STAGE1_RC_REL, options, list(STAGE1_RC_OPTIONS))
+                )
+
+    if rc_errors:
+        report.fail(
+            "Stage 1 tsupplicant.rc validation failed: %s"
+            % "; ".join(rc_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 recovery/root/%s has the exact stock args, class core, "
+            "user/group system, recovery seclabel, explanatory comment and "
+            "no disabled/oneshot/triggers/storage proxies"
+            % STAGE1_RC_REL
+        )
+
+    service_locations: Dict[str, List[str]] = {}
+    for rc_file in sorted(overlay.rglob("*.rc")):
+        if not rc_file.is_file():
+            continue
+        rel = rc_file.relative_to(root).as_posix()
+        text = read_text_safe(rc_file)
+        if text is None:
+            continue
+        for section in _parse_rc_sections(text):
+            if section["kind"] != "service":
+                continue
+            parts = str(section["header"]).split()
+            if len(parts) >= 2:
+                service_locations.setdefault(parts[1], []).append(rel)
+    duplicate_names = sorted(
+        name
+        for name, locations in service_locations.items()
+        if len(locations) > 1
+    )
+    service_errors: List[str] = []
+    if duplicate_names:
+        service_errors.append(
+            "duplicate service name(s): %s"
+            % ", ".join(
+                "%s at %s"
+                % (name, ", ".join(service_locations[name]))
+                for name in duplicate_names
+            )
+        )
+    ts_locations = service_locations.get("vendor.tsupplicant", [])
+    if len(ts_locations) != 1:
+        service_errors.append(
+            "expected exactly one vendor.tsupplicant service, found %d (%s)"
+            % (len(ts_locations), ", ".join(ts_locations) or "none")
+        )
+    if service_errors:
+        report.fail(
+            "Stage 1 recovery service inventory invalid: %s"
+            % "; ".join(service_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 recovery rc service names are unique across overlay "
+            "(%d services, one vendor.tsupplicant)"
+            % len(service_locations)
+        )
+
+    stage2_errors: List[str] = []
+    if overlay.is_dir():
+        for path in sorted(overlay.rglob("*")):
+            rel = path.relative_to(overlay).as_posix()
+            lower = rel.lower()
+            if "storageproxy" in lower or "sprdstorage" in lower:
+                stage2_errors.append(
+                    "forbidden Stage 2 storage proxy path: recovery/root/%s"
+                    % rel
+                )
+        for rc_file in sorted(overlay.rglob("*.rc")):
+            rel = rc_file.relative_to(root).as_posix()
+            lines = _active_code_lines(rc_file)
+            if lines is None:
+                continue
+            for number, code in lines:
+                if any(
+                    marker in code
+                    for marker in (
+                        "sprdstorageproxyd",
+                        "vendor.rpmbproxy",
+                        "vendor.nsproxy",
+                        "vendor.prodproxy",
+                        "vendor.teensproxy",
+                        "vendor.sprdstorage-setup",
+                    )
+                ):
+                    stage2_errors.append(
+                        "%s:%d: forbidden Stage 2 storage proxy rc: %s"
+                        % (rel, number, code)
+                    )
+    if stage2_errors:
+        report.fail(
+            "Stage 1 must not include Stage 2 storage proxies: %s"
+            % "; ".join(stage2_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 overlay contains no Stage 2 storage-proxy files or rc; "
+            "storage proxies are not included"
+        )
+
+    gatekeeper_errors: List[str] = []
+    gatekeeper_rc = overlay / STAGE1_GATEKEEPER_RC_REL
+    try:
+        gk_st = gatekeeper_rc.lstat()
+    except OSError as exc:
+        gatekeeper_errors.append(
+            "missing recovery/root/%s: %s"
+            % (STAGE1_GATEKEEPER_RC_REL, exc)
+        )
+    else:
+        if gatekeeper_rc.is_symlink() or not stat.S_ISREG(gk_st.st_mode):
+            gatekeeper_errors.append(
+                "recovery/root/%s must be a regular non-symlink file"
+                % STAGE1_GATEKEEPER_RC_REL
+            )
+        else:
+            gk_bytes = gatekeeper_rc.read_bytes()
+            gk_digest = hashlib.sha256(gk_bytes).hexdigest()
+            if gk_digest != STAGE1_GATEKEEPER_RC_SHA256:
+                gatekeeper_errors.append(
+                    "gatekeeper rc SHA-256 %s, expected unchanged %s"
+                    % (gk_digest, STAGE1_GATEKEEPER_RC_SHA256)
+                )
+            gk_text = gk_bytes.decode("utf-8", "replace")
+            blocks = _service_blocks(gk_text).get("vendor.gatekeeper-1-0", [])
+            if len(blocks) != 1:
+                gatekeeper_errors.append(
+                    "gatekeeper rc must define exactly one "
+                    "vendor.gatekeeper-1-0 service, found %d" % len(blocks)
+                )
+            elif "class hal" not in _section_command_texts(blocks[0]):
+                gatekeeper_errors.append(
+                    "gatekeeper rc must keep class hal"
+                )
+    if gatekeeper_errors:
+        report.fail(
+            "Stage 1 gatekeeper rc validation failed: %s"
+            % "; ".join(gatekeeper_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 gatekeeper rc is unchanged (SHA-256 %s) and keeps "
+            "class hal" % STAGE1_GATEKEEPER_RC_SHA256
+        )
+
+    board_errors: List[str] = []
+    board_rc = overlay / STAGE1_BOARD_RC_REL
+    if not board_rc.is_file():
+        board_errors.append(
+            "missing recovery/root/%s" % STAGE1_BOARD_RC_REL
+        )
+    else:
+        board_text = read_text_safe(board_rc)
+        if board_text is None:
+            board_errors.append(
+                "recovery/root/%s is unreadable or binary"
+                % STAGE1_BOARD_RC_REL
+            )
+        else:
+            boot_commands: List[str] = []
+            for section in _parse_rc_sections(board_text):
+                header = " ".join(str(section["header"]).split())
+                if section["kind"] == "on" and header == "on boot":
+                    boot_commands.extend(_section_command_texts(section))
+            core_count = boot_commands.count("class_start core")
+            hal_count = boot_commands.count("class_start hal")
+            if core_count != 1:
+                board_errors.append(
+                    "board rc on boot must contain exactly one class_start "
+                    "core, found %d" % core_count
+                )
+            if hal_count != 1:
+                board_errors.append(
+                    "board rc on boot must contain exactly one class_start "
+                    "hal, found %d" % hal_count
+                )
+            if (
+                core_count == 1
+                and hal_count == 1
+                and boot_commands.index("class_start core")
+                > boot_commands.index("class_start hal")
+            ):
+                board_errors.append(
+                    "board rc must run class_start core before class_start hal"
+                )
+    if board_errors:
+        report.fail(
+            "Stage 1 board rc ordering invalid: %s" % "; ".join(board_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 board rc runs class_start core before class_start hal "
+            "with no board ordering change"
+        )
+
+    keyring_errors: List[str] = []
+    common = overlay / "init.recovery.common.rc"
+    if not common.is_file():
+        keyring_errors.append("missing recovery/root/init.recovery.common.rc")
+    else:
+        common_text = read_text_safe(common)
+        if common_text is None:
+            keyring_errors.append(
+                "recovery/root/init.recovery.common.rc is unreadable or binary"
+            )
+        else:
+            common_sections = _parse_rc_sections(common_text)
+            if not common_sections:
+                keyring_errors.append(
+                    "recovery/root/init.recovery.common.rc has no action block"
+                )
+            else:
+                last = common_sections[-1]
+                last_header = " ".join(str(last["header"]).split())
+                last_commands = _section_command_texts(last)
+                if (
+                    last_header != FBE_KEYRING_TRIGGER
+                    or last_commands != [FBE_KEYRING_ACTION]
+                ):
+                    keyring_errors.append(
+                        "deferred install_keyring block changed: final action "
+                        "is %r with commands %r, expected %r with [%r]"
+                        % (
+                            last_header,
+                            last_commands,
+                            FBE_KEYRING_TRIGGER,
+                            FBE_KEYRING_ACTION,
+                        )
+                    )
+    if keyring_errors:
+        report.fail(
+            "Stage 1 deferred FBE keyring check failed: %s"
+            % "; ".join(keyring_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 leaves the deferred install_keyring block unchanged as "
+            "the final action in recovery/root/init.recovery.common.rc"
+        )
+
+    test_path = root / STAGE1_TEST_REL
+    if not test_path.is_file():
+        report.fail(
+            "Stage 1 closure tests missing: %s" % STAGE1_TEST_REL
+        )
+    else:
+        test_text = read_text_safe(test_path)
+        if test_text is None:
+            report.fail("%s is unreadable or binary" % STAGE1_TEST_REL)
+        else:
+            missing_test = [
+                marker
+                for marker in (
+                    "test_stock_tsupplicant_artifact_exact",
+                    "test_gatekeeper_ta_whole_asto_container",
+                    "test_tsupplicant_rc_exact_service_and_options",
+                    "test_recovery_services_unique_and_no_stage2",
+                    "test_gatekeeper_rc_class_hal_and_board_order",
+                    "test_deferred_install_keyring_block_unchanged",
+                )
+                if marker not in test_text
+            ]
+            if missing_test:
+                report.fail(
+                    "Stage 1 closure tests lack coverage marker(s): %s"
+                    % ", ".join(missing_test)
+                )
+            else:
+                report.ok(
+                    "%s covers the exact stock artifacts, whole ASTO TA, "
+                    "exact rc, duplicate/Stage 2 absence, gatekeeper/board "
+                    "ordering and unchanged deferred install_keyring"
+                    % STAGE1_TEST_REL
+                )
+
+    audit = root / "recovery" / "OVERLAY_AUDIT.md"
+    if not audit.is_file():
+        report.fail("Stage 1 audit missing: recovery/OVERLAY_AUDIT.md")
+    else:
+        audit_text = read_text_safe(audit)
+        if audit_text is None:
+            report.fail("recovery/OVERLAY_AUDIT.md is unreadable or binary")
+        else:
+            match = re.search(
+                r"(?m)^%s[ \t]*$" % re.escape(STAGE1_AUDIT_HEADING),
+                audit_text,
+            )
+            if match is None:
+                report.fail(
+                    "Stage 1 audit section 20 missing or mistitled from "
+                    "recovery/OVERLAY_AUDIT.md"
+                )
+            else:
+                rest = audit_text[match.end():]
+                next_heading = re.search(r"(?m)^##\s+", rest)
+                section_text = (
+                    rest[:next_heading.start()] if next_heading else rest
+                )
+                required_terms = (
+                    "11,232",
+                    "90,448",
+                    STAGE1_TSUPPLICANT_SHA256,
+                    STAGE1_GATEKEEPER_TA_SHA256,
+                    "ASTO",
+                    "0x30",
+                    "fopen (/vendor/firmware/gatekeeper.elf) success!",
+                    "fize_sizse is 90448",
+                    "err=110",
+                    "hwservicemanager",
+                    STAGE1_PRE_PIN_COMMAND,
+                    "storage proxies are not included",
+                    "Stage 2",
+                )
+                missing_terms = [
+                    term for term in required_terms if term not in section_text
+                ]
+                if not section_text.strip() or missing_terms:
+                    report.fail(
+                        "Stage 1 audit section 20 is incomplete; missing: %s"
+                        % (
+                            ", ".join(missing_terms)
+                            if missing_terms
+                            else "content"
+                        )
+                    )
+                else:
+                    report.ok(
+                        "Stage 1 audit section 20 documents the stock "
+                        "artifacts, ASTO container, tsupplicant logs, "
+                        "pre-PIN gate and Stage 2 exclusion"
+                    )
+
+    docs_errors: List[str] = []
+    for rel in ("README.md", "AGENTS.md"):
+        doc_path = root / rel
+        if not doc_path.is_file():
+            docs_errors.append("missing %s" % rel)
+            continue
+        doc_text = read_text_safe(doc_path)
+        if doc_text is None:
+            docs_errors.append("%s is unreadable or binary" % rel)
+            continue
+        missing_terms = [
+            term
+            for term in (
+                "Stage 1",
+                STAGE1_TSUPPLICANT_SHA256,
+                STAGE1_GATEKEEPER_TA_SHA256,
+                "fopen (/vendor/firmware/gatekeeper.elf) success!",
+                "fize_sizse is 90448",
+                STAGE1_PRE_PIN_COMMAND,
+                "storage proxies are not included",
+            )
+            if term not in doc_text
+        ]
+        if missing_terms:
+            docs_errors.append(
+                "%s missing Stage 1 marker(s): %s"
+                % (rel, ", ".join(missing_terms))
+            )
+    if docs_errors:
+        report.fail(
+            "Stage 1 documentation incomplete: %s" % "; ".join(docs_errors)
+        )
+    else:
+        report.ok(
+            "README.md and AGENTS.md document Stage 1 artifacts/hashes, "
+            "expected tsupplicant logs, the pre-PIN gate, and that storage "
+            "proxies are not included"
+        )
+
+    build_script = root / "ci" / "build_orangefox.sh"
+    build_errors: List[str] = []
+    if not build_script.is_file():
+        build_errors.append("missing ci/build_orangefox.sh")
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            build_errors.append("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            for marker in (
+                "verify_stage1_tsupplicant_closure",
+                "STAGE1_STATUS",
+                "STAGE1_RESULT",
+                "stage1_gatekeeper_tam_closure:",
+                "stage1_gatekeeper_tam_verify:",
+                STAGE1_TSUPPLICANT_REL,
+                STAGE1_GATEKEEPER_TA_REL,
+                STAGE1_RC_REL,
+                STAGE1_TSUPPLICANT_SHA256,
+                STAGE1_GATEKEEPER_TA_SHA256,
+                STAGE1_RC_SERVICE_LINE,
+            ):
+                if marker not in build_active:
+                    build_errors.append("missing marker %s" % marker)
+            if (
+                build_active.count("verify_stage1_tsupplicant_closure")
+                < 2
+            ):
+                build_errors.append(
+                    "verify_stage1_tsupplicant_closure definition and call"
+                )
+    if build_errors:
+        report.fail(
+            "Stage 1 build wiring invalid: %s" % "; ".join(build_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 ci/build_orangefox.sh defines/calls "
+            "verify_stage1_tsupplicant_closure and records Stage 1 summary "
+            "fields"
+        )
+
+    github_ci = root / ".github" / "workflows" / "build-orangefox.yml"
+    github_errors: List[str] = []
+    if not github_ci.is_file():
+        github_errors.append(
+            "missing .github/workflows/build-orangefox.yml"
+        )
+    else:
+        github_text = read_text_safe(github_ci)
+        if github_text is None:
+            github_errors.append(
+                ".github/workflows/build-orangefox.yml is unreadable or binary"
+            )
+        else:
+            github_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in github_text.splitlines()
+            )
+            for marker in (
+                "Verify Stage 1 tsupplicant and ASTO Gatekeeper TA payload",
+                "STAGE1_GATEKEEPER_TAM_PAYLOAD_VERIFIED.txt",
+                STAGE1_TSUPPLICANT_REL,
+                STAGE1_GATEKEEPER_TA_REL,
+                STAGE1_RC_REL,
+                STAGE1_TSUPPLICANT_SHA256,
+                STAGE1_GATEKEEPER_TA_SHA256,
+                "ASTO",
+                "0x30",
+                STAGE1_RC_SERVICE_LINE,
+                "fopen (/vendor/firmware/gatekeeper.elf) success!",
+                "fize_sizse is 90448",
+                STAGE1_PRE_PIN_COMMAND,
+            ):
+                if marker not in github_active:
+                    github_errors.append(
+                        "workflow payload verification missing %s" % marker
+                    )
+    if github_errors:
+        report.fail(
+            "Stage 1 GitHub Actions workflow invalid: %s"
+            % "; ".join(github_errors)
+        )
+    else:
+        report.ok(
+            "Stage 1 .github/workflows/build-orangefox.yml verifies the "
+            "prepared stock tsupplicant, whole ASTO gatekeeper.elf and exact "
+            "tsupplicant rc payload"
+        )
+
+
 def check_torch_flashlight_patch(root: Path, report: Report) -> None:
     """Validate the RMX3834 SPRD raw torch patch tool, config and CI wiring."""
     patch_tool = root / "tools" / "patch_flashlight.py"
@@ -5744,6 +6503,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run14_prop_override(root, report)
     check_run15_boot_hal(root, report)
     check_run16_boot_hal_provider(root, report)
+    check_stage1_tsupplicant_closure(root, report)
     check_torch_flashlight_patch(root, report)
     check_fastboot_udc_retry(root, report)
     check_fastboot_health_service(root, report)

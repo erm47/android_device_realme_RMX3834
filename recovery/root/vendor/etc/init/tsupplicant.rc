@@ -1,0 +1,8 @@
+# Recovery TAM loader for Trusty dynamic TAs (e.g. com.android.trusty.gatekeeper).
+# Stock normal boot starts vendor.tsupplicant through class_start core; recovery
+# uses the same class-core start without stock factorytest/cali triggers.
+service vendor.tsupplicant /vendor/bin/tsupplicant odm/firmware odm/firmware/fingerprint vendor/firmware
+    class core
+    user system
+    group system
+    seclabel u:r:recovery:s0

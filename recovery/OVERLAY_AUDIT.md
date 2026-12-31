@@ -2479,3 +2479,148 @@ init: Service 'boot-hal-1-2' (pid ...) exited with status 1
   `/odm/firmware/gatekeeper.elf` is present, but the stock userspace TAM
   loader (`vendor.tsupplicant`/`com.android.trusty.tamanager`) that uploads
   `com.android.trusty.gatekeeper` from `gatekeeper.elf` is missing.
+
+## 20. Stage 1: stock tsupplicant TAM loader closure
+
+> **Status: statically validated and unit-tested only; not built or
+> hardware-tested.** This section records the Stage 1 Gatekeeper/TAM closure
+> added on `test/next-fbe`. Stage 2 storage proxies are deferred and are not
+> included.
+
+### 20.1 Failure addressed
+
+The recovery Gatekeeper HAL connected to `com.android.trusty.gatekeeper`
+six times and got `tipc_connect: can't connect ... (err=110)`, followed by
+`Error initializing trusty session: -110`, while Trusty logged repeated
+`tam_load_request:1513: load look up com.android.trusty.gatekeeper` and
+`handle_conn_req:412: failed (-2) to send response`. The Trusty dynamic TA
+stub is present, but recovery had no userspace TAM loader to satisfy the TAM
+load request: stock `vendor.tsupplicant` and `/vendor/firmware/gatekeeper.elf`
+were absent from the overlay. The previous run-16 `err=110` was therefore a
+missing TAM-loader closure, not a gatekeeper TA storage failure.
+
+### 20.2 Overlay inventory and provenance
+
+Stage 1 adds exactly three files under `recovery/root/`:
+
+| Overlay file | Provenance | Size | Mode | SHA-256 |
+| --- | --- | ---: | --- | --- |
+| `vendor/bin/tsupplicant` | stock `vendor_a/bin/tsupplicant`, copied byte-exact | 11,232 B | `0755` | `2b9fd66cf8d3e45ac51690ac0d80042c3d79408c9b07e36fd721b063e1c7e343` |
+| `vendor/firmware/gatekeeper.elf` | stock `odm_a/firmware/gatekeeper.elf`, whole ASTO container | 90,448 B | `0644` | `6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d` |
+| `vendor/etc/init/tsupplicant.rc` | authored minimal recovery service rc | 420 B | `0644` | `97bd2ba828755142189bd4c97ac554ba5ebbddbeb08193b4d991196adc4dfae4` |
+
+- `tsupplicant` is the stock ELF64 AArch64 TAM loader. All eight `DT_NEEDED`
+  libraries are already in the built recovery ramdisk/overlay (`libtrusty.so`,
+  `libcutils.so`, `libutils.so`, `liblog.so`, `libc++.so`, `libc.so`,
+  `libm.so`, `libdl.so`); no linker/`ld.config.txt` change is made. It does
+  not read a config file, and its three firmware search directories are its
+  stock argv arguments.
+- `gatekeeper.elf` is the **whole 90,448 B ASTO container**: magic `ASTO` at
+  offset 0, with the embedded ELF starting at offset `0x30` (48-byte ASTO
+  header plus the 90,400 B ELF). Copying the 90,400 B bare ELF extraction is a
+  trap: `tsupplicant` uploads the raw file bytes and TAM expects the ASTO
+  container. The bytes are byte-identical to the stock file known to be
+  accepted by stock normal boot.
+- The authored `vendor/etc/init/tsupplicant.rc` (mode `0644`) contains a
+  concise comment explaining the class-core recovery start and exactly:
+
+  ```rc
+  service vendor.tsupplicant /vendor/bin/tsupplicant odm/firmware odm/firmware/fingerprint vendor/firmware
+      class core
+      user system
+      group system
+      seclabel u:r:recovery:s0
+  ```
+
+  It has no `disabled`, `oneshot`, stock `factorytest`/`ro.bootmode=cali`/
+  property triggers, `vendor.tsupplicant-cali`, storage proxy or duplicate
+  service name. `class core` is started by the existing board `on boot` before
+  `class_start hal`; no board rc ordering change is needed. The choice of
+  `seclabel u:r:recovery:s0` matches the other recovery HALs and avoids
+  requiring a stock enforcing `tee_exec`/policy transition; it does not claim
+  stock SELinux parity.
+
+### 20.3 Closure and deliberately unchanged files
+
+- Gatekeeper rc
+  `recovery/root/vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc`
+  is unchanged (SHA-256
+  `01029ab02448dfb0977ccbd178b4a303c6655d156ae031cfd3ee9fb80d11ccb8`) and
+  keeps `class hal`, `user system`, `group system`, recovery seclabel and its
+  existing `LD_LIBRARY_PATH`.
+- `recovery/root/init.recovery.ums9230_hulk.rc` keeps `class_start core`
+  before `class_start hal` in `on boot`.
+- The deferred `install_keyring` block
+  (`on property:ro.crypto.state=encrypted && property:ro.crypto.type=file`
+  -> `install_keyring`) remains the final action in
+  `recovery/root/init.recovery.common.rc` and is unchanged.
+- UI files, board rc ordering, gatekeeper rc, keymint, linker/`ld.config.txt`,
+  fstab, SELinux policy/contexts and the VINTF manifest are not modified.
+- **storage proxies are not included**: no `sprdstorageproxyd`, no
+  `storageproxyd_android.rc`/`storageproxyd_recovery.rc`, and no rpmb/ns/
+  prodnv/teens proxy service or trigger is added. The optional storage-proxy
+  Stage 2 remains deferred until hardware evidence shows a need; stock
+  `storageproxyd_android.rc` cannot be copied verbatim because its early
+  `post-fs-data`/`class core` mkdirs and services run before `/data` and
+  `/mnt/vendor` are mounted and its `ro.vendor.tee.gpapi.support=true` trigger
+  fires in recovery.
+
+### 20.4 Expected hardware evidence and pre-PIN gate
+
+Expected `tsupplicant` log evidence after the gatekeeper HAL connects:
+
+```text
+fopen (/vendor/firmware/gatekeeper.elf) success!
+fize_sizse is 90448
+```
+
+The gatekeeper HAL must register
+`android.hardware.gatekeeper@1.0::IGatekeeper/default` without the previous
+six-attempt `tipc_connect ... (err=110)` loop and without `Error initializing
+trusty session: -110`; Trusty must stop repeating `tam_load_request ... failed
+(-2) to send response` for `com.android.trusty.gatekeeper`, and keymint must
+remain responsive. Registration alone is not proof of a live Trusty session.
+
+Before any PIN entry attempt, run this exact command on the recovery boot,
+wait a few seconds, and run it again:
+
+```bash
+adb -s YOUR_DEVICE_SERIAL shell "ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'"
+```
+
+Require `hwservicemanager`, the gatekeeper HAL
+(`android.hardware.gatekeeper@1.0-service.trusty`) and `tsupplicant` to be
+present in both outputs with identical PIDs. If any expected process is
+missing, restarting, or its PID changes between the two reads, **do not
+attempt the PIN**: capture `dmesg` and `/tmp/recovery.log` (plus logcat/Trusty
+log if available) and stop. Only after two stable checks may one PIN attempt
+be made; if unlock fails or hangs, capture logs and classify TIPC/TAM vs
+auth-token vs storage/v2 errors rather than retrying blindly.
+
+### 20.5 Static verification and limitations
+
+- `tests/test_tsupplicant_closure.py` checks the exact tsupplicant and ASTO
+  gatekeeper.elf size/hash/mode, whole-container magic and embedded ELF at
+  `0x30`, exact tsupplicant rc service/options and comment, absence of
+  disabled/oneshot/triggers/duplicates/storage proxy, `class hal` gatekeeper
+  rc, core-before-hal board ordering and unchanged deferred keyring block.
+- `ci/validate_static.py` adds `check_stage1_tsupplicant_closure` with
+  fail-closed static checks for artifacts, rc, unique services, absent Stage 2
+  files/rc, unchanged gatekeeper/board/keyring state, docs/audit and
+  build/workflow wiring; `tests/test_validate_static.py` adds mutation
+  coverage in repository style.
+- `ci/build_orangefox.sh` adds `verify_stage1_tsupplicant_closure`
+  (`STAGE1_STATUS`/`STAGE1_RESULT`, summary
+  `stage1_gatekeeper_tam_closure`/`stage1_gatekeeper_tam_verify`), and
+  `.github/workflows/build-orangefox.yml` separately verifies the prepared
+  payload and writes `STAGE1_GATEKEEPER_TAM_PAYLOAD_VERIFIED.txt`.
+- **Not proven until hardware:** no build, flash or hardware boot has been
+  run for Stage 1. TAM acceptance of the stock ASTO image in recovery is
+  inferred from stock normal-boot acceptance of identical bytes; the exact
+  TAM verification control flow was not resolved statically. Recovery has no
+  `gatekeeperd`, and whether recovery's gatekeeper Verify request uses v0/v1
+  (storage-free on success) or v2 (TN/TD-dependent) is unproven. Failed-PIN
+  bookkeeping and Enroll/Delete storage dependencies also remain open. If
+  hardware shows storage-specific failures only after TAM loading succeeds,
+  evaluate the optional ns/prodnv storage proxies as Stage 2 after `/data`
+  and `/mnt/vendor` are really mounted.

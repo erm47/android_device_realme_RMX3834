@@ -2566,6 +2566,691 @@ class ValidateStaticFbeKeyringTriggerTests(Run11ValidatorTestCase):
         self.assertMutationFails(cases, "")
 
 
+class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/vendor/bin/tsupplicant",
+        "recovery/root/vendor/firmware/gatekeeper.elf",
+        "recovery/root/vendor/etc/init/tsupplicant.rc",
+        "recovery/root/vendor/etc/init/"
+        "android.hardware.gatekeeper@1.0-service.trusty.rc",
+        "recovery/root/init.recovery.ums9230_hulk.rc",
+        "recovery/root/init.recovery.common.rc",
+        "tests/test_tsupplicant_closure.py",
+        "recovery/OVERLAY_AUDIT.md",
+        "README.md",
+        "AGENTS.md",
+        "ci/build_orangefox.sh",
+        ".github/workflows/build-orangefox.yml",
+    )
+    CHECK = "check_stage1_tsupplicant_closure"
+    TS = "recovery/root/vendor/bin/tsupplicant"
+    TA = "recovery/root/vendor/firmware/gatekeeper.elf"
+    RC = "recovery/root/vendor/etc/init/tsupplicant.rc"
+    GK_RC = (
+        "recovery/root/vendor/etc/init/"
+        "android.hardware.gatekeeper@1.0-service.trusty.rc"
+    )
+    BOARD = "recovery/root/init.recovery.ums9230_hulk.rc"
+    COMMON = "recovery/root/init.recovery.common.rc"
+
+    def test_stage1_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_stage1_rejects_artifact_errors(self) -> None:
+        ts = self.TS
+        ta = self.TA
+
+        def rewrite(rel: str, transform) -> Callable[[Path], None]:
+            def mutate(root: Path) -> None:
+                path = root / rel
+                path.write_bytes(transform(path.read_bytes()))
+            return mutate
+
+        cases = (
+            (
+                "missing-tsupplicant",
+                lambda root: (root / ts).unlink(),
+                "missing stock tsupplicant",
+            ),
+            (
+                "tsupplicant-wrong-mode",
+                lambda root: os.chmod(root / ts, 0o644),
+                "mode 0644, expected 0755",
+            ),
+            (
+                "tsupplicant-extra-byte",
+                rewrite(ts, lambda data: data + b"X"),
+                "size 11233, expected 11232",
+            ),
+            (
+                "tsupplicant-not-elf",
+                rewrite(ts, lambda data: b"NOPE" + data[4:]),
+                "is not ELF",
+            ),
+            (
+                "gatekeeper-ta-missing",
+                lambda root: (root / ta).unlink(),
+                "missing whole ASTO gatekeeper.elf",
+            ),
+            (
+                "gatekeeper-ta-bare-elf",
+                rewrite(ta, lambda data: data[0x30:]),
+                "size 90400, expected 90448 (whole ASTO, not bare ELF)",
+            ),
+            (
+                "gatekeeper-ta-wrong-mode",
+                lambda root: os.chmod(root / ta, 0o755),
+                "mode 0755, expected 0644",
+            ),
+            (
+                "gatekeeper-ta-bad-magic",
+                rewrite(ta, lambda data: b"NOPE" + data[4:]),
+                "is not an ASTO container",
+            ),
+            (
+                "gatekeeper-ta-no-embedded-elf",
+                rewrite(ta, lambda data: data[:0x30] + b"NOPE" + data[0x34:]),
+                "lacks the embedded ELF magic at offset 0x30",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_tsupplicant_rc_errors(self) -> None:
+        rc = self.RC
+        cases = (
+            (
+                "missing-rc",
+                lambda root: (root / rc).unlink(),
+                "missing recovery/root/vendor/etc/init/tsupplicant.rc",
+            ),
+            (
+                "missing-comment",
+                lambda root: write_file(
+                    root / rc,
+                    "service vendor.tsupplicant /vendor/bin/tsupplicant "
+                    "odm/firmware odm/firmware/fingerprint vendor/firmware\n"
+                    "    class core\n"
+                    "    user system\n"
+                    "    group system\n"
+                    "    seclabel u:r:recovery:s0\n",
+                ),
+                "must include a concise comment explaining the class-core "
+                "recovery start",
+            ),
+            (
+                "wrong-service-args",
+                lambda root: replace_text(
+                    root / rc,
+                    "odm/firmware/fingerprint",
+                    "odm/firmware/other",
+                ),
+                "service header",
+            ),
+            (
+                "disabled-option",
+                lambda root: append_text(root / rc, "    disabled\n"),
+                "must not contain disabled",
+            ),
+            (
+                "oneshot-option",
+                lambda root: append_text(root / rc, "    oneshot\n"),
+                "must not contain oneshot",
+            ),
+            (
+                "property-trigger",
+                lambda root: append_text(
+                    root / rc, "\non property:foo=bar\n    start foo\n"
+                ),
+                "must not define action triggers",
+            ),
+            (
+                "factorytest-marker",
+                lambda root: append_text(
+                    root / rc, "    factorytest\n"
+                ),
+                "factorytest",
+            ),
+            (
+                "storage-proxy-marker",
+                lambda root: append_text(
+                    root / rc, "    storageproxy\n"
+                ),
+                "must not reference storage proxies",
+            ),
+            (
+                "wrong-seclabel",
+                lambda root: replace_text(
+                    root / rc,
+                    "seclabel u:r:recovery:s0",
+                    "seclabel u:r:tee:s0",
+                ),
+                "options",
+            ),
+            (
+                "extra-service-option",
+                lambda root: append_text(root / rc, "    critical\n"),
+                "options",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_duplicate_services_and_stage2(self) -> None:
+        cases = (
+            (
+                "duplicate-tsupplicant-service",
+                lambda root: write_file(
+                    root
+                    / "recovery/root/vendor/etc/init/duplicate_tsupplicant.rc",
+                    "service vendor.tsupplicant /vendor/bin/tsupplicant "
+                    "odm/firmware odm/firmware/fingerprint vendor/firmware\n"
+                    "    class core\n"
+                    "    user system\n"
+                    "    group system\n"
+                    "    seclabel u:r:recovery:s0\n",
+                ),
+                "duplicate service name(s): vendor.tsupplicant",
+            ),
+            (
+                "stage2-storage-proxy-file",
+                lambda root: write_file(
+                    root / "recovery/root/vendor/bin/sprdstorageproxyd", ""
+                ),
+                "forbidden Stage 2 storage proxy path: "
+                "recovery/root/vendor/bin/sprdstorageproxyd",
+            ),
+            (
+                "stage2-storage-proxy-rc",
+                lambda root: write_file(
+                    root
+                    / "recovery/root/vendor/etc/init/"
+                    "storageproxyd_recovery.rc",
+                    "service vendor.nsproxy /vendor/bin/sprdstorageproxyd "
+                    "-f ns -d /dev/trusty-ipc-dev0\n"
+                    "    class core\n"
+                    "    disabled\n",
+                ),
+                "forbidden Stage 2 storage proxy",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_gatekeeper_board_and_keyring_changes(self) -> None:
+        cases = (
+            (
+                "gatekeeper-class-hal-changed",
+                lambda root: replace_text(
+                    root / self.GK_RC, "class hal", "class core"
+                ),
+                "gatekeeper rc must keep class hal",
+            ),
+            (
+                "board-core-after-hal",
+                lambda root: replace_text(
+                    root / self.BOARD,
+                    "    class_start core\n    class_start hal",
+                    "    class_start hal\n    class_start core",
+                ),
+                "board rc must run class_start core before class_start hal",
+            ),
+            (
+                "deferred-keyring-trigger-changed",
+                lambda root: replace_text(
+                    root / self.COMMON,
+                    "on property:ro.crypto.state=encrypted && "
+                    "property:ro.crypto.type=file",
+                    "on property:ro.crypto.state=encrypted",
+                ),
+                "deferred install_keyring block changed",
+            ),
+            (
+                "deferred-keyring-action-changed",
+                lambda root: replace_text(
+                    root / self.COMMON,
+                    "    install_keyring\n",
+                    "    install_keyring_other\n",
+                ),
+                "deferred install_keyring block changed",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_test_coverage_and_audit_errors(self) -> None:
+        tests = "tests/test_tsupplicant_closure.py"
+        audit = "recovery/OVERLAY_AUDIT.md"
+        heading = "## 20. Stage 1: stock tsupplicant TAM loader closure"
+        cases = (
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "Stage 1 closure tests missing: %s" % tests,
+            ),
+            (
+                "missing-test-marker",
+                lambda root: replace_text(
+                    root / tests,
+                    "test_gatekeeper_ta_whole_asto_container",
+                    "test_other",
+                ),
+                "lacks coverage marker(s): "
+                "test_gatekeeper_ta_whole_asto_container",
+            ),
+            (
+                "missing-audit-section",
+                lambda root: replace_text(root / audit, heading, "## 20. Other"),
+                "Stage 1 audit section 20 missing or mistitled",
+            ),
+            (
+                "incomplete-audit-section",
+                lambda root: replace_text(
+                    root / audit, "fize_sizse is 90448", "size logged"
+                ),
+                "Stage 1 audit section 20 is incomplete",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_docs_build_and_workflow_errors(self) -> None:
+        docs = ("README.md", "AGENTS.md")
+        build = "ci/build_orangefox.sh"
+        workflow = ".github/workflows/build-orangefox.yml"
+        cases = (
+            (
+                "missing-readme-stage1-hash",
+                lambda root: replace_text(
+                    root / "README.md",
+                    "2b9fd66cf8d3e45ac51690ac0d80042c3d79408c9b07e36fd721b063e1c7e343",
+                    "0" * 64,
+                ),
+                "README.md missing Stage 1 marker(s)",
+            ),
+            (
+                "missing-agents-pre-pin-gate",
+                lambda root: replace_text(
+                    root / "AGENTS.md",
+                    "adb -s YOUR_DEVICE_SERIAL shell "
+                    "\"ps -A | grep -iE "
+                    "'tsupp|storageproxy|gatekeeper|hwservicemanager'\"",
+                    "adb shell ps",
+                ),
+                "AGENTS.md missing Stage 1 marker(s)",
+            ),
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "Stage 1 build wiring invalid: missing ci/build_orangefox.sh",
+            ),
+            (
+                "missing-build-summary-marker",
+                lambda root: replace_text(
+                    root / build, "STAGE1_RESULT", "STAGE1_OTHER"
+                ),
+                "Stage 1 build wiring invalid: missing marker STAGE1_RESULT",
+            ),
+            (
+                "missing-workflow",
+                lambda root: (root / workflow).unlink(),
+                "Stage 1 GitHub Actions workflow invalid: missing "
+                ".github/workflows/build-orangefox.yml",
+            ),
+            (
+                "missing-workflow-verified-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "STAGE1_GATEKEEPER_TAM_PAYLOAD_VERIFIED.txt",
+                    "OTHER_PAYLOAD_VERIFIED.txt",
+                ),
+                "Stage 1 GitHub Actions workflow invalid: workflow payload "
+                "verification missing STAGE1_GATEKEEPER_TAM_PAYLOAD_VERIFIED.txt",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/vendor/bin/tsupplicant",
+        "recovery/root/vendor/firmware/gatekeeper.elf",
+        "recovery/root/vendor/etc/init/tsupplicant.rc",
+        "recovery/root/vendor/etc/init/"
+        "android.hardware.gatekeeper@1.0-service.trusty.rc",
+        "recovery/root/init.recovery.ums9230_hulk.rc",
+        "recovery/root/init.recovery.common.rc",
+        "tests/test_tsupplicant_closure.py",
+        "recovery/OVERLAY_AUDIT.md",
+        "README.md",
+        "AGENTS.md",
+        "ci/build_orangefox.sh",
+        ".github/workflows/build-orangefox.yml",
+    )
+    CHECK = "check_stage1_tsupplicant_closure"
+
+    def test_stage1_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_stage1_rejects_artifact_errors(self) -> None:
+        ts = "recovery/root/vendor/bin/tsupplicant"
+        ta = "recovery/root/vendor/firmware/gatekeeper.elf"
+
+        def set_mode(rel: str, mode: int):
+            def mutate(root: Path) -> None:
+                os.chmod(root / rel, mode)
+            return mutate
+
+        def corrupt_ts_magic(root: Path) -> None:
+            path = root / ts
+            data = bytearray(path.read_bytes())
+            data[:4] = b"NOPE"
+            path.write_bytes(bytes(data))
+
+        def corrupt_ta_magic(root: Path) -> None:
+            path = root / ta
+            data = bytearray(path.read_bytes())
+            data[:4] = b"NOPE"
+            path.write_bytes(bytes(data))
+
+        def corrupt_ta_embedded_elf(root: Path) -> None:
+            path = root / ta
+            data = bytearray(path.read_bytes())
+            data[0x30] = 0
+            path.write_bytes(bytes(data))
+
+        cases = (
+            (
+                "missing-tsupplicant",
+                lambda root: (root / ts).unlink(),
+                "missing stock tsupplicant",
+            ),
+            (
+                "tsupplicant-wrong-mode",
+                set_mode(ts, 0o644),
+                "mode 0644, expected 0755",
+            ),
+            (
+                "tsupplicant-wrong-size",
+                lambda root: (root / ts).write_bytes(
+                    (root / ts).read_bytes() + b"X"
+                ),
+                "size 11233, expected 11232",
+            ),
+            (
+                "tsupplicant-not-elf",
+                corrupt_ts_magic,
+                "is not ELF",
+            ),
+            (
+                "missing-gatekeeper-ta",
+                lambda root: (root / ta).unlink(),
+                "missing whole ASTO gatekeeper.elf",
+            ),
+            (
+                "gatekeeper-ta-wrong-mode",
+                set_mode(ta, 0o755),
+                "mode 0755, expected 0644",
+            ),
+            (
+                "gatekeeper-ta-bare-elf",
+                lambda root: (root / ta).write_bytes(
+                    (root / ta).read_bytes()[0x30:]
+                ),
+                "whole ASTO, not bare ELF",
+            ),
+            (
+                "gatekeeper-ta-wrong-magic",
+                corrupt_ta_magic,
+                "is not an ASTO container",
+            ),
+            (
+                "gatekeeper-ta-missing-embedded-elf",
+                corrupt_ta_embedded_elf,
+                "lacks the embedded ELF magic at offset 0x30",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_rc_and_duplicate_errors(self) -> None:
+        rc = "recovery/root/vendor/etc/init/tsupplicant.rc"
+
+        def remove_comments(root: Path) -> None:
+            path = root / rc
+            lines = [
+                line
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if not line.lstrip().startswith("#")
+            ]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        def add_duplicate_service(root: Path) -> None:
+            write_file(
+                root / "recovery/root/vendor/etc/init/duplicate_tsupplicant.rc",
+                "service vendor.tsupplicant /vendor/bin/tsupplicant\n"
+                "    class core\n",
+            )
+
+        cases = (
+            (
+                "missing-tsupplicant-rc",
+                lambda root: (root / rc).unlink(),
+                "missing recovery/root/vendor/etc/init/tsupplicant.rc",
+            ),
+            (
+                "wrong-service-args",
+                lambda root: replace_text(
+                    root / rc,
+                    "odm/firmware odm/firmware/fingerprint vendor/firmware",
+                    "odm/firmware vendor/firmware",
+                ),
+                "service header",
+            ),
+            (
+                "add-disabled",
+                lambda root: append_text(root / rc, "    disabled\n"),
+                "must not contain disabled",
+            ),
+            (
+                "add-oneshot",
+                lambda root: append_text(root / rc, "    oneshot\n"),
+                "must not contain oneshot",
+            ),
+            (
+                "add-property-trigger",
+                lambda root: append_text(
+                    root / rc,
+                    "on property:vendor.sprd.tsupplicant.enabled=1\n"
+                    "    start vendor.tsupplicant\n",
+                ),
+                "must not define action triggers",
+            ),
+            (
+                "add-storage-proxy-option",
+                lambda root: append_text(
+                    root / rc, "    setenv STORAGE_PROXY sprdstorageproxyd\n"
+                ),
+                "must not reference storage proxies",
+            ),
+            (
+                "missing-rc-comment",
+                remove_comments,
+                "must include a concise comment",
+            ),
+            (
+                "wrong-seclabel",
+                lambda root: replace_text(
+                    root / rc,
+                    "seclabel u:r:recovery:s0",
+                    "seclabel u:r:tee:s0",
+                ),
+                "options",
+            ),
+            (
+                "duplicate-service-name",
+                add_duplicate_service,
+                "duplicate service name(s): vendor.tsupplicant",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_closure_and_stage2_errors(self) -> None:
+        gk_rc = (
+            "recovery/root/vendor/etc/init/"
+            "android.hardware.gatekeeper@1.0-service.trusty.rc"
+        )
+        board = "recovery/root/init.recovery.ums9230_hulk.rc"
+        common = "recovery/root/init.recovery.common.rc"
+        cases = (
+            (
+                "gatekeeper-rc-not-class-hal",
+                lambda root: replace_text(root / gk_rc, "class hal", "class core"),
+                "gatekeeper rc must keep class hal",
+            ),
+            (
+                "board-hal-before-core",
+                lambda root: replace_text(
+                    root / board,
+                    "    class_start core\n    class_start hal\n",
+                    "    class_start hal\n    class_start core\n",
+                ),
+                "class_start core before class_start hal",
+            ),
+            (
+                "deferred-keyring-changed",
+                lambda root: replace_text(
+                    root / common,
+                    "    install_keyring\n",
+                    "    install_keyring\n    install_keyring\n",
+                ),
+                "deferred install_keyring block changed",
+            ),
+            (
+                "stage2-binary-present",
+                lambda root: (root / "recovery/root/vendor/bin/sprdstorageproxyd")
+                .write_bytes(b"x"),
+                "forbidden Stage 2 storage proxy path",
+            ),
+            (
+                "stage2-rc-present",
+                lambda root: write_file(
+                    root / "recovery/root/vendor/etc/init/"
+                    "storageproxyd_recovery.rc",
+                    "service vendor.nsproxy /vendor/bin/sprdstorageproxyd -f ns\n"
+                    "    class core\n",
+                ),
+                "forbidden Stage 2 storage proxy rc",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_test_coverage_errors(self) -> None:
+        tests = "tests/test_tsupplicant_closure.py"
+        cases = (
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "Stage 1 closure tests missing: %s" % tests,
+            ),
+            (
+                "missing-coverage-marker",
+                lambda root: replace_text(
+                    root / tests,
+                    "test_gatekeeper_ta_whole_asto_container",
+                    "test_other",
+                ),
+                "Stage 1 closure tests lack coverage marker(s): "
+                "test_gatekeeper_ta_whole_asto_container",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage1_rejects_docs_audit_build_and_workflow_errors(self) -> None:
+        audit = "recovery/OVERLAY_AUDIT.md"
+        readme = "README.md"
+        agents = "AGENTS.md"
+        build = "ci/build_orangefox.sh"
+        workflow = ".github/workflows/build-orangefox.yml"
+        heading = "## 20. Stage 1: stock tsupplicant TAM loader closure"
+        cases = (
+            (
+                "missing-audit-section",
+                lambda root: replace_text(root / audit, heading, "## 20. Other"),
+                "Stage 1 audit section 20 missing or mistitled",
+            ),
+            (
+                "incomplete-audit-section",
+                lambda root: replace_text(
+                    root / audit, "fize_sizse is 90448", "fize_sizse is unknown"
+                ),
+                "Stage 1 audit section 20 is incomplete",
+            ),
+            (
+                "readme-missing-marker",
+                lambda root: replace_text(
+                    root / readme,
+                    "2b9fd66cf8d3e45ac51690ac0d80042c3d79408c9b07e36fd721b063e1c7e343",
+                    "0" * 64,
+                ),
+                "README.md missing Stage 1 marker(s)",
+            ),
+            (
+                "agents-missing-marker",
+                lambda root: replace_text(
+                    root / agents,
+                    "6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d",
+                    "1" * 64,
+                ),
+                "AGENTS.md missing Stage 1 marker(s)",
+            ),
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "Stage 1 build wiring invalid: missing ci/build_orangefox.sh",
+            ),
+            (
+                "missing-build-marker",
+                lambda root: replace_text(
+                    root / build,
+                    "verify_stage1_tsupplicant_closure",
+                    "verify_other_stage",
+                ),
+                "missing marker verify_stage1_tsupplicant_closure",
+            ),
+            (
+                "missing-workflow",
+                lambda root: (root / workflow).unlink(),
+                "Stage 1 GitHub Actions workflow invalid",
+            ),
+            (
+                "workflow-missing-step-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "Verify Stage 1 tsupplicant and ASTO Gatekeeper TA payload",
+                    "Verify other payload",
+                ),
+                "workflow payload verification missing Verify Stage 1",
+            ),
+            (
+                "workflow-missing-ta-hash",
+                lambda root: replace_text(
+                    root / workflow,
+                    "6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d",
+                    "2" * 64,
+                ),
+                "workflow payload verification missing "
+                "6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d",
+            ),
+            (
+                "workflow-missing-pre-pin-gate",
+                lambda root: replace_text(
+                    root / workflow,
+                    "adb -s YOUR_DEVICE_SERIAL shell \"ps -A | grep -iE "
+                    "'tsupp|storageproxy|gatekeeper|hwservicemanager'\"",
+                    "adb shell ps",
+                ),
+                "workflow payload verification missing "
+                "adb -s YOUR_DEVICE_SERIAL shell",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
 class ValidateStaticFoxThemePatchTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (
         "tools/patch_fox_theme.py",

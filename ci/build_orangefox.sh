@@ -42,7 +42,13 @@
 # minimal one-line vendor/etc/selinux/vendor_hwservice_contexts label for
 # vendor.sprd.hardware.boot::IBootControl -> hal_bootctl_hwservice.  The build
 # verifies the prepared wrapper ELF/size/SHA-256, rc, hwservice label and
-# stock boot impl in verify_run16_stage.
+# stock boot impl in verify_run16_stage.  Stage 1 adds the stock TAM loader
+# vendor/bin/tsupplicant, the whole stock ASTO vendor/firmware/gatekeeper.elf
+# and an authored vendor/etc/init/tsupplicant.rc (class core); it leaves the
+# gatekeeper rc (class hal), board ordering and deferred install_keyring block
+# unchanged and includes no storage proxies (Stage 2 is not included).  The
+# build verifies the prepared Stage 1 payload and closure in
+# verify_stage1_tsupplicant_closure.
 # The default GitLab.com shared runner may not have enough disk or RAM or the
 # long job timeout needed for a full AOSP/OrangeFox build; the capacity check
 # fails before syncing when that is the case.  See README.md.
@@ -73,6 +79,8 @@ RUN15_STATUS=0
 RUN15_RESULT="not run"
 RUN16_STATUS=0
 RUN16_RESULT="not run"
+STAGE1_STATUS=0
+STAGE1_RESULT="not run"
 BUILD_RESULT="not run"
 REF_VERIFY_DONE=0
 FINALIZE_DONE=0
@@ -1155,6 +1163,279 @@ print(
 PY
 }
 
+verify_stage1_tsupplicant_closure() {
+  echo "== Verify Stage 1 stock tsupplicant, whole ASTO gatekeeper.elf and tsupplicant.rc =="
+  local root_dir="$OUT_DIR/recovery/root"
+  python3 - "$root_dir" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+TSUPPLICANT_REL = "vendor/bin/tsupplicant"
+TSUPPLICANT_SIZE = 11232
+TSUPPLICANT_SHA256 = "2b9fd66cf8d3e45ac51690ac0d80042c3d79408c9b07e36fd721b063e1c7e343"
+GATEKEEPER_TA_REL = "vendor/firmware/gatekeeper.elf"
+GATEKEEPER_TA_SIZE = 90448
+GATEKEEPER_TA_SHA256 = "6132b71ff6764901e8e18996ca343202589714f5325164a561263b0e49dd6e0d"
+RC_REL = "vendor/etc/init/tsupplicant.rc"
+SERVICE_LINE = "service vendor.tsupplicant /vendor/bin/tsupplicant odm/firmware odm/firmware/fingerprint vendor/firmware"
+EXPECTED_OPTIONS = [
+    "class core",
+    "user system",
+    "group system",
+    "seclabel u:r:recovery:s0",
+]
+GATEKEEPER_RC_REL = "vendor/etc/init/android.hardware.gatekeeper@1.0-service.trusty.rc"
+GATEKEEPER_RC_SHA256 = "01029ab02448dfb0977ccbd178b4a303c6655d156ae031cfd3ee9fb80d11ccb8"
+BOARD_RC_REL = "init.recovery.ums9230_hulk.rc"
+COMMON_RC_REL = "init.recovery.common.rc"
+DEFERRED_TRIGGER = "on property:ro.crypto.state=encrypted && property:ro.crypto.type=file"
+errors = []
+
+
+def read_regular(rel, label, expected_mode):
+    path = root / rel
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        errors.append("missing prepared %s (%s): %s" % (label, rel, exc))
+        return None
+    if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        errors.append("prepared %s is not a regular non-symlink file" % label)
+        return None
+    mode = st.st_mode & 0o777
+    if mode != expected_mode:
+        errors.append(
+            "prepared %s mode %04o, expected %04o"
+            % (label, mode, expected_mode)
+        )
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as exc:
+        errors.append("cannot read prepared %s: %s" % (label, exc))
+        return None
+
+
+def strip_comment(line):
+    if line.lstrip().startswith("#"):
+        return ""
+    return line.split("#", 1)[0]
+
+
+def parse_sections(text):
+    sections = []
+    current = None
+    for raw in text.splitlines():
+        code_raw = strip_comment(raw).rstrip()
+        if not code_raw.strip():
+            continue
+        if not code_raw[:1].isspace():
+            header = " ".join(code_raw.strip().split())
+            current = {
+                "kind": header.split(None, 1)[0],
+                "header": header,
+                "commands": [],
+            }
+            sections.append(current)
+        elif current is not None:
+            current["commands"].append(" ".join(code_raw.strip().split()))
+    return sections
+
+
+def read_utf8(data, label):
+    if data is None:
+        return None
+    if b"\x00" in data:
+        errors.append("prepared %s contains NUL bytes" % label)
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        errors.append("prepared %s is not valid UTF-8" % label)
+        return None
+
+
+ts_data = read_regular(TSUPPLICANT_REL, "stock tsupplicant", 0o755)
+if ts_data is not None:
+    if len(ts_data) != TSUPPLICANT_SIZE:
+        errors.append(
+            "prepared stock tsupplicant size %d, expected %d"
+            % (len(ts_data), TSUPPLICANT_SIZE)
+        )
+    if ts_data[:4] != b"\x7fELF":
+        errors.append("prepared stock tsupplicant is not ELF")
+    digest = hashlib.sha256(ts_data).hexdigest()
+    if digest != TSUPPLICANT_SHA256:
+        errors.append(
+            "prepared stock tsupplicant SHA-256 %s != expected %s"
+            % (digest, TSUPPLICANT_SHA256)
+        )
+
+ta_data = read_regular(GATEKEEPER_TA_REL, "whole ASTO gatekeeper.elf", 0o644)
+if ta_data is not None:
+    if len(ta_data) != GATEKEEPER_TA_SIZE:
+        errors.append(
+            "prepared gatekeeper.elf size %d, expected %d (whole ASTO, not bare ELF)"
+            % (len(ta_data), GATEKEEPER_TA_SIZE)
+        )
+    if ta_data[:4] != b"ASTO":
+        errors.append(
+            "prepared gatekeeper.elf magic %r != ASTO container" % (ta_data[:4],)
+        )
+    if ta_data[0x30:0x34] != b"\x7fELF":
+        errors.append(
+            "prepared gatekeeper.elf lacks embedded ELF magic at offset 0x30"
+        )
+    digest = hashlib.sha256(ta_data).hexdigest()
+    if digest != GATEKEEPER_TA_SHA256:
+        errors.append(
+            "prepared gatekeeper.elf SHA-256 %s != expected %s"
+            % (digest, GATEKEEPER_TA_SHA256)
+        )
+
+ts_rc_data = read_regular(RC_REL, "tsupplicant.rc", 0o644)
+if ts_rc_data is not None and not ts_rc_data.endswith(b"\n"):
+    errors.append("prepared tsupplicant.rc must end with a trailing newline")
+ts_rc_text = read_utf8(ts_rc_data, "tsupplicant.rc")
+if ts_rc_text is not None:
+    comments = [
+        line.strip()
+        for line in ts_rc_text.splitlines()
+        if line.lstrip().startswith("#")
+    ]
+    comment_text = " ".join(comments).lower()
+    if not comments or "recovery" not in comment_text or "core" not in comment_text:
+        errors.append(
+            "prepared tsupplicant.rc must explain the class-core recovery start"
+        )
+    for raw in ts_rc_text.splitlines():
+        code = strip_comment(raw).strip()
+        if not code:
+            continue
+        tokens = code.split()
+        if tokens and tokens[0] in ("on", "disabled", "oneshot"):
+            errors.append(
+                "prepared tsupplicant.rc has forbidden trigger/option: %s" % code
+            )
+        for marker in (
+            "factorytest",
+            "ro.bootmode=cali",
+            "vendor.sprd.tsupplicant.enabled",
+            "vendor.tsupplicant-cali",
+            "storageproxy",
+            "sprdstorageproxyd",
+            "vendor.rpmbproxy",
+            "vendor.nsproxy",
+            "vendor.prodproxy",
+            "vendor.teensproxy",
+        ):
+            if marker in code:
+                errors.append(
+                    "prepared tsupplicant.rc references forbidden %s: %s"
+                    % (marker, code)
+                )
+    sections = parse_sections(ts_rc_text)
+    if len(sections) != 1:
+        errors.append(
+            "prepared tsupplicant.rc must contain exactly one service section, found %d"
+            % len(sections)
+        )
+    else:
+        section = sections[0]
+        if section["kind"] != "service":
+            errors.append("prepared tsupplicant.rc section is not a service")
+        if section["header"] != SERVICE_LINE:
+            errors.append(
+                "prepared tsupplicant.rc service header %r != %r"
+                % (section["header"], SERVICE_LINE)
+            )
+        if section["commands"] != EXPECTED_OPTIONS:
+            errors.append(
+                "prepared tsupplicant.rc options %r != %r"
+                % (section["commands"], EXPECTED_OPTIONS)
+            )
+
+gk_rc_data = read_regular(GATEKEEPER_RC_REL, "gatekeeper rc", 0o644)
+if gk_rc_data is not None:
+    digest = hashlib.sha256(gk_rc_data).hexdigest()
+    if digest != GATEKEEPER_RC_SHA256:
+        errors.append(
+            "prepared gatekeeper rc SHA-256 %s != unchanged %s"
+            % (digest, GATEKEEPER_RC_SHA256)
+        )
+gk_rc_text = read_utf8(gk_rc_data, "gatekeeper rc")
+if gk_rc_text is not None:
+    gk_blocks = [
+        section
+        for section in parse_sections(gk_rc_text)
+        if section["kind"] == "service"
+        and section["header"].split()[:2]
+        == ["service", "vendor.gatekeeper-1-0"]
+    ]
+    if len(gk_blocks) != 1:
+        errors.append(
+            "prepared gatekeeper rc must define exactly one vendor.gatekeeper-1-0 service"
+        )
+    elif "class hal" not in gk_blocks[0]["commands"]:
+        errors.append("prepared gatekeeper rc must keep class hal")
+
+board_data = read_regular(BOARD_RC_REL, "board recovery rc", 0o644)
+board_text = read_utf8(board_data, "board recovery rc")
+if board_text is not None:
+    boot_commands = []
+    for section in parse_sections(board_text):
+        if section["kind"] == "on" and section["header"] == "on boot":
+            boot_commands.extend(section["commands"])
+    core_count = boot_commands.count("class_start core")
+    hal_count = boot_commands.count("class_start hal")
+    if core_count != 1 or hal_count != 1:
+        errors.append(
+            "prepared board rc on boot must contain one class_start core and one class_start hal (found %d/%d)"
+            % (core_count, hal_count)
+        )
+    elif boot_commands.index("class_start core") > boot_commands.index("class_start hal"):
+        errors.append(
+            "prepared board rc must run class_start core before class_start hal"
+        )
+
+common_data = read_regular(COMMON_RC_REL, "common recovery rc", 0o644)
+common_text = read_utf8(common_data, "common recovery rc")
+if common_text is not None:
+    common_sections = parse_sections(common_text)
+    if not common_sections:
+        errors.append("prepared common recovery rc has no action block")
+    else:
+        last = common_sections[-1]
+        if (
+            last["kind"] != "on"
+            or last["header"] != DEFERRED_TRIGGER
+            or last["commands"] != ["install_keyring"]
+        ):
+            errors.append(
+                "prepared common recovery rc final deferred install_keyring block changed: %r %r"
+                % (last["header"], last["commands"])
+            )
+
+if errors:
+    print(
+        "ERROR: Stage 1 tsupplicant/Gatekeeper closure verification failed: %s"
+        % "; ".join(errors),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+print(
+    "Stage 1 tsupplicant/Gatekeeper closure verified: stock tsupplicant "
+    "ELF/size/SHA-256, whole ASTO gatekeeper.elf size/SHA-256, exact "
+    "tsupplicant.rc, gatekeeper class hal, core-before-hal board order and "
+    "deferred install_keyring block unchanged"
+)
+PY
+}
+
 inspect_outputs_stage() {
   echo "== Inspect build outputs (unpack_bootimg / avbtool) =="
   shopt -s nullglob
@@ -1501,6 +1782,18 @@ EOF
     && grep -qF 'hal_bootctl_hwservice' "$run16_hwsvc"; then
     run16_overlay="present (validated by ci/validate_static.py)"
   fi
+  local stage1_overlay="incomplete (run validate job)"
+  local stage1_tsupplicant="$REPO_ROOT/recovery/root/vendor/bin/tsupplicant"
+  local stage1_gatekeeper_ta="$REPO_ROOT/recovery/root/vendor/firmware/gatekeeper.elf"
+  local stage1_rc="$REPO_ROOT/recovery/root/vendor/etc/init/tsupplicant.rc"
+  if [ -f "$stage1_tsupplicant" ] \
+    && [ -f "$stage1_gatekeeper_ta" ] \
+    && [ -f "$stage1_rc" ] \
+    && grep -qF 'service vendor.tsupplicant /vendor/bin/tsupplicant odm/firmware odm/firmware/fingerprint vendor/firmware' "$stage1_rc" \
+    && grep -Eq '^[[:space:]]*class[[:space:]]+core[[:space:]]*$' "$stage1_rc" \
+    && grep -Eq '^[[:space:]]*seclabel[[:space:]]+u:r:recovery:s0[[:space:]]*$' "$stage1_rc"; then
+    stage1_overlay="present (validated by ci/validate_static.py)"
+  fi
   local artifact_listing
   artifact_listing=$(cd "$ARTIFACTS_DIR" && ls -1 | grep -v '^BUILD_SUMMARY\.txt$' | sed 's/^/  /' || true)
   {
@@ -1525,6 +1818,10 @@ EOF
     echo "run15_boot_hal_compat_verify: ${RUN15_RESULT}"
     echo "run16_boot_hal_provider: ${run16_overlay}"
     echo "run16_boot_hal_verify: ${RUN16_RESULT}"
+    echo "stage1_gatekeeper_tam_closure: ${stage1_overlay}"
+    echo "stage1_gatekeeper_tam_verify: ${STAGE1_RESULT}"
+    echo "stage1_expected_tsupplicant_logs: fopen (/vendor/firmware/gatekeeper.elf) success!; fize_sizse is 90448; no TIPC err=110"
+    echo "stage1_pre_pin_gate: adb -s YOUR_DEVICE_SERIAL shell \"ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'\""
     echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
     echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
     echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"
@@ -1714,6 +2011,22 @@ main() {
     RUN16_RESULT="skipped (build failed)"
   fi
 
+  if [ "$BUILD_STATUS" -eq 0 ]; then
+    set +e
+    ( set -euo pipefail; verify_stage1_tsupplicant_closure )
+    STAGE1_STATUS=$?
+    set -e
+    if [ "$STAGE1_STATUS" -eq 0 ]; then
+      STAGE1_RESULT="passed (prepared stock tsupplicant, whole ASTO gatekeeper.elf, exact tsupplicant.rc and closure verified)"
+    else
+      STAGE1_RESULT="failed (exit ${STAGE1_STATUS})"
+      echo "ERROR: Stage 1 tsupplicant/Gatekeeper closure verification failed" >&2
+    fi
+  else
+    STAGE1_STATUS=0
+    STAGE1_RESULT="skipped (build failed)"
+  fi
+
   set +e
   finalize_artifacts
   FINALIZE_STATUS=$?
@@ -1727,13 +2040,14 @@ main() {
     || [ "$RUN14_STATUS" -ne 0 ] \
     || [ "$RUN15_STATUS" -ne 0 ] \
     || [ "$RUN16_STATUS" -ne 0 ] \
+    || [ "$STAGE1_STATUS" -ne 0 ] \
     || [ "$FINALIZE_STATUS" -ne 0 ]; then
     overall=1
   fi
   if [ "$overall" -eq 0 ]; then
     echo "== Build job succeeded: OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT} =="
   else
-    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, run15_verify=${RUN15_STATUS}, run16_verify=${RUN16_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
+    echo "== Build job failed (build=${BUILD_STATUS}, reference_verify=${VERIFY_REF_STATUS}, diag_verify=${DIAG_STATUS}, run14_verify=${RUN14_STATUS}, run15_verify=${RUN15_STATUS}, run16_verify=${RUN16_STATUS}, stage1_verify=${STAGE1_STATUS}, finalize=${FINALIZE_STATUS}) ==" >&2
   fi
   exit "$overall"
 }
