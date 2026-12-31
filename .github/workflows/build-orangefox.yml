@@ -44,7 +44,7 @@ name: Build OrangeFox Recovery (RMX3834)
 #
 # fox_theme: the upstream OrangeFox fox_12.1 720x1600 theme files and
 # gui/pages.cpp are patched in CI by tools/patch_fox_theme.py (run-17
-# next-build) with fail-closed marker/--check verification and
+# next-fbe) with fail-closed marker/--check verification and
 # FOX_THEME_PATCHED.txt logging. The integrated layout is not yet
 # hardware-tested.
 #
@@ -55,6 +55,14 @@ name: Build OrangeFox Recovery (RMX3834)
 # fox_RMX3834.mk sets OF_FLASHLIGHT_ENABLE := 1 and OF_FL_PATH1 to that node.
 # The raw node protocol was user-tested via recovery ADB; the integrated
 # OrangeFox UI torch toggle is not yet hardware-tested.
+#
+# fbe_keyring: recovery/root/init.recovery.common.rc defers install_keyring to
+# `on property:ro.crypto.state=encrypted && property:ro.crypto.type=file`
+# instead of `on init`, so init does not pre-fill ro.crypto.state/type and
+# enforce an fscrypt policy on /data/misc while /data is unmounted (proven
+# run-17/fbe-only bootloop). This branch is statically validated only, not
+# hardware-tested, and does not claim FBE decryption is fixed. Artifacts use
+# the `-next-fbe` suffix; RUN_NUMBER=16 and RUN_ATTEMPT=1.
 
 env:
   # Internal build numbering (keep aligned with .gitlab-ci.yml / README.md).
@@ -1496,7 +1504,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: OrangeFox-RMX3834-fox_12.1-run-${{ env.RUN_NUMBER }}-${{ env.RUN_ATTEMPT }}-next
+          name: OrangeFox-RMX3834-fox_12.1-run-${{ env.RUN_NUMBER }}-${{ env.RUN_ATTEMPT }}-next-fbe
           path: artifacts/
           if-no-files-found: warn
           retention-days: 14

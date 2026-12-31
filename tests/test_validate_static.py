@@ -2442,11 +2442,125 @@ class ValidateStaticFastbootHealthServiceTests(Run11ValidatorTestCase):
                 "missing-coverage-marker",
                 lambda root: replace_text(
                     root / tests,
-                    "test_fbe_install_keyring_absent",
-                    "test_fbe_other",
+                    "test_health_service_fastboot_only_trigger_scoping",
+                    "test_health_other",
                 ),
                 "lacks fastboot health service coverage marker(s): "
-                "test_fbe_install_keyring_absent",
+                "test_health_service_fastboot_only_trigger_scoping",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticFbeKeyringTriggerTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/init.recovery.common.rc",
+        "tests/test_fbe_keyring_trigger.py",
+    )
+    CHECK = "check_fbe_keyring_trigger"
+
+    def test_fbe_keyring_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_fbe_keyring_rejects_trigger_errors(self) -> None:
+        rc = "recovery/root/init.recovery.common.rc"
+        trigger = (
+            "on property:ro.crypto.state=encrypted && "
+            "property:ro.crypto.type=file"
+        )
+        block = (
+            "\n# FBE keyring: fire only after recovery has written ro.crypto.state "
+            "and\n"
+            "# ro.crypto.type=file. The install_keyring wrapper then creates the "
+            "shared\n"
+            '# "fscrypt" session keyring without filling either crypto property '
+            "itself.\n"
+            "%s\n"
+            "    install_keyring\n" % trigger
+        )
+
+        def remove_deferred_trigger(root: Path) -> None:
+            path = root / rc
+            text = path.read_text(encoding="utf-8")
+            if block not in text:
+                raise AssertionError("deferred trigger block not found")
+            path.write_text(text.replace(block, "", 1), encoding="utf-8")
+
+        def remove_trailing_newline(root: Path) -> None:
+            path = root / rc
+            text = path.read_text(encoding="utf-8")
+            path.write_text(text.rstrip("\n"), encoding="utf-8")
+
+        cases = (
+            (
+                "missing-defer-trigger",
+                remove_deferred_trigger,
+                "missing deferred FBE keyring trigger",
+            ),
+            (
+                "early-on-init-install-keyring",
+                lambda root: append_text(
+                    root / rc, "\non init\n    install_keyring\n"
+                ),
+                "found under 'on init'",
+            ),
+            (
+                "duplicate-install-keyring",
+                lambda root: replace_text(
+                    root / rc,
+                    "%s\n    install_keyring\n" % trigger,
+                    "%s\n    install_keyring\n    install_keyring\n" % trigger,
+                ),
+                "expected exactly one active 'install_keyring'",
+            ),
+            (
+                "wrong-trigger-guard",
+                lambda root: replace_text(
+                    root / rc,
+                    trigger,
+                    "on property:ro.crypto.type=file",
+                ),
+                "wrong FBE keyring trigger guard",
+            ),
+            (
+                "early-setprop-ro-crypto-state",
+                lambda root: append_text(
+                    root / rc, "\non init\n    setprop ro.crypto.state encrypted\n"
+                ),
+                "early setprop of ro.crypto.state/type is forbidden",
+            ),
+            (
+                "early-setprop-ro-crypto-type",
+                lambda root: append_text(
+                    root / rc, "\non init\n    setprop ro.crypto.type file\n"
+                ),
+                "early setprop of ro.crypto.state/type is forbidden",
+            ),
+            (
+                "missing-trailing-newline",
+                remove_trailing_newline,
+                "must end with a trailing newline",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_fbe_keyring_rejects_test_coverage_errors(self) -> None:
+        tests = "tests/test_fbe_keyring_trigger.py"
+        cases = (
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "FBE keyring trigger tests missing: %s" % tests,
+            ),
+            (
+                "missing-coverage-marker",
+                lambda root: replace_text(
+                    root / tests,
+                    "test_deferred_trigger_exact_and_sole_action",
+                    "test_other",
+                ),
+                "lacks FBE keyring trigger coverage marker(s): "
+                "test_deferred_trigger_exact_and_sole_action",
             ),
         )
         self.assertMutationFails(cases, "")
@@ -2614,10 +2728,10 @@ class ValidateStaticFoxThemePatchTests(Run11ValidatorTestCase):
                 "wrong-artifact-suffix",
                 lambda root: replace_text(
                     root / workflow,
-                    "${{ env.RUN_ATTEMPT }}-next",
+                    "${{ env.RUN_ATTEMPT }}-next-fbe",
                     "${{ env.RUN_ATTEMPT }}-other",
                 ),
-                "upload-artifact -next suffix",
+                "upload-artifact -next-fbe suffix",
             ),
         )
         self.assertMutationFails(cases, "")

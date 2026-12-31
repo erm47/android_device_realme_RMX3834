@@ -18,11 +18,15 @@
 # diagnostic payload verification are all fail-closed and must not be bypassed.
 # The build applies the audited run-8 DRM transforms plus the run-11
 # update_plane_fb() blank-state guard, the 720x1600 fox_12.1 theme patch
-# (tools/patch_fox_theme.py, next-build), the raw SPRD flashlight patch
-# (tools/patch_flashlight.py, next-build), verifies the expanded diagnostic payload
+# (tools/patch_fox_theme.py, next-fbe), the raw SPRD flashlight patch
+# (tools/patch_flashlight.py, next-fbe), verifies the expanded diagnostic payload
 # and ships the run-11 VINTF/SELinux/init/ueventd overlay plus the run-12
 # linker-config/service-env/SELinux/boot-AIDL overlay fixes from the device
-# tree.  The run-14 KeyMint patchlevel alignment is applied by
+# tree.  Branch test/next-fbe adds only the deferred FBE keyring trigger in
+# recovery/root/init.recovery.common.rc (install_keyring on
+# ro.crypto.state=encrypted && ro.crypto.type=file, not on init); it is
+# statically validated only, not hardware-tested, and does not claim FBE
+# decryption is fixed.  RUN_NUMBER defaults to 16 and RUN_ATTEMPT to 1.  The run-14 KeyMint patchlevel alignment is applied by
 # tools/prepare_recovery.py via KEYMINT_PATCHLEVEL_OVERRIDES when it merges
 # the stock vendor ramdisk into the generated recovery prop.default, and the
 # prepared root properties are verified against the required override values

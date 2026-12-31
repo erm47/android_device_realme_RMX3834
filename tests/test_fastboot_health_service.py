@@ -21,7 +21,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RECOVERY_ROOT = REPO_ROOT / "recovery" / "root"
 USB_RC = RECOVERY_ROOT / "init.recovery.usb.rc"
-COMMON_RC = RECOVERY_ROOT / "init.recovery.common.rc"
 
 SERVICE_NAME = "rmx3834-health-hal-2-0"
 SERVICE_BINARY = "/system/bin/android.hardware.health@2.0-service"
@@ -149,13 +148,6 @@ class FastbootHealthServiceTests(unittest.TestCase):
                 if line != START_LINE
             )
         )
-
-    def test_fbe_install_keyring_absent(self) -> None:
-        self.assertTrue(COMMON_RC.is_file())
-        for rc_path in _recovery_rc_files():
-            text = rc_path.read_text(encoding="utf-8")
-            self.assertNotIn("install_keyring", text, rc_path)
-        self.assertNotIn("install_keyring", USB_RC.read_text(encoding="utf-8"))
 
     def test_existing_fastboot_udc_retry_helper_preserved(self) -> None:
         self.assertIn(

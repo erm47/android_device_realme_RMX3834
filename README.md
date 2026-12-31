@@ -9,18 +9,33 @@ T612).
   migrated to GitLab CI in `.gitlab-ci.yml`).
 - Branch/status: `orangefox` is the repository default branch (initial push
   `bda1959`; the historical GitHub Actions build ran on commit `d8112cf`);
-  the `wip` snapshot remains. `test/next-build` is a local integration branch
-  based on run-16 `daef8ef` (not pushed) combining five non-FBE fixes:
-  fastboot-only health@2.0 HAL start (fixes the proven fastbootd getService
-  block behind `sys.usb.ffs.ready=0`), fastboot configfs UDC bind retry
-  helper, 720x1600 `fox_12.1` theme patch, battery legacy sysfs reporting and
-  raw SPRD torch patch; FBE files are unchanged from `daef8ef`. `RUN_NUMBER`
-  remains `16` and `RUN_ATTEMPT`
-  remains `1`; the retained GitHub workflow uploads the `-next` artifact
-  suffix.
+  the `wip` snapshot remains. `test/next-fbe` is a local integration branch
+  based on `test/next-build` (which is based on run-16 `daef8ef`; not pushed).
+  It keeps the five `test/next-build` non-FBE fixes (fastboot-only health@2.0
+  HAL start fixing the proven fastbootd getService block behind
+  `sys.usb.ffs.ready=0`, fastboot configfs UDC bind retry helper, 720x1600
+  `fox_12.1` theme patch, battery legacy sysfs reporting and raw SPRD torch
+  patch) and adds only the deferred FBE keyring trigger
+  (`on property:ro.crypto.state=encrypted && property:ro.crypto.type=file`
+  running `install_keyring`) at the end of
+  `recovery/root/init.recovery.common.rc`. The proven run-17/fbe-only root
+  cause is the early `on init install_keyring`, whose init wrapper pre-filled
+  `ro.crypto.state=encrypted` and `ro.crypto.type=file` before `post-fs-data`;
+  init then tried to enforce an fscrypt policy on `/data/misc` while `/data`
+  was unmounted, failed to read `/data/unencrypted/ref` and rebooted into
+  recovery before `service recovery` started. The deferred fix is statically
+  validated and unit-tested only; it is **not hardware-tested** and does not
+  claim that FBE decryption is fixed. `RUN_NUMBER` remains `16` and
+  `RUN_ATTEMPT` remains `1`; the retained GitHub workflow uploads the
+  `-next-fbe` artifact suffix while `.gitlab-ci.yml` keeps its unsuffixed
+  `OrangeFox-RMX3834-fox_12.1-run-${RUN_NUMBER}-${RUN_ATTEMPT}` name.
 - Build/validation status: **Run-15 is built and hardware-tested on RMX3834
   normal recovery; run-16 is prepared locally and statically validated, but
-  has not been built or tested on RMX3834 hardware yet.** Run-14 confirmed the
+  has not been built or tested on RMX3834 hardware yet.** Run-17 and the
+  isolated fbe-only build exposed the FBE keyring timing failure described
+  above; `test/next-fbe` carries the deferred trigger fix, statically
+  validated only (no build or hardware test yet; FBE decryption remains
+  unverified). Run-14 confirmed the
   KeyMint patchlevel fix (zero `-33` keyblob errors) and exposed the
   boot HAL pre-UI blocker (`boot-hal-1-2` dlopen `__libcpp_verbose_abort`).
   Run-15 confirmed the per-service stock `libc++.so`/`libbase.so` load and
@@ -250,7 +265,8 @@ device/realme/RMX3834/
 ├── tests/
 │   ├── test_patch_graphics_drm.py # graphics DRM patch tests
 │   ├── test_ramdisk_tools.py  # unit tests for the Python ramdisk tools
-│   ├── test_validate_static.py # run-11/run-12/run-14/run-15/run-16 static validator tests
+│   ├── test_fbe_keyring_trigger.py # deferred FBE install_keyring trigger tests
+│   ├── test_validate_static.py # run-11/run-12/run-14/run-15/run-16/FBE static validator tests
 │   └── test_verify_diag_image.py # run-8 diag verifier tests
 ├── tools/
 │   ├── extract_ramdisk.py     # safe newc CPIO parser/extractor
@@ -1566,6 +1582,42 @@ validated; it has **not** been built or hardware-tested.
   and the OrangeFox UI loads; gatekeeper `err=110` (missing TAM loader) is
   unchanged and unresolved.
 
+## test/next-fbe integration branch
+
+`test/next-fbe` is the current local integration branch based on
+`test/next-build` (not pushed). It carries the same five non-FBE fixes listed
+below and adds only the deferred FBE keyring trigger to
+`recovery/root/init.recovery.common.rc`:
+
+```rc
+on property:ro.crypto.state=encrypted && property:ro.crypto.type=file
+    install_keyring
+```
+
+The root cause of the run-17 and isolated fbe-only bootloop is proven: an
+early `on init` `install_keyring` made the init wrapper pre-fill
+`ro.crypto.state=encrypted` and `ro.crypto.type=file`; during `post-fs-data`
+init's `/data/misc` mkdir then saw `fscrypt_is_native()` true, failed to read
+`/data/unencrypted/ref` because `/data` was not mounted, and called
+`reboot_into_recovery("--prompt_and_wipe_data",
+"--reason=set_policy_failed:/data/misc")` before `service recovery` started.
+The deferred trigger fires only after recovery itself writes both crypto
+properties, so the wrapper creates the shared `"fscrypt"` session keyring
+without filling either property. There is no other `install_keyring`, no
+`setprop ro.crypto.state`/`ro.crypto.type`, and no init, recovery, library,
+fstab, SELinux, theme, fastboot, battery or torch change. `RUN_NUMBER` remains
+`16` and `RUN_ATTEMPT` remains `1`; `.github/workflows/build-orangefox.yml`
+uploads the `-next-fbe` artifact suffix (`.gitlab-ci.yml` keeps its unsuffixed
+artifact name). `tests/test_fbe_keyring_trigger.py` covers the single deferred
+trigger, its position and trailing newline, absence from `on init`/other
+actions and absence of early crypto `setprop`; `ci/validate_static.py`
+(`check_fbe_keyring_trigger`) and `ValidateStaticFbeKeyringTriggerTests` in
+`tests/test_validate_static.py` enforce fail-closed trigger/test coverage with
+mutation cases. **Hardware status: statically validated and unit-tested only;
+not built or hardware-tested. Do not claim FBE decryption is fixed until a
+hardware test proves it.** The five non-FBE fixes on this branch likewise
+remain hardware-unverified.
+
 ## test/next-build integration branch
 
 `test/next-build` is a local integration branch based on run-16 `daef8ef`
@@ -1693,7 +1745,7 @@ atomically and fails closed on missing/ambiguous anchors or partial state.
   `ci/validate_static.py` (`check_fox_theme_patch`) and
   `ValidateStaticFoxThemePatchTests` in `tests/test_validate_static.py`
   enforce tool/build/workflow wiring, marker checks, `gui/action.cpp` and
-  theme-file stub checks, patch order and the `-next` artifact suffix.
+  theme-file stub checks, patch order and the `-next-fbe` artifact suffix.
 - **Hardware status:** the integrated 720x1600 theme patch is **not yet
   built or hardware-tested**; the layout changes are static/unit-verified
   only.
@@ -2171,16 +2223,18 @@ build/hardware testing.
 ## Local verification commands
 
 Run from the device tree root. On the maintainer host (without the `lz4` CLI
-or `g++`), `ci/validate_static.py` reports **144 passed, 0 failed, 1 warning**
+or `g++`), `ci/validate_static.py` reports **146 passed, 0 failed, 1 warning**
 (the warning is the intentionally optional absent
 `issue_atomic/graphics_drm.cpp`); `tests/test_validate_static.py` reports
-**62 tests OK**, `tests/test_patch_flashlight.py` reports **12 tests OK (1
+**65 tests OK**, `tests/test_patch_flashlight.py` reports **12 tests OK (1
 skipped: g++ stub unavailable)**, `tests/test_patch_fox_theme.py` reports
 **16 tests OK**, `tests/test_fastboot_bind_helper.py` reports **12 tests OK**,
-`tests/test_fastboot_health_service.py` reports **4 tests OK** and
+`tests/test_fastboot_health_service.py` reports **3 tests OK**,
+`tests/test_fbe_keyring_trigger.py` reports **5 tests OK** and
 `tests/test_ramdisk_tools.py` reports **27 tests OK (2 skipped)**. Full
-`discover` reports **171 tests OK (24 skipped)** — the skips require the
-unavailable `lz4` or `g++` compiler. The
+`discover` (with `RMX3834_SKIP_STOCK_TESTS=1`) reports **178 tests OK (26
+skipped)** — the skips require the unavailable `lz4`/stock fixture or `g++`
+compiler. The
 `tests/test_verify_diag_image.py` synthetic stock fixture supplies synthetic
 stock `libc++.so`/`libbase.so` for run-15 prepare. The recorded run-7 local
 verifier fix passed 9/9.

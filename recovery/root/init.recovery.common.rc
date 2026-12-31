@@ -173,3 +173,9 @@ on property:ro.product.model=*
     setprop ro.product.vendor.model ${ro.product.model}
 on property:ro.product.name=*
     setprop ro.product.vendor.name ${ro.product.name}
+
+# FBE keyring: fire only after recovery has written ro.crypto.state and
+# ro.crypto.type=file. The install_keyring wrapper then creates the shared
+# "fscrypt" session keyring without filling either crypto property itself.
+on property:ro.crypto.state=encrypted && property:ro.crypto.type=file
+    install_keyring

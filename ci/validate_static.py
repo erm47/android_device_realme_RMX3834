@@ -1459,6 +1459,220 @@ def check_init_rc(root: Path, report: Report) -> None:
         )
 
 
+FBE_KEYRING_TRIGGER = (
+    "on property:ro.crypto.state=encrypted && property:ro.crypto.type=file"
+)
+FBE_KEYRING_ACTION = "install_keyring"
+FBE_KEYRING_COMMON_RC_REL = "recovery/root/init.recovery.common.rc"
+FBE_KEYRING_TEST_REL = "tests/test_fbe_keyring_trigger.py"
+
+
+def check_fbe_keyring_trigger(root: Path, report: Report) -> None:
+    """Validate the deferred FBE keyring property trigger and its coverage."""
+    overlay = root / "recovery" / "root"
+    common = overlay / "init.recovery.common.rc"
+    rc_files = sorted(p for p in overlay.rglob("*.rc") if p.is_file())
+    common_rel = FBE_KEYRING_COMMON_RC_REL
+    problems: List[str] = []
+
+    if not common.is_file():
+        problems.append("missing %s" % common_rel)
+    else:
+        try:
+            common_bytes = common.read_bytes()
+        except OSError as exc:
+            problems.append("cannot read %s: %s" % (common_rel, exc))
+            common_bytes = b""
+        if common_bytes and not common_bytes.endswith(b"\n"):
+            problems.append("%s must end with a trailing newline" % common_rel)
+        if b"\x00" in common_bytes:
+            problems.append("%s contains NUL bytes" % common_rel)
+
+    all_sections: List[Tuple[str, str, List[str]]] = []
+    active_action_lines: List[Tuple[str, int, str]] = []
+    crypto_setprops: List[str] = []
+    wrong_crypto_headers: List[Tuple[str, str]] = []
+    for rc_path in rc_files:
+        rel = rc_path.relative_to(root).as_posix()
+        rc_text = read_text_safe(rc_path)
+        if rc_text is None:
+            problems.append("%s is unreadable or binary" % rel)
+            continue
+        for number, raw in enumerate(rc_text.splitlines(), 1):
+            code = strip_line_comment(raw, False).strip()
+            if not code:
+                continue
+            tokens = code.split()
+            if tokens and tokens[0] == FBE_KEYRING_ACTION:
+                active_action_lines.append((rel, number, code))
+            if re.match(r"^setprop\s+ro\.crypto\.(state|type)\b", code):
+                crypto_setprops.append("%s:%d: %s" % (rel, number, code))
+        for section in _parse_rc_sections(rc_text):
+            header = " ".join(str(section["header"]).split())
+            commands = _section_command_texts(section)
+            all_sections.append((rel, header, commands))
+            if (
+                ("ro.crypto.state" in header or "ro.crypto.type" in header)
+                and header != FBE_KEYRING_TRIGGER
+            ):
+                wrong_crypto_headers.append((rel, header))
+
+    trigger_sections = [
+        (rel, header, commands)
+        for rel, header, commands in all_sections
+        if header == FBE_KEYRING_TRIGGER
+    ]
+    if not trigger_sections:
+        problems.append(
+            "missing deferred FBE keyring trigger '%s'" % FBE_KEYRING_TRIGGER
+        )
+    elif len(trigger_sections) > 1:
+        locations = ", ".join(
+            "%s (%s)" % (rel, header)
+            for rel, header, _commands in trigger_sections
+        )
+        problems.append(
+            "expected exactly one deferred FBE keyring trigger, found %d: %s"
+            % (len(trigger_sections), locations)
+        )
+    else:
+        rel, _header, commands = trigger_sections[0]
+        if rel != common_rel:
+            problems.append(
+                "deferred FBE keyring trigger must be in %s, found in %s"
+                % (common_rel, rel)
+            )
+        if commands != [FBE_KEYRING_ACTION]:
+            problems.append(
+                "deferred FBE keyring trigger must contain only '%s', found %r"
+                % (FBE_KEYRING_ACTION, commands)
+            )
+
+    if wrong_crypto_headers:
+        problems.append(
+            "wrong FBE keyring trigger guard: %s (expected '%s')"
+            % (
+                ", ".join(
+                    "%s: %s" % (rel, header)
+                    for rel, header in wrong_crypto_headers
+                ),
+                FBE_KEYRING_TRIGGER,
+            )
+        )
+
+    if crypto_setprops:
+        problems.append(
+            "early setprop of ro.crypto.state/type is forbidden in rc files: %s"
+            % "; ".join(crypto_setprops)
+        )
+
+    if not active_action_lines:
+        problems.append(
+            "missing active '%s' action in recovery/root rc files"
+            % FBE_KEYRING_ACTION
+        )
+    elif len(active_action_lines) > 1:
+        locations = ", ".join(
+            "%s:%d: %s" % (rel, number, code)
+            for rel, number, code in active_action_lines
+        )
+        problems.append(
+            "expected exactly one active '%s' across recovery/root rc files, "
+            "found %d: %s"
+            % (FBE_KEYRING_ACTION, len(active_action_lines), locations)
+        )
+    for rel, number, code in active_action_lines:
+        if rel != common_rel:
+            problems.append(
+                "'%s' action must be only in %s, found in %s:%d"
+                % (FBE_KEYRING_ACTION, common_rel, rel, number)
+            )
+        if code != FBE_KEYRING_ACTION:
+            problems.append(
+                "'%s' action must have no arguments: %s:%d: %s"
+                % (FBE_KEYRING_ACTION, rel, number, code)
+            )
+
+    for rel, header, commands in all_sections:
+        if not any(
+            command.split()[:1] == [FBE_KEYRING_ACTION]
+            for command in commands
+        ):
+            continue
+        if rel != common_rel or header != FBE_KEYRING_TRIGGER:
+            problems.append(
+                "'%s' action must be the sole action of '%s' in %s, "
+                "found under '%s' in %s"
+                % (
+                    FBE_KEYRING_ACTION,
+                    FBE_KEYRING_TRIGGER,
+                    common_rel,
+                    header,
+                    rel,
+                )
+            )
+
+    if common.is_file() and not problems:
+        common_text = read_text_safe(common)
+        if common_text is not None:
+            common_sections = _parse_rc_sections(common_text)
+            if (
+                not common_sections
+                or " ".join(str(common_sections[-1]["header"]).split())
+                != FBE_KEYRING_TRIGGER
+            ):
+                problems.append(
+                    "deferred FBE keyring trigger must be the final action "
+                    "block in %s" % common_rel
+                )
+
+    if problems:
+        report.fail(
+            "FBE keyring trigger invalid: %s" % "; ".join(problems)
+        )
+    else:
+        report.ok(
+            "%s defers the single install_keyring action to '%s' with no "
+            "early crypto setprop" % (common_rel, FBE_KEYRING_TRIGGER)
+        )
+
+    test_path = root / FBE_KEYRING_TEST_REL
+    if not test_path.is_file():
+        report.fail(
+            "FBE keyring trigger tests missing: %s" % FBE_KEYRING_TEST_REL
+        )
+    else:
+        test_text = read_text_safe(test_path)
+        if test_text is None:
+            report.fail("%s is unreadable or binary" % FBE_KEYRING_TEST_REL)
+        else:
+            missing_test = [
+                marker
+                for marker in (
+                    FBE_KEYRING_TRIGGER,
+                    "install_keyring",
+                    "on init",
+                    "test_single_install_keyring_only_in_common_rc",
+                    "test_install_keyring_not_in_any_other_action_block",
+                    "test_deferred_trigger_exact_and_sole_action",
+                    "test_no_early_crypto_setprop_in_rc_files",
+                    "test_common_rc_trailing_newline_and_active_sanity",
+                )
+                if marker not in test_text
+            ]
+            if missing_test:
+                report.fail(
+                    "%s lacks FBE keyring trigger coverage marker(s): %s"
+                    % (FBE_KEYRING_TEST_REL, ", ".join(missing_test))
+                )
+            else:
+                report.ok(
+                    "%s covers the single deferred install_keyring trigger, "
+                    "absence from on init/other actions, and no early "
+                    "ro.crypto setprop" % FBE_KEYRING_TEST_REL
+                )
+
+
 def _has_slot_offset(text: str, hex_digits: str, decimal: str) -> bool:
     hex_digits = hex_digits.lstrip("0") or "0"
     patterns = (
@@ -5251,10 +5465,8 @@ def check_fastboot_health_service(root: Path, report: Report) -> None:
                     "capabilities WAKE_ALARM",
                     "file /dev/kmsg w",
                     "on property:sys.usb.config=fastboot",
-                    "install_keyring",
                     "test_health_service_definition_fields_and_unique_name",
                     "test_health_service_fastboot_only_trigger_scoping",
-                    "test_fbe_install_keyring_absent",
                 )
                 if marker not in test_text
             ]
@@ -5266,8 +5478,7 @@ def check_fastboot_health_service(root: Path, report: Report) -> None:
             else:
                 report.ok(
                     "%s covers the fastboot health service fields, unique "
-                    "name, fastboot-only trigger scoping and FBE keyring "
-                    "absence" % test_rel
+                    "name and fastboot-only trigger scoping" % test_rel
                 )
 
 
@@ -5468,13 +5679,13 @@ def check_fox_theme_patch(root: Path, report: Report) -> None:
                 )
             if (
                 "OrangeFox-RMX3834-fox_12.1-run-${{ env.RUN_NUMBER }}-"
-                "${{ env.RUN_ATTEMPT }}-next"
+                "${{ env.RUN_ATTEMPT }}-next-fbe"
                 not in github_active
             ):
-                missing_github.append("upload-artifact -next suffix")
+                missing_github.append("upload-artifact -next-fbe suffix")
             if missing_github:
                 report.fail(
-                    ".github/workflows/build-orangefox.yml lacks next-build "
+                    ".github/workflows/build-orangefox.yml lacks next-fbe "
                     "theme/patch wiring: %s" % ", ".join(missing_github)
                 )
             else:
@@ -5482,7 +5693,7 @@ def check_fox_theme_patch(root: Path, report: Report) -> None:
                     ".github/workflows/build-orangefox.yml applies "
                     "graphics_drm, theme and flashlight patches in order "
                     "before build checks all required files and uploads the "
-                    "-next artifact"
+                    "-next-fbe artifact"
                 )
 
 
@@ -5522,6 +5733,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_fstab_and_flags(root, report)
     check_xml_json(root, report)
     check_init_rc(root, report)
+    check_fbe_keyring_trigger(root, report)
     check_run8_diag_wiring(root, report)
     check_graphics_drm_patch(root, report)
     check_run11_vintf(root, report)
