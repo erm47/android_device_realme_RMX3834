@@ -16,6 +16,27 @@
 # action, so duplicating them would create f1 twice (EEXIST) and rewrite UDC
 # while the gadget is bound (EBUSY).  No legacy android_usb writes remain.
 
+# Fastboot-only health@2.0 HAL start.  FastbootDevice's constructor calls
+# android.hardware.health@2.0::IHealth/default getService(name, false) before
+# ClientUsbTransport opens /dev/usb-ffs/fastboot/ep0 and sets
+# sys.usb.ffs.ready=1.  The generated IHealth::getService hardcodes retry=true,
+# and recovery's platform health-hal-2-0 rc is disabled and never started, so
+# fastbootd loops forever in getService (observed once per second, 217
+# retries) and never sets ffs.ready=1; init's configfs fastboot bind action is
+# gated on ffs.ready=1, so UDC stays empty.  The recovery image ships this
+# service binary and its /system/lib64 libs; use a unique service name so it
+# cannot collide with the platform health-hal-2-0 definition.
+service rmx3834-health-hal-2-0 /system/bin/android.hardware.health@2.0-service
+    user root
+    group root
+    capabilities WAKE_ALARM
+    file /dev/kmsg w
+    seclabel u:r:recovery:s0
+    disabled
+
+on property:sys.usb.config=fastboot
+    start rmx3834-health-hal-2-0
+
 # Start adbd for sideload when the recovery UI selects it.  OrangeFox
 # init.rc only starts adbd for sys.usb.config=adb; adbd then signals
 # sys.usb.ffs.ready=1 so the upstream configfs sideload trigger can bind g1.

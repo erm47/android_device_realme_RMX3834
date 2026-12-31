@@ -97,15 +97,19 @@ device tree. Keep these facts current as hardware/CI verification advances.
   was user-tested via recovery ADB; the integrated OrangeFox UI torch toggle
   on RMX3834 is **not yet hardware-tested**.
   The local `test/next-build` integration branch (based on run-16 `daef8ef`,
-  not pushed) combines the four non-FBE fixes: fastboot configfs UDC bind
-  retry helper, 720x1600 `fox_12.1` theme patch, battery legacy sysfs flag
-  and raw SPRD torch patch. FBE files are unchanged from `daef8ef`.
-  `RUN_NUMBER` stays `16` and `RUN_ATTEMPT` stays `1`; the retained GitHub
-  workflow uploads the `-next` artifact suffix. Battery UI and torch UI
-  behavior remain pending hardware confirmation; the fastboot helper and
-  theme layout are not hardware-tested. Existing fastboot-path logs report
-  `sys.usb.ffs.ready=0` during fastboot, so the helper trigger gated on
-  `sys.usb.ffs.ready=1` may not fire.
+  not pushed) combines the five non-FBE fixes: fastboot-only health@2.0 HAL
+  start (fastbootd's `IHealth::getService` was blocking before ep0 and
+  `sys.usb.ffs.ready=1`), fastboot configfs UDC bind retry helper, 720x1600
+  `fox_12.1` theme patch, battery legacy sysfs flag and raw SPRD torch patch.
+  FBE files are unchanged from `daef8ef`. `RUN_NUMBER` stays `16` and
+  `RUN_ATTEMPT` stays `1`; the retained GitHub workflow uploads the `-next`
+  artifact suffix. Battery UI and torch UI behavior remain pending hardware
+  confirmation; the fastboot health service start, fastboot helper and theme
+  layout are not hardware-tested. Existing fastboot-path logs report
+  `sys.usb.ffs.ready=0` during fastboot because fastbootd blocks in health
+  `getService`; the health start is intended to let fastbootd set
+  `sys.usb.ffs.ready=1`, after which the UDC retry helper trigger (also gated
+  on `sys.usb.ffs.ready=1`) becomes reachable.
   Run-11 commits `bd4dbce`, `7ea9263` and `34c65fd` were pushed to GitLab
   `origin/orangefox`; GitLab pipeline `3258401560` / build job `19376042905`
   succeeded on `saas-linux-xlarge-amd64`, and artifact
@@ -278,9 +282,10 @@ sequential:
     DRM blank guard, GitLab CI, hosted xlarge runner, build-stage nounset fix)
     pushed to GitLab `origin/orangefox`.
 - Local integration branch: `test/next-build` based on run-16 `daef8ef`
-  (not pushed) with the four non-FBE fixes (fastboot UDC retry helper,
-  720x1600 theme patch, battery legacy flag, raw SPRD torch patch); FBE files
-  are unchanged from `daef8ef`, `RUN_NUMBER`/`RUN_ATTEMPT` remain `16`/`1`,
+  (not pushed) with the five non-FBE fixes (fastboot-only health@2.0 HAL
+  start, fastboot UDC retry helper, 720x1600 theme patch, battery legacy flag,
+  raw SPRD torch patch); FBE files are unchanged from `daef8ef`,
+  `RUN_NUMBER`/`RUN_ATTEMPT` remain `16`/`1`,
   and the retained GitHub workflow uploads the `-next` artifact suffix.
 - Staging clone: `/opt/rmx3834/rmx3834-repo`, branch `orangefox`. Latest
   recorded CI build is run-14 at commit `db3f801` ("Run #14: align KeyMint
@@ -940,7 +945,7 @@ Known limits:
 
 GitLab CI usage/capacity: the automatic `validate` job is untagged (small free
 GitLab.com hosted runner) and runs unit tests, `py_compile`, `bash -n` and the
-142-check validator; `build-orangefox` is manual-only (`RUN_NUMBER=16`,
+144-check validator; `build-orangefox` is manual-only (`RUN_NUMBER=16`,
 `RUN_ATTEMPT=1`, artifacts 14 days) and tagged `saas-linux-xlarge-amd64`
 (GitLab.com hosted xlarge: 16 vCPU, 64 GB RAM, 200 GB storage). That tag
 requires GitLab Premium/Ultimate or a trial; on the free plan the build job
@@ -1020,8 +1025,9 @@ retrieval/keyblob upgrade/call to mount metadata-encrypted `/data`).
 - **Validator/CI/tests:** `ci/validate_static.py` requires the linker export,
   keymint/gatekeeper seclabel plus vendor-first setenv, both boot AIDL
   services disabled, audit section 15, and no sepolicy/libc++ replacement
-  (now 142 checks total including run-14, run-15, run-16, battery,
-  flashlight, fastboot UDC retry and theme patch wiring); `tests/test_validate_static.py` adds run-12, run-14, run-15,
+  (now 144 checks total including run-14, run-15, run-16, battery,
+  flashlight, fastboot health service, fastboot UDC retry and theme patch
+  wiring); `tests/test_validate_static.py` adds run-12, run-14, run-15,
   run-16 and flashlight-patch mutation fixtures; `ci/build_orangefox.sh`
   requires the run-12 overlay
   files/contract and records `run12_linkerconfig_env_selinux_boot_overlay` in
@@ -1142,8 +1148,8 @@ label was empty, so `/data` stayed unmounted); run-16 targets those failures.
   `check_run14_prop_override`, validating the exact
   `KEYMINT_PATCHLEVEL_OVERRIDES` mapping/values, merge use, `_merge_prop_data`
   signature, test coverage, audit section 17 terms, summary field names and
-  build script verification (now 142 checks total with
-  run-11/run-12/run-15/run-16/battery/flashlight/fastboot/theme).
+  build script verification (now 144 checks total with
+  run-11/run-12/run-15/run-16/battery/flashlight/fastboot health/fastboot/theme).
   `tests/test_validate_static.py` has run-14
   class/contract/mapping/audit/build-wiring mutation fixtures and the
   `RUN_NUMBER=16` check (rejecting 15; run-16 raised the default from 15).
@@ -1365,12 +1371,13 @@ recovery ADB: `"0x0012\n"` turns the torch on, `"0x0013\n"` turns it off, and
 - **Hardware status:** raw node protocol user-tested via recovery ADB; the
   integrated OrangeFox UI toggle on RMX3834 is **not yet hardware-tested**.
 
-## test/next-build integration: fastboot UDC retry helper and 720x1600 theme patch
+## test/next-build integration: fastboot health service, UDC retry helper and 720x1600 theme patch
 
 `test/next-build` is a local integration branch based on run-16 `daef8ef`
-(not pushed). It carries only the four non-FBE fixes: the fastboot configfs
-UDC bind retry helper, the 720x1600 `fox_12.1` theme patch, the battery legacy
-sysfs flag, and the raw SPRD torch patch. FBE files remain at their
+(not pushed). It carries only the five non-FBE fixes: the fastboot-only
+health@2.0 HAL start, the fastboot configfs UDC bind retry helper, the
+720x1600 `fox_12.1` theme patch, the battery legacy sysfs flag, and the raw
+SPRD torch patch. FBE files remain at their
 `daef8ef` state. `RUN_NUMBER` remains `16` and `RUN_ATTEMPT` remains `1`; the
 retained GitHub workflow uploads
 `OrangeFox-RMX3834-fox_12.1-run-${{ env.RUN_NUMBER }}-${{ env.RUN_ATTEMPT }}-next`.
@@ -1382,6 +1389,34 @@ failure, and log `GRAPHICS_DRM_PATCHED.txt`, `FOX_THEME_PATCHED.txt` and
 `torch_flashlight_patch`. The integration is statically validated and
 unit-tested only; it has not been built or tested on hardware.
 
+- **Fastboot health@2.0 HAL start (proven root cause of `ffs.ready=0`):**
+  live fastboot-only logs show fastbootd looping once per second in
+  libhidlbase `getRawServiceInternal` for
+  `android.hardware.health@2.0::IHealth/default` (217 retries). Disassembly
+  shows `FastbootDevice`'s constructor calls
+  `IHealth::getService("default", false)` before `ClientUsbTransport` opens
+  `/dev/usb-ffs/fastboot/ep0` and sets `sys.usb.ffs.ready=1`; generated
+  `IHealth::getService(name, false)` hardcodes `retry=true`, so it blocks
+  forever while the health HAL is absent. Recovery ships
+  `/system/bin/android.hardware.health@2.0-service` and needed
+  `/system/lib64` libs, but the platform `health-hal-2-0` rc is disabled and
+  never started, and hwservicemanager lazy `ctl.interface_start` fails
+  ("Could not find ..."). `sys.usb.ffs.ready` therefore stays 0, init's
+  configfs fastboot bind action (gated on `sys.usb.ffs.ready=1`) never runs,
+  UDC stays empty, and the existing UDC retry helper trigger also stays
+  unreachable until `sys.usb.ffs.ready=1`.
+  `recovery/root/init.recovery.usb.rc` now defines the disabled service
+  `rmx3834-health-hal-2-0` (`/system/bin/android.hardware.health@2.0-service`,
+  `user root`, `group root`, `capabilities WAKE_ALARM`, `file /dev/kmsg w`,
+  `seclabel u:r:recovery:s0`) and starts it only on
+  `on property:sys.usb.config=fastboot`. The unique name avoids colliding with
+  the platform `health-hal-2-0` definition; it is not started on boot, ADB or
+  sideload. `tests/test_fastboot_health_service.py` checks the service fields,
+  unique name, single fastboot-only trigger scope and absence of FBE
+  `install_keyring`; `ci/validate_static.py`
+  (`check_fastboot_health_service`) and
+  `ValidateStaticFastbootHealthServiceTests` enforce the contract.
+  **Hardware status: not hardware-tested; hardware confirmation is pending.**
 - **Fastboot UDC retry helper:** `recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh`
   (mode `0755`) retries only the configfs `/config/usb_gadget/g1/UDC` write
   for up to 50 attempts at 0.2 s (~10 s), reads `sys.usb.controller` at
@@ -1397,9 +1432,9 @@ unit-tested only; it has not been built or tested on hardware.
   the helper/rc contract; `ci/validate_static.py` (`check_fastboot_udc_retry`)
   and `ValidateStaticFastbootUdcRetryTests` enforce helper mode/markers/rc
   service/trigger/test coverage. **Hardware status: not hardware-tested.**
-  Existing fastboot-path logs report `sys.usb.ffs.ready=0` during fastboot;
-  because the trigger requires `sys.usb.ffs.ready=1`, the helper may not
-  start in that observed state.
+  The retry helper trigger requires `sys.usb.ffs.ready=1`, so it only becomes
+  reachable after the fastboot health HAL start lets fastbootd finish
+  transport setup and set `sys.usb.ffs.ready=1`.
 - **720x1600 theme patch:** `tools/patch_fox_theme.py` patches upstream
   `fox_12.1` `bootable/recovery` `vars.xml`, `settings.xml`,
   `customization.xml`, `install.xml`, `splash.xml` and `gui/pages.cpp`
@@ -1427,7 +1462,7 @@ unit-tested only; it has not been built or tested on hardware.
 
 - Static validator:
   `PYTHONDONTWRITEBYTECODE=1 python3 ci/validate_static.py`
-  **PASS: 142 passed, 0 failed, 1 expected warning** (absent optional
+  **PASS: 144 passed, 0 failed, 1 expected warning** (absent optional
   `issue_atomic/graphics_drm.cpp`), including the battery legacy
   sysfs/sc27xx-fgu guards, the run-11 VINTF,
   SELinux/init/restorecon, ueventd and DRM-guard checks, the run-12
@@ -1437,18 +1472,19 @@ unit-tested only; it has not been built or tested on hardware.
   run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards, the
   run-16 stock SPRD wrapper, exact rc, one-line hwservice label, audit
   section 19, build and CI wiring guards, the battery legacy sysfs/sc27xx-fgu
-  guards, and the flashlight patch tool/config/build/CI wiring guards, the
-  fastboot UDC retry helper/rc/test guards and the 720x1600 theme patch
-  tool/build/CI guards.
+  guards, the flashlight patch tool/config/build/CI wiring guards, the
+  fastboot health service/trigger/test guards, the fastboot UDC retry
+  helper/rc/test guards and the 720x1600 theme patch tool/build/CI guards.
 - Unit tests including the run-8 diagnostic verifier, graphics DRM patcher,
   flashlight patcher, 720x1600 theme patcher, fastboot helper and
   run-11/run-12/run-14/run-15/run-16/battery/flashlight/fastboot/theme
-  static-validator mutation checks: `tests/test_validate_static.py` **59
+  static-validator mutation checks: `tests/test_validate_static.py` **62
   tests OK**; `tests/test_patch_flashlight.py` **12 tests OK (1 skipped: g++
   stub unavailable)**; `tests/test_patch_fox_theme.py` **16 tests OK**;
   `tests/test_fastboot_bind_helper.py` **12 tests OK**;
+  `tests/test_fastboot_health_service.py` **4 tests OK**;
   `tests/test_ramdisk_tools.py` **27 tests OK (2 skipped)**. Full `discover`
-  reports **164 tests OK (24 skipped)** — the skips require the unavailable
+  reports **171 tests OK (24 skipped)** — the skips require the unavailable
   `lz4` or `g++` compiler. The
   `tests/test_verify_diag_image.py` synthetic stock fixture supplies synthetic
   stock `libc++.so`/`libbase.so` for run-15 prepare. The recorded run-7 local
@@ -1524,8 +1560,9 @@ unit-tested only; it has not been built or tested on hardware.
    confirm the battery legacy UI display and integrated torch toggle on
    hardware (the torch raw node protocol was user-tested via recovery ADB
    only), confirm the 720x1600 theme patch layout on hardware, and confirm
-   whether the fastboot UDC retry helper starts when fastboot-path logs show
-   `sys.usb.ffs.ready=0` (its trigger requires `sys.usb.ffs.ready=1`).
+   that `rmx3834-health-hal-2-0` starts in fastboot mode, registers
+   `IHealth/default`, lets fastbootd open ep0 and set `sys.usb.ffs.ready=1`,
+   and only then makes the fastboot UDC retry helper reachable.
 2. Follow-up LK/kernel framing audit is **complete** (evidence above): run-6's
    PLATFORM(4) + RECOVERY layout is not a boot blocker by itself. Do not revisit
    repack unless new evidence proves a blocker.

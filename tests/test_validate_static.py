@@ -2354,6 +2354,104 @@ class ValidateStaticFastbootUdcRetryTests(Run11ValidatorTestCase):
         self.assertMutationFails(cases, "")
 
 
+class ValidateStaticFastbootHealthServiceTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/init.recovery.usb.rc",
+        "tests/test_fastboot_health_service.py",
+    )
+    CHECK = "check_fastboot_health_service"
+
+    def test_fastboot_health_service_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_fastboot_health_service_rejects_rc_errors(self) -> None:
+        rc = "recovery/root/init.recovery.usb.rc"
+        service_header = (
+            "service rmx3834-health-hal-2-0 "
+            "/system/bin/android.hardware.health@2.0-service"
+        )
+        cases = (
+            (
+                "missing-rc",
+                lambda root: (root / rc).unlink(),
+                "fastboot health service rc missing: %s" % rc,
+            ),
+            (
+                "missing-service-header",
+                lambda root: replace_text(
+                    root / rc, service_header, "# service removed"
+                ),
+                "expected exactly one '%s'" % service_header,
+            ),
+            (
+                "missing-disabled-option",
+                lambda root: replace_text(
+                    root / rc,
+                    "    file /dev/kmsg w\n"
+                    "    seclabel u:r:recovery:s0\n"
+                    "    disabled\n",
+                    "    file /dev/kmsg w\n"
+                    "    seclabel u:r:recovery:s0\n",
+                ),
+                "missing/duplicate health service option 'disabled'",
+            ),
+            (
+                "duplicate-service-definition",
+                lambda root: append_text(
+                    root / rc,
+                    "\nservice health-hal-2-0 "
+                    "/system/bin/android.hardware.health@2.0-service\n"
+                    "    disabled\n",
+                ),
+                "expected exactly one unique health@2.0 service definition",
+            ),
+            (
+                "missing-trigger",
+                lambda root: remove_lines(
+                    root / rc, "on property:sys.usb.config=fastboot"
+                ),
+                "expected exactly one 'on property:sys.usb.config=fastboot'",
+            ),
+            (
+                "missing-start",
+                lambda root: remove_lines(
+                    root / rc, "    start rmx3834-health-hal-2-0"
+                ),
+                "block to contain only 'start rmx3834-health-hal-2-0'",
+            ),
+            (
+                "extra-boot-start",
+                lambda root: append_text(
+                    root / rc,
+                    "\non boot\n    start rmx3834-health-hal-2-0\n",
+                ),
+                "expected exactly one 'start rmx3834-health-hal-2-0'",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_fastboot_health_service_rejects_test_coverage_errors(self) -> None:
+        tests = "tests/test_fastboot_health_service.py"
+        cases = (
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "fastboot health service tests missing: %s" % tests,
+            ),
+            (
+                "missing-coverage-marker",
+                lambda root: replace_text(
+                    root / tests,
+                    "test_fbe_install_keyring_absent",
+                    "test_fbe_other",
+                ),
+                "lacks fastboot health service coverage marker(s): "
+                "test_fbe_install_keyring_absent",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
 class ValidateStaticFoxThemePatchTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (
         "tools/patch_fox_theme.py",

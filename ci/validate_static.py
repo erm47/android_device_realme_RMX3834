@@ -5123,6 +5123,154 @@ def check_fastboot_udc_retry(root: Path, report: Report) -> None:
                 )
 
 
+def check_fastboot_health_service(root: Path, report: Report) -> None:
+    """Validate the run-17 fastboot-only health@2.0 HAL start service/trigger."""
+    rc_rel = "recovery/root/init.recovery.usb.rc"
+    rc_path = root / rc_rel
+    if not rc_path.is_file():
+        report.fail("fastboot health service rc missing: %s" % rc_rel)
+    else:
+        rc_text = read_text_safe(rc_path)
+        if rc_text is None:
+            report.fail("%s is unreadable or binary" % rc_rel)
+        else:
+            clean_lines = [
+                strip_line_comment(raw, False) for raw in rc_text.splitlines()
+            ]
+            active_lines = [line.strip() for line in clean_lines if line.strip()]
+            service_header = (
+                "service rmx3834-health-hal-2-0 "
+                "/system/bin/android.hardware.health@2.0-service"
+            )
+            trigger = "on property:sys.usb.config=fastboot"
+            start_line = "start rmx3834-health-hal-2-0"
+            expected_options = (
+                "user root",
+                "group root",
+                "capabilities WAKE_ALARM",
+                "file /dev/kmsg w",
+                "seclabel u:r:recovery:s0",
+                "disabled",
+            )
+
+            def collect_block(header: str) -> List[List[str]]:
+                blocks: List[List[str]] = []
+                index = 0
+                while index < len(clean_lines):
+                    if clean_lines[index].strip() != header:
+                        index += 1
+                        continue
+                    options: List[str] = []
+                    cursor = index + 1
+                    while cursor < len(clean_lines):
+                        raw_line = clean_lines[cursor]
+                        if not raw_line.strip():
+                            cursor += 1
+                            continue
+                        if raw_line[:1] in (" ", "\t"):
+                            options.append(raw_line.strip())
+                            cursor += 1
+                            continue
+                        break
+                    blocks.append(options)
+                    index = cursor if cursor > index else index + 1
+                return blocks
+
+            rc_problems: List[str] = []
+            if active_lines.count(service_header) != 1:
+                rc_problems.append("expected exactly one '%s'" % service_header)
+            service_blocks = collect_block(service_header)
+            if len(service_blocks) != 1:
+                rc_problems.append(
+                    "expected exactly one service block for "
+                    "rmx3834-health-hal-2-0"
+                )
+            else:
+                options = service_blocks[0]
+                for option in expected_options:
+                    if options.count(option) != 1:
+                        rc_problems.append(
+                            "missing/duplicate health service option '%s'" % option
+                        )
+                for option in options:
+                    if option not in expected_options:
+                        rc_problems.append(
+                            "unexpected health service option '%s'" % option
+                        )
+            service_defs = [
+                line for line in active_lines if line.startswith("service ")
+            ]
+            health_defs = [
+                line
+                for line in service_defs
+                if line.split()[1:2] == ["rmx3834-health-hal-2-0"]
+                or line.split()[2:3]
+                == ["/system/bin/android.hardware.health@2.0-service"]
+            ]
+            if len(health_defs) != 1:
+                rc_problems.append(
+                    "expected exactly one unique health@2.0 service definition, "
+                    "found %d" % len(health_defs)
+                )
+            if active_lines.count(trigger) != 1:
+                rc_problems.append("expected exactly one '%s'" % trigger)
+            trigger_blocks = collect_block(trigger)
+            if len(trigger_blocks) != 1 or trigger_blocks[0] != [start_line]:
+                rc_problems.append(
+                    "expected '%s' block to contain only '%s'"
+                    % (trigger, start_line)
+                )
+            if active_lines.count(start_line) != 1:
+                rc_problems.append("expected exactly one '%s'" % start_line)
+            if rc_problems:
+                report.fail(
+                    "%s fastboot health service/trigger invalid: %s"
+                    % (rc_rel, "; ".join(rc_problems))
+                )
+            else:
+                report.ok(
+                    "%s defines the unique disabled rmx3834-health-hal-2-0 "
+                    "service and fastboot-only sys.usb.config=fastboot start "
+                    "trigger" % rc_rel
+                )
+
+    test_rel = "tests/test_fastboot_health_service.py"
+    test_path = root / test_rel
+    if not test_path.is_file():
+        report.fail("fastboot health service tests missing: %s" % test_rel)
+    else:
+        test_text = read_text_safe(test_path)
+        if test_text is None:
+            report.fail("%s is unreadable or binary" % test_rel)
+        else:
+            missing_test = [
+                marker
+                for marker in (
+                    "rmx3834-health-hal-2-0",
+                    "android.hardware.health@2.0-service",
+                    "capabilities WAKE_ALARM",
+                    "file /dev/kmsg w",
+                    "on property:sys.usb.config=fastboot",
+                    "install_keyring",
+                    "test_health_service_definition_fields_and_unique_name",
+                    "test_health_service_fastboot_only_trigger_scoping",
+                    "test_fbe_install_keyring_absent",
+                )
+                if marker not in test_text
+            ]
+            if missing_test:
+                report.fail(
+                    "%s lacks fastboot health service coverage marker(s): %s"
+                    % (test_rel, ", ".join(missing_test))
+                )
+            else:
+                report.ok(
+                    "%s covers the fastboot health service fields, unique "
+                    "name, fastboot-only trigger scoping and FBE keyring "
+                    "absence" % test_rel
+                )
+
+
 def check_fox_theme_patch(root: Path, report: Report) -> None:
     """Validate the run-17 720x1600 theme patch tool and CI workflow wiring."""
     patch_tool = root / "tools" / "patch_fox_theme.py"
@@ -5386,6 +5534,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run16_boot_hal_provider(root, report)
     check_torch_flashlight_patch(root, report)
     check_fastboot_udc_retry(root, report)
+    check_fastboot_health_service(root, report)
     check_fox_theme_patch(root, report)
 
     print(
