@@ -8,9 +8,11 @@ wiring, run-12 linker config/service env/SELinux/boot AIDL/audit/replacement
 guards, run-14 KEYMINT_PATCHLEVEL_OVERRIDES contract/test/audit/build
 guards, run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards,
 run-16 stock SPRD wrapper/rc/hwservice label/audit/build/CI guards, the
-battery legacy sysfs/sc27xx-fgu guards, and the CLI root error path.  Every
-test copies the relevant repository files into a temporary fixture and mutates
-only that copy.
+battery legacy sysfs/sc27xx-fgu guards, the raw SPRD flashlight patch
+tool/makefile/build/CI guards, the fastboot configfs UDC retry helper/rc/test
+guards, the 720x1600 fox_12.1 theme patch tool/build/CI guards, and the CLI
+root error path.  Every test copies the relevant repository files into a
+temporary fixture and mutates only that copy.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
 import shutil
 import sys
 import tempfile
@@ -2063,6 +2066,460 @@ class ValidateStaticBatteryConfigTests(Run11ValidatorTestCase):
                     '"/sys/class/power_supply/sc27xx-fgu"\n',
                 ),
                 "must not point at sc27xx-fgu",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticTorchFlashlightTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "tools/patch_flashlight.py",
+        "tests/test_patch_flashlight.py",
+        "fox_RMX3834.mk",
+        "ci/build_orangefox.sh",
+        ".github/workflows/build-orangefox.yml",
+    )
+    CHECK = "check_torch_flashlight_patch"
+
+    def test_torch_flashlight_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_torch_flashlight_rejects_tool_and_test_errors(self) -> None:
+        tool = "tools/patch_flashlight.py"
+        tests = "tests/test_patch_flashlight.py"
+        cases = (
+            (
+                "missing-tool",
+                lambda root: (root / tool).unlink(),
+                "torch patch tool missing: tools/patch_flashlight.py",
+            ),
+            (
+                "missing-tool-marker",
+                lambda root: replace_text(
+                    root / tool,
+                    "0x0012",
+                    "0x0099",
+                ),
+                "missing torch protocol marker(s)",
+            ),
+            (
+                "syntax-error-tool",
+                lambda root: append_text(root / tool, "\nif True print('x')\n"),
+                "has a Python syntax error",
+            ),
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "torch patch tests missing: tests/test_patch_flashlight.py",
+            ),
+            (
+                "missing-test-coverage",
+                lambda root: replace_text(
+                    root / tests,
+                    "origin/fox_12.1:gui/action.cpp",
+                    "upstream action.cpp",
+                ),
+                "lacks coverage marker(s): origin/fox_12.1:gui/action.cpp",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_torch_flashlight_rejects_makefile_config_errors(self) -> None:
+        fox = "fox_RMX3834.mk"
+        cases = (
+            (
+                "flashlight-disabled",
+                lambda root: replace_text(
+                    root / fox,
+                    "OF_FLASHLIGHT_ENABLE := 1",
+                    "OF_FLASHLIGHT_ENABLE := 0",
+                ),
+                "must configure OF_FLASHLIGHT_ENABLE := 1",
+            ),
+            (
+                "wrong-marker-path",
+                lambda root: replace_text(
+                    root / fox,
+                    "OF_FL_PATH1 := /sys/devices/virtual/misc/sprd_flash/test",
+                    "OF_FL_PATH1 := /sys/class/leds/flashlight",
+                ),
+                "must set OF_FL_PATH1 := "
+                "/sys/devices/virtual/misc/sprd_flash/test",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_torch_flashlight_rejects_build_wiring_errors(self) -> None:
+        build = "ci/build_orangefox.sh"
+        cases = (
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "torch patch build wiring missing: ci/build_orangefox.sh",
+            ),
+            (
+                "missing-patch-call-order",
+                lambda root: replace_text(
+                    root / build,
+                    "  patch_graphics_drm\n"
+                    "  patch_fox_theme\n"
+                    "  patch_flashlight\n"
+                    "  prepare_workspace_stubs",
+                    "  patch_graphics_drm\n"
+                    "  patch_fox_theme\n"
+                    "  prepare_workspace_stubs",
+                ),
+                "patch_flashlight called after sync and before build",
+            ),
+            (
+                "missing-marker-check",
+                lambda root: replace_text(
+                    root / build,
+                    "static int sprd_flashlight_write(",
+                    "static int sprd_flashlight_missing(",
+                ),
+                "static int sprd_flashlight_write(",
+            ),
+            (
+                "missing-artifact",
+                lambda root: replace_text(
+                    root / build,
+                    "FLASHLIGHT_PATCHED.txt",
+                    "FLASHLIGHT_OTHER.txt",
+                ),
+                "FLASHLIGHT_PATCHED.txt",
+            ),
+            (
+                "missing-summary",
+                lambda root: replace_text(
+                    root / build,
+                    "torch_flashlight_patch:",
+                    "torch_other:",
+                ),
+                "torch_flashlight_patch",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_torch_flashlight_rejects_github_workflow_errors(self) -> None:
+        workflow = ".github/workflows/build-orangefox.yml"
+        cases = (
+            (
+                "missing-workflow",
+                lambda root: (root / workflow).unlink(),
+                "torch patch GitHub workflow missing: "
+                ".github/workflows/build-orangefox.yml",
+            ),
+            (
+                "missing-apply-step",
+                lambda root: replace_text(
+                    root / workflow,
+                    "Apply audited RMX3834 flashlight gui/action.cpp patch",
+                    "Apply other patch",
+                ),
+                "Apply audited RMX3834 flashlight gui/action.cpp patch",
+            ),
+            (
+                "missing-workflow-artifact",
+                lambda root: replace_text(
+                    root / workflow,
+                    "FLASHLIGHT_PATCHED.txt",
+                    "FLASHLIGHT_OTHER.txt",
+                ),
+                "FLASHLIGHT_PATCHED.txt",
+            ),
+            (
+                "missing-workflow-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    'value = "0x0012\\n"',
+                    'value = "0x0012"',
+                ),
+                "0x0012",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticFastbootUdcRetryTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh",
+        "recovery/root/init.recovery.usb.rc",
+        "tests/test_fastboot_bind_helper.py",
+    )
+    CHECK = "check_fastboot_udc_retry"
+
+    def test_fastboot_udc_retry_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_fastboot_udc_retry_rejects_helper_errors(self) -> None:
+        helper = "recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh"
+        cases = (
+            (
+                "missing-helper",
+                lambda root: (root / helper).unlink(),
+                "fastboot UDC retry helper missing: %s" % helper,
+            ),
+            (
+                "non-executable-helper",
+                lambda root: os.chmod(root / helper, 0o644),
+                "%s is not executable" % helper,
+            ),
+            (
+                "missing-bounded-retry-marker",
+                lambda root: replace_text(
+                    root / helper,
+                    "MAX_ATTEMPTS=50",
+                    "MAX_ATTEMPTS=99",
+                ),
+                "missing/forbidden marker(s): MAX_ATTEMPTS=50",
+            ),
+            (
+                "hardcoded-controller",
+                lambda root: append_text(
+                    root / helper, "\n# musb-hdrc.1.auto\n"
+                ),
+                "hardcoded musb-hdrc controller",
+            ),
+            (
+                "legacy-android-usb",
+                lambda root: append_text(
+                    root / helper, "\n# /sys/class/android_usb/android0\n"
+                ),
+                "legacy android_usb path",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_fastboot_udc_retry_rejects_rc_trigger_errors(self) -> None:
+        rc = "recovery/root/init.recovery.usb.rc"
+        cases = (
+            (
+                "missing-rc",
+                lambda root: (root / rc).unlink(),
+                "fastboot UDC retry trigger rc missing: %s" % rc,
+            ),
+            (
+                "missing-ffs-ready-trigger",
+                lambda root: replace_text(
+                    root / rc,
+                    "property:sys.usb.state=fastboot && "
+                    "property:sys.usb.config=fastboot && "
+                    "property:sys.usb.ffs.ready=1 && "
+                    "property:sys.usb.configfs=1",
+                    "property:sys.usb.state=fastboot && "
+                    "property:sys.usb.config=fastboot && "
+                    "property:sys.usb.configfs=1",
+                ),
+                "service/trigger invalid",
+            ),
+            (
+                "missing-disabled-option",
+                lambda root: replace_text(
+                    root / rc, "\n    disabled\n", "\n"
+                ),
+                "missing service option 'disabled'",
+            ),
+            (
+                "missing-start",
+                lambda root: replace_text(
+                    root / rc,
+                    "    start rmx3834-usb-fastboot-bind",
+                    "    # start removed",
+                ),
+                "expected exactly one 'start rmx3834-usb-fastboot-bind'",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_fastboot_udc_retry_rejects_test_coverage_errors(self) -> None:
+        tests = "tests/test_fastboot_bind_helper.py"
+        cases = (
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "fastboot helper tests missing: %s" % tests,
+            ),
+            (
+                "missing-coverage-marker",
+                lambda root: replace_text(
+                    root / tests,
+                    "test_helper_script_contract",
+                    "test_helper_other",
+                ),
+                "lacks fastboot helper coverage marker(s): "
+                "test_helper_script_contract",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticFoxThemePatchTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "tools/patch_fox_theme.py",
+        "tests/test_patch_fox_theme.py",
+        "ci/build_orangefox.sh",
+        ".github/workflows/build-orangefox.yml",
+    )
+    CHECK = "check_fox_theme_patch"
+
+    def test_fox_theme_patch_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_fox_theme_patch_rejects_tool_and_test_errors(self) -> None:
+        tool = "tools/patch_fox_theme.py"
+        tests = "tests/test_patch_fox_theme.py"
+        cases = (
+            (
+                "missing-tool",
+                lambda root: (root / tool).unlink(),
+                "theme patch tool missing: tools/patch_fox_theme.py",
+            ),
+            (
+                "syntax-error-tool",
+                lambda root: append_text(
+                    root / tool, "\nif True print('x')\n"
+                ),
+                "has a Python syntax error",
+            ),
+            (
+                "missing-tool-marker",
+                lambda root: replace_text(
+                    root / tool, "ws_cards_y5", "ws_cards_other"
+                ),
+                "tools/patch_fox_theme.py missing theme patch marker(s): "
+                "ws_cards_y5",
+            ),
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "theme patch tests missing: tests/test_patch_fox_theme.py",
+            ),
+            (
+                "missing-test-coverage",
+                lambda root: replace_text(
+                    root / tests,
+                    "origin/fox_12.1",
+                    "upstream-only",
+                ),
+                "lacks coverage marker(s): origin/fox_12.1",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_fox_theme_patch_rejects_build_wiring_errors(self) -> None:
+        build = "ci/build_orangefox.sh"
+        cases = (
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "theme patch build wiring missing: ci/build_orangefox.sh",
+            ),
+            (
+                "missing-patch-call-order",
+                lambda root: replace_text(
+                    root / build,
+                    "  patch_graphics_drm\n"
+                    "  patch_fox_theme\n"
+                    "  patch_flashlight\n"
+                    "  prepare_workspace_stubs",
+                    "  patch_graphics_drm\n"
+                    "  patch_flashlight\n"
+                    "  prepare_workspace_stubs",
+                ),
+                "patch_fox_theme called after graphics patch",
+            ),
+            (
+                "missing-marker-check",
+                lambda root: replace_text(
+                    root / build,
+                    '<variable name="card4_btn_y" value="1432+%cutout_w%"/>',
+                    '<variable name="card4_btn_y" value="9999"/>',
+                ),
+                "card4_btn_y",
+            ),
+            (
+                "missing-pages-cpp-guard-check",
+                lambda root: replace_text(
+                    root / build,
+                    "if (height_res_attr) {",
+                    "if (missing_height_attr) {",
+                ),
+                "if (height_res_attr) {",
+            ),
+            (
+                "missing-artifact",
+                lambda root: replace_text(
+                    root / build,
+                    "FOX_THEME_PATCHED.txt",
+                    "FOX_THEME_OTHER.txt",
+                ),
+                "FOX_THEME_PATCHED.txt",
+            ),
+            (
+                "missing-summary",
+                lambda root: replace_text(
+                    root / build, "fox_theme_patch", "fox_other_field"
+                ),
+                "fox_theme_patch",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_fox_theme_patch_rejects_github_workflow_errors(self) -> None:
+        workflow = ".github/workflows/build-orangefox.yml"
+        cases = (
+            (
+                "missing-workflow",
+                lambda root: (root / workflow).unlink(),
+                "theme patch GitHub workflow missing: "
+                ".github/workflows/build-orangefox.yml",
+            ),
+            (
+                "wrong-patch-order",
+                lambda root: replace_text(
+                    root / workflow,
+                    "Apply RMX3834 run-17 fox_12.1 720x1600 theme patch",
+                    "Apply RMX3834 run-17 theme patch",
+                ),
+                "patch order graphics_drm -> fox_theme -> flashlight -> "
+                "prepare stubs",
+            ),
+            (
+                "missing-workflow-artifact",
+                lambda root: replace_text(
+                    root / workflow,
+                    "FOX_THEME_PATCHED.txt",
+                    "FOX_THEME_OTHER.txt",
+                ),
+                "FOX_THEME_PATCHED.txt",
+            ),
+            (
+                "missing-action-stub-check",
+                lambda root: replace_text(
+                    root / workflow,
+                    "test -s bootable/recovery/gui/action.cpp",
+                    "test -s bootable/recovery/gui/action_other.cpp",
+                ),
+                "test -s bootable/recovery/gui/action.cpp",
+            ),
+            (
+                "missing-theme-stub-check",
+                lambda root: replace_text(
+                    root / workflow,
+                    "test -s bootable/recovery/gui/pages.cpp",
+                    "test -s bootable/recovery/gui/pages_other.cpp",
+                ),
+                "test -s bootable/recovery/gui/pages.cpp",
+            ),
+            (
+                "wrong-artifact-suffix",
+                lambda root: replace_text(
+                    root / workflow,
+                    "${{ env.RUN_ATTEMPT }}-next",
+                    "${{ env.RUN_ATTEMPT }}-other",
+                ),
+                "upload-artifact -next suffix",
             ),
         )
         self.assertMutationFails(cases, "")

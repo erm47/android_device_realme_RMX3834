@@ -4765,6 +4765,579 @@ def check_run16_boot_hal_provider(root: Path, report: Report) -> None:
         )
 
 
+def check_torch_flashlight_patch(root: Path, report: Report) -> None:
+    """Validate the RMX3834 SPRD raw torch patch tool, config and CI wiring."""
+    patch_tool = root / "tools" / "patch_flashlight.py"
+    if not patch_tool.is_file():
+        report.fail("torch patch tool missing: tools/patch_flashlight.py")
+    else:
+        patch_text = read_text_safe(patch_tool)
+        if patch_text is None:
+            report.fail("tools/patch_flashlight.py is unreadable or binary")
+        else:
+            try:
+                compile(patch_text, str(patch_tool), "exec")
+            except SyntaxError as exc:
+                report.fail(
+                    "tools/patch_flashlight.py has a Python syntax error: %s"
+                    % exc
+                )
+            else:
+                required_tool_markers = (
+                    "/sys/devices/virtual/misc/sprd_flash/test",
+                    "sprd_flashlight_write",
+                    r"0x0012\\n",
+                    r"0x0013\\n",
+                    "of_flash_on",
+                    "TWFunc::Path_Exists",
+                    "TWFunc::write_to_file",
+                )
+                missing_tool = [
+                    marker
+                    for marker in required_tool_markers
+                    if marker not in patch_text
+                ]
+                if missing_tool:
+                    report.fail(
+                        "tools/patch_flashlight.py missing torch protocol "
+                        "marker(s): %s" % ", ".join(missing_tool)
+                    )
+                else:
+                    report.ok(
+                        "tools/patch_flashlight.py is present, parses as "
+                        "Python and carries the SPRD raw torch protocol"
+                    )
+
+    test_file = root / "tests" / "test_patch_flashlight.py"
+    if not test_file.is_file():
+        report.fail(
+            "torch patch tests missing: tests/test_patch_flashlight.py"
+        )
+    else:
+        test_text = read_text_safe(test_file)
+        if test_text is None:
+            report.fail("tests/test_patch_flashlight.py is unreadable or binary")
+        else:
+            missing_coverage: List[str] = []
+            for marker in (
+                "0x0012",
+                "0x0013",
+                "sprd_flashlight_write",
+                "of_flash_on",
+                "path_two",
+                "--check",
+                "--dry-run",
+                "atomic",
+                "origin/fox_12.1:gui/action.cpp",
+            ):
+                if marker not in test_text:
+                    missing_coverage.append(marker)
+            if missing_coverage:
+                report.fail(
+                    "tests/test_patch_flashlight.py lacks coverage marker(s): "
+                    "%s" % ", ".join(missing_coverage)
+                )
+            else:
+                report.ok(
+                    "tests/test_patch_flashlight.py covers apply/idempotent/"
+                    "--check/--dry-run/atomic/upstream anchors and on/off/"
+                    "node-missing/generic-LED behavior"
+                )
+
+    assignments, _make_files = parse_make_files(root)
+    fox_entries = [
+        entry
+        for entry in values_of(assignments, "OF_FLASHLIGHT_ENABLE")
+        if entry.rel == "fox_RMX3834.mk"
+    ]
+    if [e.clean_value() for e in fox_entries] == ["1"]:
+        report.ok(
+            "fox_RMX3834.mk configures OF_FLASHLIGHT_ENABLE := 1"
+        )
+    else:
+        report.fail(
+            "fox_RMX3834.mk must configure OF_FLASHLIGHT_ENABLE := 1 "
+            "(found %s)" % describe_values(values_of(assignments, "OF_FLASHLIGHT_ENABLE"))
+        )
+    path_entries = [
+        entry
+        for entry in values_of(assignments, "OF_FL_PATH1")
+        if entry.rel == "fox_RMX3834.mk"
+    ]
+    expected_node = "/sys/devices/virtual/misc/sprd_flash/test"
+    if [e.clean_value() for e in path_entries] == [expected_node]:
+        report.ok(
+            "fox_RMX3834.mk sets OF_FL_PATH1 := %s" % expected_node
+        )
+    else:
+        report.fail(
+            "fox_RMX3834.mk must set OF_FL_PATH1 := %s (found %s)"
+            % (expected_node, describe_values(values_of(assignments, "OF_FL_PATH1")))
+        )
+
+    build_script = root / "ci" / "build_orangefox.sh"
+    if not build_script.is_file():
+        report.fail(
+            "torch patch build wiring missing: ci/build_orangefox.sh"
+        )
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            report.fail("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            missing_wiring: List[str] = []
+            for marker in (
+                "tools/patch_flashlight.py",
+                'python3 "$patch_tool" "$upstream"',
+                'python3 "$patch_tool" --check "$upstream"',
+                "FLASHLIGHT_PATCHED.txt",
+                "static int sprd_flashlight_write(",
+                'path_one == "%s"' % expected_node,
+                r'value = "0x0012\n"',
+                r'value = "0x0013\n"',
+                'fl_used == "0" ? "1" : "0"',
+                "of_flash_on",
+                "torch_flashlight_patch",
+            ):
+                if marker not in build_active:
+                    missing_wiring.append(marker)
+            if build_active.count("patch_flashlight") < 2:
+                missing_wiring.append("patch_flashlight definition and call")
+            if (
+                "patch_graphics_drm\n  patch_fox_theme\n"
+                "  patch_flashlight\n  prepare_workspace_stubs"
+                not in build_active
+            ):
+                missing_wiring.append(
+                    "patch_flashlight called after sync and before build "
+                    "(after patch_graphics_drm/patch_fox_theme)"
+                )
+            if missing_wiring:
+                report.fail(
+                    "ci/build_orangefox.sh lacks torch flashlight wiring: %s"
+                    % ", ".join(missing_wiring)
+                )
+            else:
+                report.ok(
+                    "ci/build_orangefox.sh applies and --check verifies "
+                    "tools/patch_flashlight.py after sync before build, "
+                    "verifies markers and records FLASHLIGHT_PATCHED.txt/"
+                    "torch_flashlight_patch"
+                )
+
+    github_ci = root / ".github" / "workflows" / "build-orangefox.yml"
+    if not github_ci.is_file():
+        report.fail(
+            "torch patch GitHub workflow missing: "
+            ".github/workflows/build-orangefox.yml"
+        )
+    else:
+        github_text = read_text_safe(github_ci)
+        if github_text is None:
+            report.fail(
+                ".github/workflows/build-orangefox.yml is unreadable or binary"
+            )
+        else:
+            github_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in github_text.splitlines()
+            )
+            missing_github: List[str] = []
+            for marker in (
+                "Apply audited RMX3834 flashlight gui/action.cpp patch",
+                "tools/patch_flashlight.py",
+                'python3 "$patch_tool" "$upstream"',
+                'python3 "$patch_tool" --check "$upstream"',
+                "FLASHLIGHT_PATCHED.txt",
+                "static int sprd_flashlight_write(",
+                'path_one == "%s"' % expected_node,
+                r'value = "0x0012\n"',
+                r'value = "0x0013\n"',
+                'fl_used == "0" ? "1" : "0"',
+                "of_flash_on",
+                "workspace/bootable/recovery/gui/action.cpp",
+            ):
+                if marker not in github_active:
+                    missing_github.append(marker)
+            if missing_github:
+                report.fail(
+                    ".github/workflows/build-orangefox.yml lacks torch "
+                    "flashlight patch wiring: %s" % ", ".join(missing_github)
+                )
+            else:
+                report.ok(
+                    ".github/workflows/build-orangefox.yml applies and "
+                    "--check verifies the flashlight patch before the build, "
+                    "verifies markers and writes FLASHLIGHT_PATCHED.txt"
+                )
+
+
+
+
+def check_fastboot_udc_retry(root: Path, report: Report) -> None:
+    """Validate the run-17 fastboot configfs UDC bind retry helper and trigger."""
+    helper_rel = "recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh"
+    helper = root / helper_rel
+    if not helper.is_file():
+        report.fail("fastboot UDC retry helper missing: %s" % helper_rel)
+    else:
+        try:
+            st = helper.lstat()
+        except OSError as exc:
+            report.fail("cannot stat %s: %s" % (helper_rel, exc))
+        else:
+            if helper.is_symlink() or not stat.S_ISREG(st.st_mode):
+                report.fail("%s must be a regular non-symlink file" % helper_rel)
+            elif not (st.st_mode & 0o111):
+                report.fail(
+                    "%s is not executable (mode %04o)"
+                    % (helper_rel, st.st_mode & 0o777)
+                )
+            else:
+                helper_text = read_text_safe(helper)
+                if helper_text is None:
+                    report.fail("%s is unreadable or binary" % helper_rel)
+                else:
+                    missing_helper: List[str] = []
+                    for marker in (
+                        "MAX_ATTEMPTS=50",
+                        "INTERVAL=0.2",
+                        "sys.usb.controller",
+                        "sys.usb.state",
+                        "sys.usb.config",
+                        "sys.usb.configfs",
+                        "sys.usb.ffs.ready",
+                        'log -t "$TAG"',
+                        'while [ "$attempt" -le "$MAX_ATTEMPTS" ]',
+                        "RMX3834_USB_UDC_PATH",
+                    ):
+                        if marker not in helper_text:
+                            missing_helper.append(marker)
+                    if "musb-hdrc" in helper_text.lower():
+                        missing_helper.append("hardcoded musb-hdrc controller")
+                    if "android_usb" in helper_text:
+                        missing_helper.append("legacy android_usb path")
+                    if missing_helper:
+                        report.fail(
+                            "%s missing/forbidden marker(s): %s"
+                            % (helper_rel, ", ".join(missing_helper))
+                        )
+                    else:
+                        report.ok(
+                            "fastboot UDC retry helper %s is a regular "
+                            "executable carrying the bounded UDC retry contract"
+                            % helper_rel
+                        )
+
+    rc_rel = "recovery/root/init.recovery.usb.rc"
+    rc_path = root / rc_rel
+    if not rc_path.is_file():
+        report.fail("fastboot UDC retry trigger rc missing: %s" % rc_rel)
+    else:
+        rc_text = read_text_safe(rc_path)
+        if rc_text is None:
+            report.fail("%s is unreadable or binary" % rc_rel)
+        else:
+            active_lines = [
+                strip_line_comment(raw, False).strip()
+                for raw in rc_text.splitlines()
+            ]
+            active_lines = [line for line in active_lines if line]
+            service_header = (
+                "service rmx3834-usb-fastboot-bind /system/bin/sh "
+                "/system/bin/rmx3834-usb-fastboot-bind.sh"
+            )
+            trigger = (
+                "on property:sys.usb.state=fastboot && "
+                "property:sys.usb.config=fastboot && "
+                "property:sys.usb.ffs.ready=1 && "
+                "property:sys.usb.configfs=1"
+            )
+            rc_problems: List[str] = []
+            if active_lines.count(service_header) != 1:
+                rc_problems.append(
+                    "expected exactly one '%s'" % service_header
+                )
+            if active_lines.count(trigger) != 1:
+                rc_problems.append("expected exactly one '%s'" % trigger)
+            for option in (
+                "user root",
+                "group root system",
+                "disabled",
+                "oneshot",
+                "seclabel u:r:recovery:s0",
+            ):
+                if active_lines.count(option) < 1:
+                    rc_problems.append("missing service option '%s'" % option)
+            if active_lines.count("start rmx3834-usb-fastboot-bind") != 1:
+                rc_problems.append(
+                    "expected exactly one 'start rmx3834-usb-fastboot-bind'"
+                )
+            if rc_problems:
+                report.fail(
+                    "%s fastboot helper service/trigger invalid: %s"
+                    % (rc_rel, "; ".join(rc_problems))
+                )
+            else:
+                report.ok(
+                    "%s defines the disabled oneshot "
+                    "rmx3834-usb-fastboot-bind service and its fastboot "
+                    "sys.usb.state/config/ffs.ready/configfs trigger"
+                    % rc_rel
+                )
+
+    test_rel = "tests/test_fastboot_bind_helper.py"
+    test_path = root / test_rel
+    if not test_path.is_file():
+        report.fail("fastboot helper tests missing: %s" % test_rel)
+    else:
+        test_text = read_text_safe(test_path)
+        if test_text is None:
+            report.fail("%s is unreadable or binary" % test_rel)
+        else:
+            missing_test = [
+                marker
+                for marker in (
+                    "rmx3834-usb-fastboot-bind.sh",
+                    "init.recovery.usb.rc",
+                    "sys.usb.ffs.ready",
+                    "test_helper_script_contract",
+                    "test_usb_rc_service_trigger_and_no_duplicate_bind",
+                    "MAX_ATTEMPTS",
+                )
+                if marker not in test_text
+            ]
+            if missing_test:
+                report.fail(
+                    "%s lacks fastboot helper coverage marker(s): %s"
+                    % (test_rel, ", ".join(missing_test))
+                )
+            else:
+                report.ok(
+                    "%s covers the fastboot helper contract and init usb rc "
+                    "service/trigger" % test_rel
+                )
+
+
+def check_fox_theme_patch(root: Path, report: Report) -> None:
+    """Validate the run-17 720x1600 theme patch tool and CI workflow wiring."""
+    patch_tool = root / "tools" / "patch_fox_theme.py"
+    if not patch_tool.is_file():
+        report.fail("theme patch tool missing: tools/patch_fox_theme.py")
+    else:
+        patch_text = read_text_safe(patch_tool)
+        if patch_text is None:
+            report.fail("tools/patch_fox_theme.py is unreadable or binary")
+        else:
+            try:
+                compile(patch_text, str(patch_tool), "exec")
+            except SyntaxError as exc:
+                report.fail(
+                    "tools/patch_fox_theme.py has a Python syntax error: %s"
+                    % exc
+                )
+            else:
+                required_tool_markers = (
+                    "gui/theme/portrait_hdpi/resources/vars.xml",
+                    "gui/theme/portrait_hdpi/pages/settings.xml",
+                    "gui/theme/portrait_hdpi/pages/customization.xml",
+                    "gui/theme/portrait_hdpi/pages/install.xml",
+                    "gui/theme/portrait_hdpi/splash.xml",
+                    "gui/pages.cpp",
+                    "ws_cards_y5",
+                    "card4_btn_y",
+                    "height_res_attr",
+                    "--check",
+                    "--dry-run",
+                    "os.replace",
+                    "check_file_invariants",
+                )
+                missing_tool = [
+                    marker
+                    for marker in required_tool_markers
+                    if marker not in patch_text
+                ]
+                if missing_tool:
+                    report.fail(
+                        "tools/patch_fox_theme.py missing theme patch "
+                        "marker(s): %s" % ", ".join(missing_tool)
+                    )
+                else:
+                    report.ok(
+                        "tools/patch_fox_theme.py is present, parses as "
+                        "Python and carries the 720x1600 theme patch contract"
+                    )
+
+    test_file = root / "tests" / "test_patch_fox_theme.py"
+    if not test_file.is_file():
+        report.fail(
+            "theme patch tests missing: tests/test_patch_fox_theme.py"
+        )
+    else:
+        test_text = read_text_safe(test_file)
+        if test_text is None:
+            report.fail(
+                "tests/test_patch_fox_theme.py is unreadable or binary"
+            )
+        else:
+            missing_coverage = [
+                marker
+                for marker in (
+                    "origin/fox_12.1",
+                    "--check",
+                    "--dry-run",
+                    "test_successful_patch_atomic_report_and_xml",
+                    "height_res_attr",
+                    "card4_btn_y",
+                    "splash_resolution_height",
+                )
+                if marker not in test_text
+            ]
+            if missing_coverage:
+                report.fail(
+                    "tests/test_patch_fox_theme.py lacks coverage marker(s): "
+                    "%s" % ", ".join(missing_coverage)
+                )
+            else:
+                report.ok(
+                    "tests/test_patch_fox_theme.py covers apply/idempotent/"
+                    "--check/--dry-run/atomic refusal/upstream anchors and "
+                    "720x1600 layout invariants"
+                )
+
+    expected_vars_marker = (
+        '<variable name="ws_cards_y5" value="%cutout_w%+1380"/>'
+    )
+    expected_button_marker = (
+        '<variable name="card4_btn_y" value="1432+%cutout_w%"/>'
+    )
+    build_script = root / "ci" / "build_orangefox.sh"
+    if not build_script.is_file():
+        report.fail("theme patch build wiring missing: ci/build_orangefox.sh")
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            report.fail("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            missing_wiring: List[str] = []
+            for marker in (
+                "tools/patch_fox_theme.py",
+                'python3 "$patch_tool" "$theme_root"',
+                'python3 "$patch_tool" --check "$theme_root"',
+                "FOX_THEME_PATCHED.txt",
+                expected_vars_marker,
+                expected_button_marker,
+                "if (height_res_attr) {",
+                "fox_theme_patch",
+            ):
+                if marker not in build_active:
+                    missing_wiring.append(marker)
+            if build_active.count("patch_fox_theme") < 2:
+                missing_wiring.append("patch_fox_theme definition and call")
+            if (
+                "patch_graphics_drm\n  patch_fox_theme\n"
+                "  patch_flashlight\n  prepare_workspace_stubs"
+                not in build_active
+            ):
+                missing_wiring.append(
+                    "patch_fox_theme called after graphics patch and before "
+                    "flashlight patch/build"
+                )
+            if missing_wiring:
+                report.fail(
+                    "ci/build_orangefox.sh lacks fox theme wiring: %s"
+                    % ", ".join(missing_wiring)
+                )
+            else:
+                report.ok(
+                    "ci/build_orangefox.sh applies and --check verifies "
+                    "tools/patch_fox_theme.py before the build, verifies "
+                    "markers and records FOX_THEME_PATCHED.txt/fox_theme_patch"
+                )
+
+    github_ci = root / ".github" / "workflows" / "build-orangefox.yml"
+    if not github_ci.is_file():
+        report.fail(
+            "theme patch GitHub workflow missing: "
+            ".github/workflows/build-orangefox.yml"
+        )
+    else:
+        github_text = read_text_safe(github_ci)
+        if github_text is None:
+            report.fail(
+                ".github/workflows/build-orangefox.yml is unreadable or binary"
+            )
+        else:
+            github_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in github_text.splitlines()
+            )
+            missing_github: List[str] = []
+            for marker in (
+                "Apply RMX3834 run-17 fox_12.1 720x1600 theme patch",
+                "tools/patch_fox_theme.py",
+                'python3 "$patch_tool" "$theme_root"',
+                'python3 "$patch_tool" --check "$theme_root"',
+                "FOX_THEME_PATCHED.txt",
+                expected_vars_marker,
+                expected_button_marker,
+                "if (height_res_attr) {",
+                "workspace/bootable/recovery",
+            ):
+                if marker not in github_active:
+                    missing_github.append(marker)
+            for marker in (
+                "test -s bootable/recovery/minuitwrp/graphics_drm.cpp",
+                "test -s bootable/recovery/gui/action.cpp",
+                "test -s bootable/recovery/gui/pages.cpp",
+                "test -s bootable/recovery/gui/theme/portrait_hdpi/resources/vars.xml",
+                "test -s bootable/recovery/gui/theme/portrait_hdpi/pages/settings.xml",
+                "test -s bootable/recovery/gui/theme/portrait_hdpi/pages/customization.xml",
+                "test -s bootable/recovery/gui/theme/portrait_hdpi/pages/install.xml",
+                "test -s bootable/recovery/gui/theme/portrait_hdpi/splash.xml",
+            ):
+                if marker not in github_active:
+                    missing_github.append(marker)
+            markers_order = [
+                "Apply audited RMX3834 run-8 graphics_drm.cpp patch",
+                "Apply RMX3834 run-17 fox_12.1 720x1600 theme patch",
+                "Apply audited RMX3834 flashlight gui/action.cpp patch",
+                "Prepare build tree stubs and locate tools",
+            ]
+            positions = [github_active.find(m) for m in markers_order]
+            if any(p < 0 for p in positions) or positions != sorted(positions):
+                missing_github.append(
+                    "patch order graphics_drm -> fox_theme -> flashlight -> "
+                    "prepare stubs"
+                )
+            if (
+                "OrangeFox-RMX3834-fox_12.1-run-${{ env.RUN_NUMBER }}-"
+                "${{ env.RUN_ATTEMPT }}-next"
+                not in github_active
+            ):
+                missing_github.append("upload-artifact -next suffix")
+            if missing_github:
+                report.fail(
+                    ".github/workflows/build-orangefox.yml lacks next-build "
+                    "theme/patch wiring: %s" % ", ".join(missing_github)
+                )
+            else:
+                report.ok(
+                    ".github/workflows/build-orangefox.yml applies "
+                    "graphics_drm, theme and flashlight patches in order "
+                    "before build checks all required files and uploads the "
+                    "-next artifact"
+                )
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 
@@ -4811,6 +5384,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run14_prop_override(root, report)
     check_run15_boot_hal(root, report)
     check_run16_boot_hal_provider(root, report)
+    check_torch_flashlight_patch(root, report)
+    check_fastboot_udc_retry(root, report)
+    check_fox_theme_patch(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

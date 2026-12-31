@@ -27,3 +27,9 @@ OF_DONT_PATCH_ENCRYPTED_DEVICE := 1
 OF_NO_TREBLE_COMPATIBILITY_CHECK := 1
 OF_QUICK_BACKUP_LIST := /boot;/data;/vendor_boot;
 OF_OPTIONS_LIST_NUM := 8
+
+# Flashlight: RMX3834 has no LED-class torch node. The SPRD flash test node
+# accepts raw "0x0012\n" (on) and "0x0013\n" (off); tools/patch_flashlight.py
+# teaches upstream gui/action.cpp to use it via of_fl_path_1/of_flash_on.
+OF_FLASHLIGHT_ENABLE := 1
+OF_FL_PATH1 := /sys/devices/virtual/misc/sprd_flash/test

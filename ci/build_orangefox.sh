@@ -17,7 +17,9 @@
 # vendor_boot magic/header-v4 check, reference repack marker verification and
 # diagnostic payload verification are all fail-closed and must not be bypassed.
 # The build applies the audited run-8 DRM transforms plus the run-11
-# update_plane_fb() blank-state guard, verifies the expanded diagnostic payload
+# update_plane_fb() blank-state guard, the 720x1600 fox_12.1 theme patch
+# (tools/patch_fox_theme.py, next-build), the raw SPRD flashlight patch
+# (tools/patch_flashlight.py, next-build), verifies the expanded diagnostic payload
 # and ships the run-11 VINTF/SELinux/init/ueventd overlay plus the run-12
 # linker-config/service-env/SELinux/boot-AIDL overlay fixes from the device
 # tree.  The run-14 KeyMint patchlevel alignment is applied by
@@ -308,6 +310,13 @@ sync_orangefox() {
   for required in \
     "$WORK_ROOT/workspace/build/envsetup.sh" \
     "$WORK_ROOT/workspace/bootable/recovery/minuitwrp/graphics_drm.cpp" \
+    "$WORK_ROOT/workspace/bootable/recovery/gui/action.cpp" \
+    "$WORK_ROOT/workspace/bootable/recovery/gui/pages.cpp" \
+    "$WORK_ROOT/workspace/bootable/recovery/gui/theme/portrait_hdpi/resources/vars.xml" \
+    "$WORK_ROOT/workspace/bootable/recovery/gui/theme/portrait_hdpi/pages/settings.xml" \
+    "$WORK_ROOT/workspace/bootable/recovery/gui/theme/portrait_hdpi/pages/customization.xml" \
+    "$WORK_ROOT/workspace/bootable/recovery/gui/theme/portrait_hdpi/pages/install.xml" \
+    "$WORK_ROOT/workspace/bootable/recovery/gui/theme/portrait_hdpi/splash.xml" \
     "$WORK_ROOT/workspace/vendor/recovery/OrangeFox_A12.sh" \
     "$WORK_ROOT/workspace/vendor/twrp"; do
     if [ ! -e "$required" ]; then
@@ -461,12 +470,142 @@ PY
   fi
 }
 
+patch_fox_theme() {
+  echo "== Apply RMX3834 run-17 720x1600 fox_12.1 theme patch =="
+  local theme_root="$WORK_ROOT/workspace/bootable/recovery"
+  local vars="$theme_root/gui/theme/portrait_hdpi/resources/vars.xml"
+  local settings="$theme_root/gui/theme/portrait_hdpi/pages/settings.xml"
+  local customization="$theme_root/gui/theme/portrait_hdpi/pages/customization.xml"
+  local install="$theme_root/gui/theme/portrait_hdpi/pages/install.xml"
+  local splash="$theme_root/gui/theme/portrait_hdpi/splash.xml"
+  local pages_cpp="$theme_root/gui/pages.cpp"
+  local rel
+  for rel in \
+    gui/theme/portrait_hdpi/resources/vars.xml \
+    gui/theme/portrait_hdpi/pages/settings.xml \
+    gui/theme/portrait_hdpi/pages/customization.xml \
+    gui/theme/portrait_hdpi/pages/install.xml \
+    gui/theme/portrait_hdpi/splash.xml \
+    gui/pages.cpp; do
+    if [ ! -s "$theme_root/$rel" ]; then
+      fail "Synced OrangeFox tree is missing $rel"
+    fi
+  done
+  local patch_tool="$REPO_ROOT/tools/patch_fox_theme.py"
+  if [ ! -f "$patch_tool" ]; then
+    patch_tool="$DEVICE_DEST/tools/patch_fox_theme.py"
+  fi
+  if [ ! -f "$patch_tool" ]; then
+    fail "tools/patch_fox_theme.py not found in the checked-out device tree"
+  fi
+  mkdir -p "$ARTIFACTS_DIR"
+  local before after marker caption
+  before=$(sha256sum "$vars" "$settings" "$customization" "$install" "$splash" "$pages_cpp" | awk '{print $1}' | paste -sd, -)
+  {
+    echo "fox_12.1 720x1600 theme patched with tools/patch_fox_theme.py"
+    echo "theme_root: $theme_root"
+    echo "patch_tool: $patch_tool"
+    echo "sha256_before: $before"
+  } > "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt"
+  if ! python3 "$patch_tool" "$theme_root" >> "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt" 2>&1; then
+    fail "tools/patch_fox_theme.py failed to apply the 720x1600 theme patch"
+  fi
+  if ! python3 "$patch_tool" --check "$theme_root" >> "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt" 2>&1; then
+    fail "Patched fox_12.1 theme failed --check verification"
+  fi
+  after=$(sha256sum "$vars" "$settings" "$customization" "$install" "$splash" "$pages_cpp" | awk '{print $1}' | paste -sd, -)
+  echo "sha256_after: $after" >> "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt"
+  for marker in \
+    '<variable name="ws_cards_y5" value="%cutout_w%+1380"/>' \
+    '<variable name="card4_btn_y" value="1432+%cutout_w%"/>'; do
+    if ! grep -qF "$marker" "$vars"; then
+      fail "Patched vars.xml missing expected run-17 marker: $marker"
+    fi
+  done
+  if ! grep -qF '<placement x="0" y="%row1_2_y%" w="%screen_w%" h="540"/>' "$settings" \
+    || ! grep -qF '<placement x="%gl_text_x%" y="916"/>' "$settings"; then
+    fail "Patched settings.xml missing expected run-17 timezone markers"
+  fi
+  for caption in 286 560 816; do
+    if ! grep -qF "<placement x=\"%col1_x%\" y=\"${caption}\" />" "$customization"; then
+      fail "Patched customization.xml missing expected run-17 workshop caption y=${caption}"
+    fi
+  done
+  if ! grep -qF '<placement x="0" y="%row2_2a_y%" w="%screen_w%" h="360"/>' "$install"; then
+    fail "Patched install.xml missing expected run-17 flash-image list height"
+  fi
+  if ! grep -qF '<resolution width="1080" height="1920"/>' "$splash"; then
+    fail "Patched splash.xml missing height=\"1920\" resolution"
+  fi
+  if grep -qF 'h="1920"' "$splash" || grep -qF 'resizing' "$splash"; then
+    fail "Patched splash.xml still has h= typo or unexpected resizing"
+  fi
+  if ! grep -qF 'if (height_res_attr) {' "$pages_cpp"; then
+    fail "Patched gui/pages.cpp missing run-17 missing-height guard"
+  fi
+  echo "fox_12.1 720x1600 theme patch applied and verified" >> "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt"
+  echo "fox_12.1 720x1600 theme patch applied and verified"
+}
+
+patch_flashlight() {
+  echo "== Apply audited RMX3834 flashlight gui/action.cpp patch =="
+  local upstream="$WORK_ROOT/workspace/bootable/recovery/gui/action.cpp"
+  if [ ! -s "$upstream" ]; then
+    fail "Synced OrangeFox tree is missing gui/action.cpp"
+  fi
+  local patch_tool="$REPO_ROOT/tools/patch_flashlight.py"
+  if [ ! -f "$patch_tool" ]; then
+    patch_tool="$DEVICE_DEST/tools/patch_flashlight.py"
+  fi
+  if [ ! -f "$patch_tool" ]; then
+    fail "tools/patch_flashlight.py not found in the checked-out device tree"
+  fi
+  mkdir -p "$ARTIFACTS_DIR"
+  local before after marker
+  before=$(sha256sum "$upstream" | awk '{print $1}')
+  echo "action.cpp SHA-256 before patch: $before"
+  python3 "$patch_tool" "$upstream"
+  after=$(sha256sum "$upstream" | awk '{print $1}')
+  echo "action.cpp SHA-256 after patch:  $after"
+  for marker in \
+    'static int sprd_flashlight_write(' \
+    'path_one == "/sys/devices/virtual/misc/sprd_flash/test"' \
+    'value = "0x0012\n"' \
+    'value = "0x0013\n"' \
+    'fl_used == "0" ? "1" : "0"'; do
+    if ! grep -qF "$marker" "$upstream"; then
+      fail "Patched gui/action.cpp missing expected marker: $marker"
+    fi
+  done
+  if ! python3 "$patch_tool" --check "$upstream"; then
+    fail "Patched gui/action.cpp failed --check verification"
+  fi
+  {
+    echo "gui/action.cpp patched with tools/patch_flashlight.py"
+    echo "upstream: $upstream"
+    echo "patch_tool: $patch_tool"
+    echo "sha256_before: $before"
+    echo "sha256_after: $after"
+    echo "markers:"
+    grep -nE 'sprd_flashlight_write|sprd_flash/test|0x0012|0x0013|fl_used == "0"' "$upstream" | sed 's/^/  /'
+    echo "sprd_torch_protocol: on=0x0012\\n off=0x0013\\n state=of_flash_on"
+    echo "path_two_generic_led_unchanged: yes"
+  } > "$ARTIFACTS_DIR/FLASHLIGHT_PATCHED.txt"
+}
+
 prepare_workspace_stubs() {
   echo "== Prepare build tree stubs and locate tools =="
   (
     cd "$WORK_ROOT/workspace"
     test -s build/envsetup.sh
     test -s bootable/recovery/minuitwrp/graphics_drm.cpp
+    test -s bootable/recovery/gui/action.cpp
+    test -s bootable/recovery/gui/pages.cpp
+    test -s bootable/recovery/gui/theme/portrait_hdpi/resources/vars.xml
+    test -s bootable/recovery/gui/theme/portrait_hdpi/pages/settings.xml
+    test -s bootable/recovery/gui/theme/portrait_hdpi/pages/customization.xml
+    test -s bootable/recovery/gui/theme/portrait_hdpi/pages/install.xml
+    test -s bootable/recovery/gui/theme/portrait_hdpi/splash.xml
     test -f vendor/recovery/OrangeFox_A12.sh
     mkdir -p vendor/twrp/build
     if [ ! -e vendor/twrp/build/envsetup.sh ]; then
@@ -1180,6 +1319,19 @@ that uploads com.android.trusty.gatekeeper from gatekeeper.elf.
 Fastboot-path DRM/touch/torch/vibrator retests remain deferred (the
 existing fastboot-path log is from the run-10 build).
 
+Note: bootable/recovery fox_12.1 720x1600 theme files and gui/pages.cpp
+are patched in CI by tools/patch_fox_theme.py before the build; the
+workflow/build script verify the patched markers and --check and record
+FOX_THEME_PATCHED.txt. The integrated UI layout is not yet hardware-tested.
+
+Note: bootable/recovery/gui/action.cpp is patched in CI by
+tools/patch_flashlight.py so the configured marker path
+/sys/devices/virtual/misc/sprd_flash/test toggles the raw SPRD flash test
+node (0x0012 newline on, 0x0013 newline off) using of_flash_on and
+fox_RMX3834.mk sets OF_FLASHLIGHT_ENABLE := 1 and OF_FL_PATH1 accordingly.
+The raw node protocol was user-tested via recovery ADB; the integrated
+OrangeFox UI torch toggle is not yet hardware-tested.
+
 Note: minuitwrp/graphics_drm.cpp is patched in CI by
 tools/patch_graphics_drm.py with the audited RMX3834 run-8 DRM fix
 (sprd-drm has no mode_properties connector property, so number_of_lms
@@ -1243,6 +1395,26 @@ EOF
       drm_blank_guard="applied (see GRAPHICS_DRM_PATCHED.txt)"
     else
       drm_blank_guard="missing marker (see GRAPHICS_DRM_PATCHED.txt)"
+    fi
+  fi
+  local fox_theme_patch="not applied"
+  if [ -f "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt" ]; then
+    if grep -qF 'marker workshop_row_y=present' "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt" \
+      && grep -qF 'marker pages_cpp_missing_height_guard=present' "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt" \
+      && grep -qF 'CHECK PASS:' "$ARTIFACTS_DIR/FOX_THEME_PATCHED.txt"; then
+      fox_theme_patch="applied (see FOX_THEME_PATCHED.txt)"
+    else
+      fox_theme_patch="missing marker (see FOX_THEME_PATCHED.txt)"
+    fi
+  fi
+  local flashlight_patch="not applied"
+  if [ -f "$ARTIFACTS_DIR/FLASHLIGHT_PATCHED.txt" ]; then
+    if grep -qF 'value = "0x0012\n"' "$ARTIFACTS_DIR/FLASHLIGHT_PATCHED.txt" \
+      && grep -qF 'value = "0x0013\n"' "$ARTIFACTS_DIR/FLASHLIGHT_PATCHED.txt" \
+      && grep -qF 'fl_used == "0" ? "1" : "0"' "$ARTIFACTS_DIR/FLASHLIGHT_PATCHED.txt"; then
+      flashlight_patch="applied (see FLASHLIGHT_PATCHED.txt)"
+    else
+      flashlight_patch="missing marker (see FLASHLIGHT_PATCHED.txt)"
     fi
   fi
   local run11_overlay="incomplete (run validate job)"
@@ -1338,6 +1510,9 @@ EOF
     echo "diag_payload_verify: ${DIAG_RESULT:-not run}"
     echo "graphics_drm_patch: ${graphics_patch}"
     echo "drm_blank_state_guard: ${drm_blank_guard}"
+    echo "fox_theme_patch: ${fox_theme_patch}"
+    echo "torch_flashlight_patch: ${flashlight_patch}"
+    echo "torch_protocol: on=0x0012\\n off=0x0013\\n state=of_flash_on (path_two generic LED unchanged)"
     echo "run11_vintf_selinux_ueventd_overlay: ${run11_overlay}"
     echo "run12_linkerconfig_env_selinux_boot_overlay: ${run12_overlay}"
     echo "run14_patchlevel_prop_override: present (validated by ci/validate_static.py)"
@@ -1442,6 +1617,8 @@ main() {
   place_device_tree
   download_reference_vendor_boot
   patch_graphics_drm
+  patch_fox_theme
+  patch_flashlight
   prepare_workspace_stubs
 
   set +e

@@ -9,7 +9,13 @@ T612).
   migrated to GitLab CI in `.gitlab-ci.yml`).
 - Branch/status: `orangefox` is the repository default branch (initial push
   `bda1959`; the historical GitHub Actions build ran on commit `d8112cf`);
-  the `wip` snapshot remains.
+  the `wip` snapshot remains. `test/next-build` is a local integration branch
+  based on run-16 `daef8ef` (not pushed) combining four non-FBE fixes:
+  fastboot configfs UDC bind retry helper, 720x1600 `fox_12.1` theme patch,
+  battery legacy sysfs reporting and raw SPRD torch patch; FBE files are
+  unchanged from `daef8ef`. `RUN_NUMBER` remains `16` and `RUN_ATTEMPT`
+  remains `1`; the retained GitHub workflow uploads the `-next` artifact
+  suffix.
 - Build/validation status: **Run-15 is built and hardware-tested on RMX3834
   normal recovery; run-16 is prepared locally and statically validated, but
   has not been built or tested on RMX3834 hardware yet.** Run-14 confirmed the
@@ -99,12 +105,22 @@ T612).
   The next manual `build-orangefox` GitLab CI job (`ci/build_orangefox.sh`)
   defaults `RUN_NUMBER` to `16`, applies the audited run-8
   `minuitwrp/graphics_drm.cpp` patch (`tools/patch_graphics_drm.py`, with the
-  run-11 `update_plane_fb()` blank-state guard), ships the expanded
-  diagnostic payload (misc slots `0x80000`–`0xE0000`) and includes the run-11
-  VINTF/SELinux/init/ueventd, run-12
+  run-11 `update_plane_fb()` blank-state guard), the RMX3834 720x1600
+  `fox_12.1` theme patch (`tools/patch_fox_theme.py`) and the RMX3834 raw SPRD
+  flashlight `gui/action.cpp` patch (`tools/patch_flashlight.py`) in that
+  order, ships the expanded diagnostic payload (misc slots `0x80000`–`0xE0000`)
+  and includes
+  the run-11 VINTF/SELinux/init/ueventd, run-12
   linker-config/service-env/SELinux/boot-AIDL, run-14 patchlevel override
   run-15 boot HAL compatibility overlay and run-16 stock SPRD boot wrapper,
-  rc and hwservice label. Run-14 is built and hardware-tested (KeyMint `-33`
+  rc and hwservice label. The battery legacy flag and `init.recovery.usb.rc`
+  fastboot helper service/trigger are also integrated on `test/next-build`.
+  The flashlight raw node protocol was user-tested via recovery ADB; the
+  integrated OrangeFox UI toggle, the battery UI display, the theme patch and
+  the fastboot UDC bind retry helper are **not yet hardware-tested**. Existing
+  fastboot-path logs report `sys.usb.ffs.ready=0` during fastboot, so the
+  helper trigger gated on `sys.usb.ffs.ready=1` may not start in that state.
+  Run-14 is built and hardware-tested (KeyMint `-33`
   resolved; the UI stalled at the OrangeFox splash waiting on
   `IBootControl`); run-15 was built and hardware-tested (boot-compat libs
   loaded, but the AOSP wrapper rejected the stock SPRD descriptor and the
@@ -1062,17 +1078,27 @@ two failures.
   (`if (current_blank_state) return;`), covered in
   `tests/test_patch_graphics_drm.py`; rationale is in
   `recovery/DRM_UI_AUDIT.md`.
+- **Flashlight:** `fox_RMX3834.mk` sets `OF_FLASHLIGHT_ENABLE := 1` and
+  `OF_FL_PATH1 := /sys/devices/virtual/misc/sprd_flash/test`;
+  `tools/patch_flashlight.py` patches upstream `gui/action.cpp` so the marker
+  path writes the user-verified raw SPRD node protocol (`"0x0012\n"` on,
+  `"0x0013\n"` off) using `of_flash_on` (see
+  [RMX3834 flashlight raw SPRD node patch](#rmx3834-flashlight-raw-sprd-node-patch)).
 - **Validation/CI:** `ci/validate_static.py` enforces all of the above
-  fail-closed (the validator now has 127 checks total including run-12,
-  run-14, run-15 and run-16); `ci/build_orangefox.sh` also requires the
-  `if (current_blank_state)` marker in patched `graphics_drm.cpp` and records
-  `drm_blank_state_guard`, `run11_vintf_selinux_ueventd_overlay`,
+  fail-closed (the validator now has 142 checks total including run-12,
+  run-14, run-15, run-16, battery, flashlight, fastboot UDC retry and
+  theme patch wiring);
+  `ci/build_orangefox.sh` also requires the `if (current_blank_state)` marker
+  in patched `graphics_drm.cpp` and records `drm_blank_state_guard`,
+  `run11_vintf_selinux_ueventd_overlay`,
   `run12_linkerconfig_env_selinux_boot_overlay`,
   `run14_patchlevel_prop_override`,
   `run14_patchlevel_prop_override_verify`, `run15_boot_hal_overlay`,
-  `run15_boot_hal_compat_verify`, `run16_boot_hal_provider` and
-  `run16_boot_hal_verify` in `artifacts/BUILD_SUMMARY.txt`, plus the
-  guard marker in `GRAPHICS_DRM_PATCHED.txt`.
+  `run15_boot_hal_compat_verify`, `run16_boot_hal_provider`,
+  `run16_boot_hal_verify` and `torch_flashlight_patch` in
+  `artifacts/BUILD_SUMMARY.txt`, plus the guard marker in
+  `GRAPHICS_DRM_PATCHED.txt` and flashlight markers in
+  `FLASHLIGHT_PATCHED.txt`.
 
 ### Hardware validation status
 
@@ -1116,8 +1142,13 @@ two failures.
 - Vibrator: `/sys/class/timed_output/vibrator/enable` is absent and
   `sc27xx-vibra` registers input FF; the fix belongs in OrangeFox
   `events.cpp`, outside this device tree.
-- Torch: the OCP8137 flash driver exposes no LED-class node and the OrangeFox
-  torch path is unproven; do not guess a sysfs path.
+- Torch: the OCP8137 flash driver exposes no LED-class torch node. The raw
+  SPRD flash test node `/sys/devices/virtual/misc/sprd_flash/test`
+  (`"0x0012\n"` on, `"0x0013\n"` off) was user-tested via recovery ADB;
+  `tools/patch_flashlight.py` integrates it into OrangeFox `flashlightImpl`
+  via `OF_FL_PATH1`/`of_flash_on`. The integrated OrangeFox UI torch toggle on
+  RMX3834 is **not yet hardware-tested**, and `"0x0817"` showed no observable
+  change so brightness is not implemented. Do not guess other sysfs paths.
 - Touch "jank": the run-10 fastboot-path log (built Mon Dec 28 10:09:15 2026)
   showed janky touch/theme/vibrator; the touch driver initializes cleanly and
   the cause is unproven; reassess after a hardware test of the run-11
@@ -1148,7 +1179,7 @@ two failures.
 ### GitLab CI usage and capacity
 
 The automatic `validate` job is untagged and runs on the small free GitLab.com
-runner with the fail-closed unit, compile, shell and static checks (now 127
+runner with the fail-closed unit, compile, shell and static checks (now 142
 validator checks). The `build-orangefox` job remains manual-only
 (`RUN_NUMBER=16`, `RUN_ATTEMPT=1` by default), publishes `artifacts/` for 14
 days, and is tagged `saas-linux-xlarge-amd64`: the GitLab.com hosted Linux
@@ -1238,8 +1269,9 @@ gatekeeper Trusty `err=110` remains unresolved.
 - Static validator: `ci/validate_static.py` requires the run-12 linker export,
   keymint/gatekeeper `seclabel` plus vendor-first `setenv`, both boot AIDL
   service blocks `disabled`, audit section 15, and no sepolicy/libc++
-  replacement (now 127 checks total including run-14, run-15 and run-16,
-  0 failed, 1 expected warning locally).
+  replacement (now 142 checks total including run-14, run-15, run-16,
+  battery, flashlight, fastboot UDC retry and theme patch wiring, 0 failed,
+  1 expected warning locally).
 - `ci/build_orangefox.sh` requires the run-12 overlay files/content while
   collecting artifacts and records
   `run12_linkerconfig_env_selinux_boot_overlay` in
@@ -1527,6 +1559,147 @@ validated; it has **not** been built or hardware-tested.
   `No match for interface`, `cp_needsCheckpoint()` returns, `/data` mounts
   and the OrangeFox UI loads; gatekeeper `err=110` (missing TAM loader) is
   unchanged and unresolved.
+
+## test/next-build integration branch
+
+`test/next-build` is a local integration branch based on run-16 `daef8ef`
+(not pushed). It combines the four non-FBE RMX3834 fixes on top of run-16:
+
+- fastboot configfs UDC bind retry helper
+  (`recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh` and the
+  `rmx3834-usb-fastboot-bind` service/trigger in
+  `recovery/root/init.recovery.usb.rc`);
+- 720x1600 `fox_12.1` theme patch (`tools/patch_fox_theme.py`, wired into
+  `ci/build_orangefox.sh` and `.github/workflows/build-orangefox.yml`);
+- battery legacy sysfs reporting (`TW_USE_LEGACY_BATTERY_SERVICES := true`
+  in `BoardConfig.mk`, with `TW_CUSTOM_BATTERY_PATH` unset);
+- raw SPRD torch node patch (`tools/patch_flashlight.py` and the
+  `OF_FLASHLIGHT_ENABLE`/`OF_FL_PATH1` settings in `fox_RMX3834.mk`).
+
+FBE-related files remain at their `daef8ef`/run-16 state; no FBE fix is
+included. `RUN_NUMBER` remains `16` and `RUN_ATTEMPT` remains `1`. The
+retained GitHub workflow uploads
+`OrangeFox-RMX3834-fox_12.1-run-${{ env.RUN_NUMBER }}-${{ env.RUN_ATTEMPT }}-next`.
+The GitHub workflow and `ci/build_orangefox.sh` apply `graphics_drm`,
+`fox_theme` and `flashlight` patches in that order before the build, fail
+closed on missing files, tool errors, marker drift or `--check` failure, and
+record `GRAPHICS_DRM_PATCHED.txt`, `FOX_THEME_PATCHED.txt` and
+`FLASHLIGHT_PATCHED.txt`; `BUILD_SUMMARY.txt` records `fox_theme_patch` and
+`torch_flashlight_patch`. The branch is statically validated and unit-tested
+only; it has not been built in CI or tested on hardware. Battery and torch UI
+behavior remain pending hardware confirmation, and the fastboot helper, theme
+layout and fastboot-path DRM/touch/vibrator behavior are hardware-unverified.
+
+## RMX3834 fastboot configfs UDC bind retry helper
+
+`recovery/root/system/bin/rmx3834-usb-fastboot-bind.sh` (mode `0755`) is a
+bounded retry helper for the configfs fastboot UDC bind. Upstream OrangeFox
+`init.rc` performs the single fastboot configfs bind and sets
+`sys.usb.state=fastboot` even when the UDC write fails with `-19` during musb
+bring-up. The helper retries only the UDC write to
+`/config/usb_gadget/g1/UDC` for up to 50 attempts at 0.2 s (~10 s), reads
+`sys.usb.controller` at runtime (no hardcoded controller), never writes
+product/config/function links, never unbinds, and exits when the gadget is
+bound, the UDC already contains the controller, or the USB mode changes.
+
+`recovery/root/init.recovery.usb.rc` defines the
+`disabled`, `oneshot` service `rmx3834-usb-fastboot-bind` (`user root`,
+`group root system`, `seclabel u:r:recovery:s0`) and triggers
+`start rmx3834-usb-fastboot-bind` on
+`sys.usb.state=fastboot && sys.usb.config=fastboot &&
+sys.usb.ffs.ready=1 && sys.usb.configfs=1`. It does not duplicate the
+existing configfs bind actions.
+
+- **Tests/validator:** `tests/test_fastboot_bind_helper.py` runs the helper
+  against fake gadget/sysfs trees and checks delayed bind, already-bound,
+  mode-change abort, late-controller and timeout paths plus the rc
+  service/trigger contract; `ci/validate_static.py` (`check_fastboot_udc_retry`)
+  and `ValidateStaticFastbootUdcRetryTests` in `tests/test_validate_static.py`
+  enforce the helper/rc/test contract.
+- **Hardware status:** **not hardware-tested.** Existing fastboot-path logs
+  report `sys.usb.ffs.ready=0` during fastboot; because the trigger requires
+  `sys.usb.ffs.ready=1`, the helper may not fire under that observed state.
+  Its trigger, retry behavior and fastbootd/DRM/touch interaction remain
+  unverified on RMX3834.
+
+## RMX3834 720x1600 fox_12.1 theme patch
+
+`tools/patch_fox_theme.py` patches upstream OrangeFox `fox_12.1`
+`bootable/recovery` theme/source files for the RMX3834 720x1600 panel using
+the stock width `720/1080` and height `1600/1600` scaling model. It keeps
+content above the y=1552..1600 gesture strip and edits `vars.xml`,
+`settings.xml`, `customization.xml`, `install.xml`, `splash.xml` and
+`gui/pages.cpp` (including the missing-height guard in `LoadDetails`). The
+tool is deterministic, supports `--check`/`--dry-run`, preserves modes, writes
+atomically and fails closed on missing/ambiguous anchors or partial state.
+
+- **Build wiring:** `ci/build_orangefox.sh` and
+  `.github/workflows/build-orangefox.yml` require all theme files and
+  `gui/action.cpp`, apply `patch_graphics_drm`, then `patch_fox_theme`, then
+  `patch_flashlight`, verify markers and `--check`, and record before/after
+  SHA-256 plus markers in `GRAPHICS_DRM_PATCHED.txt`,
+  `FOX_THEME_PATCHED.txt` and `FLASHLIGHT_PATCHED.txt`;
+  `BUILD_SUMMARY.txt` records `fox_theme_patch` and
+  `torch_flashlight_patch`.
+- **Tests/validator:** `tests/test_patch_fox_theme.py` covers
+  apply/idempotency/`--check`/`--dry-run`, atomic refusal, upstream
+  `origin/fox_12.1` anchors and 720x1600 layout invariants;
+  `ci/validate_static.py` (`check_fox_theme_patch`) and
+  `ValidateStaticFoxThemePatchTests` in `tests/test_validate_static.py`
+  enforce tool/build/workflow wiring, marker checks, `gui/action.cpp` and
+  theme-file stub checks, patch order and the `-next` artifact suffix.
+- **Hardware status:** the integrated 720x1600 theme patch is **not yet
+  built or hardware-tested**; the layout changes are static/unit-verified
+  only.
+
+## RMX3834 flashlight raw SPRD node patch
+
+RMX3834 exposes no LED-class torch node, so upstream OrangeFox
+`flashlightImpl()` (which expects `<path>/brightness` and
+`<path>/max_brightness`) prints `"Flashlight file not found!"` for the
+configured path. The SPRD flash test node
+`/sys/devices/virtual/misc/sprd_flash/test` (also reachable via
+`/sys/class/misc/sprd_flash/test`, mode `0600 root:root`, SELinux
+`sysfs:s0`; the upstream recovery sepolicy is permissive) was user-verified
+via recovery ADB: writing `"0x0012\n"` turns the torch on and writing
+`"0x0013\n"` turns it off. Writing `"0x0817"` produced no observable change,
+so brightness control is not implemented.
+
+- **Configuration:** `fox_RMX3834.mk` sets
+  `OF_FLASHLIGHT_ENABLE := 1` and
+  `OF_FL_PATH1 := /sys/devices/virtual/misc/sprd_flash/test`. Upstream
+  `data.cpp` maps these to `of_fl_path_1`, `of_fl_path_2` and `of_flash_on`
+  for `flashlightImpl()`.
+- **Patch:** `tools/patch_flashlight.py` deterministically patches upstream
+  `fox_12.1` `bootable/recovery/gui/action.cpp` at exact anchors. It inserts
+  `sprd_flashlight_write()`, which checks `TWFunc::Path_Exists(node)`, writes
+  `"0x0012\n"` when `of_flash_on` is `"0"` and `"0x0013\n"` otherwise, and
+  logs a warning without crashing if the node is missing or the write fails.
+  In `flashlightImpl()`, the exact marker path takes this branch and updates
+  `of_flash_on` only after a successful write; the upstream
+  `<path>/brightness`+`max_brightness` handling and the `OF_FL_PATH2` generic
+  LED path are left unchanged. The tool is idempotent, supports `--check` and
+  `--dry-run`, preserves file mode, writes atomically and fails closed on
+  missing/ambiguous anchors or partial patch state.
+- **Build wiring:** the next manual `build-orangefox` run
+  (`ci/build_orangefox.sh` and the retained GitHub workflow) applies the tool
+  after source sync and before the build, verifies the patched markers and
+  `--check`, fails closed otherwise, and records before/after SHA-256 and
+  markers in `artifacts/FLASHLIGHT_PATCHED.txt`. `BUILD_SUMMARY.txt` records
+  `torch_flashlight_patch`; `.gitlab-ci.yml` uploads `artifacts/`.
+- **Tests/validator:** `tests/test_patch_flashlight.py` covers
+  apply/idempotency/`--check`/`--dry-run`, missing/ambiguous anchors,
+  malformed source, atomic failure leaving the original untouched, exact
+  anchors against upstream `origin/fox_12.1:gui/action.cpp`, the on/off magic
+  strings and trailing newline, `of_flash_on` state toggle, missing-node and
+  write-failure paths, and unchanged generic LED/`OF_FL_PATH2` behavior.
+  `ci/validate_static.py` enforces the tool contract, `fox_RMX3834.mk`
+  markers and build/workflow wiring; `tests/test_validate_static.py` adds
+  `ValidateStaticTorchFlashlightTests` mutation fixtures.
+- **Hardware status:** the raw node protocol was user-tested via recovery ADB
+  (`"0x0012\n"` on, `"0x0013\n"` off); the integrated OrangeFox UI torch
+  toggle on RMX3834 is **not yet hardware-tested**. `"0x0817"` brightness
+  control is not implemented.
 
 ## GitLab CI
 
@@ -1952,12 +2125,15 @@ build/hardware testing.
 ## Local verification commands
 
 Run from the device tree root. On the maintainer host (without the `lz4` CLI
-or `g++`), `ci/validate_static.py` reports **129 passed, 0 failed, 1 warning**
+or `g++`), `ci/validate_static.py` reports **142 passed, 0 failed, 1 warning**
 (the warning is the intentionally optional absent
 `issue_atomic/graphics_drm.cpp`); `tests/test_validate_static.py` reports
-**46 tests OK** and `tests/test_ramdisk_tools.py` reports **27 tests OK (2
-skipped)**. Full `discover` reports **111 tests OK (23 skipped)** — the skips
-are tests requiring the unavailable `lz4` binary. The
+**59 tests OK**, `tests/test_patch_flashlight.py` reports **12 tests OK (1
+skipped: g++ stub unavailable)**, `tests/test_patch_fox_theme.py` reports
+**16 tests OK**, `tests/test_fastboot_bind_helper.py` reports **12 tests OK**
+and `tests/test_ramdisk_tools.py` reports **27 tests OK (2 skipped)**. Full
+`discover` reports **164 tests OK (24 skipped)** — the skips require the
+unavailable `lz4` or `g++` compiler. The
 `tests/test_verify_diag_image.py` synthetic stock fixture supplies synthetic
 stock `libc++.so`/`libbase.so` for run-15 prepare. The recorded run-7 local
 verifier fix passed 9/9.
@@ -1993,16 +2169,18 @@ symlink escapes, pre-existing destination symlinks, duplicates, CRC/raw
 formats, modes/mtimes/hardlinks), property merging, protected-file and
 repeated-run idempotency behavior of `prepare_recovery.py`, the shell wrapper,
 the run-8/run-11 `graphics_drm.cpp` patcher (including blank-state guard
-drift/refusal coverage) and its atomic/refusal behavior, the run-8 diagnostic
-verifier contract, the run-11, run-12, run-14, run-15 and run-16
-static-validator checks (VINTF, SELinux/init, ueventd, DRM guard/build
-wiring, linker config, service env/SELinux, disabled boot AIDL, audit
-section 15, sepolicy/libc++ replacement rejection, KeyMint
-`KEYMINT_PATCHLEVEL_OVERRIDES` contract/test/audit/build guards, boot-compat
-prepare/rc/test/audit/build guards, audit section 18, run-16 stock wrapper,
-exact rc, one-line hwservice label, audit section 19, build/CI wiring and
-mutation rejection), and stock-fixture checks
-when the fixture is available.
+drift/refusal coverage) and its atomic/refusal behavior, the flashlight and
+720x1600 theme patchers, the fastboot UDC retry helper/rc contract, the run-8
+diagnostic verifier contract, the run-11, run-12, run-14, run-15, run-16,
+battery, torch, fastboot and theme static-validator checks (VINTF,
+SELinux/init, ueventd, DRM guard/build wiring, linker config, service
+env/SELinux, disabled boot AIDL, audit section 15, sepolicy/libc++
+replacement rejection, KeyMint `KEYMINT_PATCHLEVEL_OVERRIDES`
+contract/test/audit/build guards, boot-compat prepare/rc/test/audit/build
+guards, audit section 18, run-16 stock wrapper, exact rc, one-line hwservice
+label, audit section 19, battery legacy flag, flashlight makefile/tool/CI,
+fastboot helper/trigger, theme tool/build/CI and mutation rejection), and
+stock-fixture checks when the fixture is available.
 
 No local AOSP build was run on the maintainer host. The GitLab CI
 configuration in `.gitlab-ci.yml` and the local checks above are validated
@@ -2101,7 +2279,9 @@ boot/debug before treating images as working:
 - **Display geometry/density:** expected 720x1600 panel, `portrait_hdpi`
   theme, stock density 320 (`TARGET_SCREEN_DENSITY := 320`); `OF_SCREEN_W/H`,
   status bar, indent, clock, notch/navbar values are consistent with stock
-  panel/DTBO data but unconfirmed on hardware.
+  panel/DTBO data but unconfirmed on hardware. The `test/next-build`
+  720x1600 theme patch (`tools/patch_fox_theme.py`) is integrated and
+  statically tested but not yet built or hardware-tested.
 - **Display/DRM:** run-7 hardware logs showed the DRM atomic path failing with
   `-22` (`-EINVAL`) because `sprd-drm` has no `mode_properties` connector
   property and rejects immutable `zpos` writes. Run-8 applies the audited
@@ -2119,6 +2299,10 @@ boot/debug before treating images as working:
   showed `battery/capacity=9`, `status=Charging`. `sc27xx-fgu` is not used
   because it reports tenths of a percent. Recovery UI battery display after
   this config change is still pending hardware verification.
+- **Torch (flashlight):** the raw SPRD node protocol (`"0x0012\n"` on,
+  `"0x0013\n"` off) was user-tested via recovery ADB; the integrated
+  OrangeFox UI toggle after `tools/patch_flashlight.py` is still pending
+  hardware verification.
 - **Brightness:** candidate path
   `/sys/class/backlight/sprd_backlight/brightness`, max 4095, default 1024.
   Stock DTBO index 0 has `oled-backlight` nodes with `sprd,max-level = <0xfff>`
@@ -2140,7 +2324,11 @@ boot/debug before treating images as working:
   controller assumption; gopartner's `.1.auto` matches the actual UDC). The
   configfs gadget setup in `init.recovery.common.rc` is active; actual
   adb/sideload/fastbootd/OTG stability and enumeration remain unverified and
-  are targeted by the run-8 adbd/klog diagnostic slots.
+  are targeted by the run-8 adbd/klog diagnostic slots. The `test/next-build`
+  fastboot UDC retry helper and `rmx3834-usb-fastboot-bind` trigger are
+  integrated but not hardware-tested; existing fastboot-path logs report
+  `sys.usb.ffs.ready=0` during fastboot, so the trigger requiring
+  `sys.usb.ffs.ready=1` may not fire.
 - **KeyMint 2.0 / Gatekeeper / Trusty / `tee_rpc`:** the 4 services, libraries,
   rc files and VINTF manifests are overlaid. Run-11 normal-recovery hardware
   logs showed the HALs did not complete startup: keymint failed to load with
