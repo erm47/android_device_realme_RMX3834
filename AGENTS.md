@@ -234,6 +234,14 @@ sequential:
 - Rejected routes (unchanged): config route A (`INCLUDE=false`) and post-build
   repack routes B/C. Keep all locked `BoardConfig.mk` flags; do not revisit
   repack unless new evidence proves a blocker.
+- Battery reporting: `BoardConfig.mk` sets
+  `TW_USE_LEGACY_BATTERY_SERVICES := true` because recovery has no registered
+  `android.hardware.health@2.0::IHealth`; legacy mode reads
+  `/sys/class/power_supply/battery/capacity` and `status` directly (observed
+  on device: capacity/status `9`/`Charging`, health HAL absent). Do not set
+  `TW_CUSTOM_BATTERY_PATH` to `sc27xx-fgu`: it reports tenths of a percent
+  (`93` = 9.3%). Recovery UI battery display after this config change is not
+  yet hardware-tested.
 - OrangeFox v4 ZIP installer fail-safe on stock single-PLATFORM `vendor_boot`
   is documented: it aborts with the exact message
   `- I cannot unpack the vendor_boot_<slot> image.`
@@ -1292,8 +1300,9 @@ validated; not yet built or hardware-tested**.
 
 - Static validator:
   `PYTHONDONTWRITEBYTECODE=1 python3 ci/validate_static.py`
-  **PASS: 127 passed, 0 failed, 1 expected warning** (absent optional
-  `issue_atomic/graphics_drm.cpp`), including the run-11 VINTF,
+  **PASS: 129 passed, 0 failed, 1 expected warning** (absent optional
+  `issue_atomic/graphics_drm.cpp`), including the battery legacy
+  sysfs/sc27xx-fgu guards, the run-11 VINTF,
   SELinux/init/restorecon, ueventd and DRM-guard checks, the run-12
   linker-config, keymint/gatekeeper env/SELinux, disabled boot AIDL, audit
   section 15 and sepolicy/libc++ replacement guards, the run-14 KeyMint
@@ -1303,9 +1312,9 @@ validated; not yet built or hardware-tested**.
   section 19, build and CI wiring guards.
 - Unit tests including the run-8 diagnostic verifier, graphics DRM patcher
   and run-11/run-12/run-14/run-15/run-16 static-validator mutation checks:
-  `tests/test_validate_static.py` **43 tests OK**;
+  `tests/test_validate_static.py` **46 tests OK**;
   `tests/test_ramdisk_tools.py` **27 tests OK (2 skipped)**. Full
-  `discover` reports **108 tests OK (23 skipped)** — the skips are tests
+  `discover` reports **111 tests OK (23 skipped)** — the skips are tests
   requiring the unavailable `lz4` binary. The
   `tests/test_verify_diag_image.py` synthetic stock fixture supplies synthetic
   stock `libc++.so`/`libbase.so` for run-15 prepare. The recorded run-7 local

@@ -689,6 +689,19 @@ the vendor_boot image/header variables.
     `TW_MAX_BRIGHTNESS := 4095`, `TW_DEFAULT_BRIGHTNESS := 1024`,
     `TW_INPUT_BLACKLIST := "hbtp_vm"`
   - `TWRP_INCLUDE_LOGCAT := true`, `TARGET_USES_LOGD := true`
+  - `TW_USE_LEGACY_BATTERY_SERVICES := true` (see battery reporting below)
+
+**Battery reporting:** Recovery lacks a registered
+`android.hardware.health@2.0::IHealth` service (logcat shows clients waiting
+for the unregistered health HAL), so `GetBatteryInfo()` cannot report capacity.
+`BoardConfig.mk` enables `TW_USE_LEGACY_BATTERY_SERVICES := true`, which makes
+the monitor read `/sys/class/power_supply/battery/capacity` and `status`
+directly. Observed on-device sysfs: `battery/capacity=9`,
+`battery/status=Charging`, `battery/health=Good`; the legacy read path handles
+values through `100` (three digits fit the 4-byte buffer). Do not set
+`TW_CUSTOM_BATTERY_PATH`: `sc27xx-fgu/capacity` reports tenths of a percent
+(`93` = 9.3%), not percent. Recovery UI battery display after this
+configuration change is **not yet hardware-tested**.
 
 ### AVB and signing
 
@@ -1939,11 +1952,11 @@ build/hardware testing.
 ## Local verification commands
 
 Run from the device tree root. On the maintainer host (without the `lz4` CLI
-or `g++`), `ci/validate_static.py` reports **127 passed, 0 failed, 1 warning**
+or `g++`), `ci/validate_static.py` reports **129 passed, 0 failed, 1 warning**
 (the warning is the intentionally optional absent
 `issue_atomic/graphics_drm.cpp`); `tests/test_validate_static.py` reports
-**43 tests OK** and `tests/test_ramdisk_tools.py` reports **27 tests OK (2
-skipped)**. Full `discover` reports **108 tests OK (23 skipped)** — the skips
+**46 tests OK** and `tests/test_ramdisk_tools.py` reports **27 tests OK (2
+skipped)**. Full `discover` reports **111 tests OK (23 skipped)** — the skips
 are tests requiring the unavailable `lz4` binary. The
 `tests/test_verify_diag_image.py` synthetic stock fixture supplies synthetic
 stock `libc++.so`/`libbase.so` for run-15 prepare. The recorded run-7 local
@@ -2101,6 +2114,11 @@ boot/debug before treating images as working:
   Mon Dec 28 10:09:15 2026, with `update_plane_fb -22` and janky
   touch/theme/vibrator) is from the run-10 build. Brightness, touch and
   fallback behavior remain hardware-pending.
+- **Battery:** legacy sysfs mode is configured (`TW_USE_LEGACY_BATTERY_SERVICES
+  := true`) because the health HAL is absent in recovery; on-device sysfs
+  showed `battery/capacity=9`, `status=Charging`. `sc27xx-fgu` is not used
+  because it reports tenths of a percent. Recovery UI battery display after
+  this config change is still pending hardware verification.
 - **Brightness:** candidate path
   `/sys/class/backlight/sprd_backlight/brightness`, max 4095, default 1024.
   Stock DTBO index 0 has `oled-backlight` nodes with `sprd,max-level = <0xfff>`

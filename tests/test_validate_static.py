@@ -7,9 +7,10 @@ overrides/policy overlays, ueventd syntax, DRM audit/guard coverage/build
 wiring, run-12 linker config/service env/SELinux/boot AIDL/audit/replacement
 guards, run-14 KEYMINT_PATCHLEVEL_OVERRIDES contract/test/audit/build
 guards, run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards,
-run-16 stock SPRD wrapper/rc/hwservice label/audit/build/CI guards, and the
-CLI root error path.  Every test copies the relevant repository files into
-a temporary fixture and mutates only that copy.
+run-16 stock SPRD wrapper/rc/hwservice label/audit/build/CI guards, the
+battery legacy sysfs/sc27xx-fgu guards, and the CLI root error path.  Every
+test copies the relevant repository files into a temporary fixture and mutates
+only that copy.
 """
 
 from __future__ import annotations
@@ -2018,6 +2019,50 @@ class ValidateStaticRun16BootHalTests(Run11ValidatorTestCase):
                 ),
                 "workflow payload verification missing "
                 "android.hardware.boot@1.0-impl-1.2.so",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticBatteryConfigTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = ("BoardConfig.mk", "fox_RMX3834.mk")
+    CHECK = "check_battery_config"
+
+    def test_battery_config_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_battery_config_rejects_missing_or_wrong_legacy_flag(self) -> None:
+        board = "BoardConfig.mk"
+        cases = (
+            (
+                "missing-flag",
+                lambda root: remove_lines(
+                    root / board, "TW_USE_LEGACY_BATTERY_SERVICES"
+                ),
+                "TW_USE_LEGACY_BATTERY_SERVICES is not set",
+            ),
+            (
+                "wrong-flag",
+                lambda root: replace_text(
+                    root / board,
+                    "TW_USE_LEGACY_BATTERY_SERVICES := true",
+                    "TW_USE_LEGACY_BATTERY_SERVICES := false",
+                ),
+                "TW_USE_LEGACY_BATTERY_SERVICES expected 'true'",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_battery_config_rejects_sc27xx_fgu_custom_path(self) -> None:
+        cases = (
+            (
+                "custom-sc27xx-fgu",
+                lambda root: append_text(
+                    root / "BoardConfig.mk",
+                    '\nTW_CUSTOM_BATTERY_PATH := '
+                    '"/sys/class/power_supply/sc27xx-fgu"\n',
+                ),
+                "must not point at sc27xx-fgu",
             ),
         )
         self.assertMutationFails(cases, "")
