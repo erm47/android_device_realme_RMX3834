@@ -1072,6 +1072,35 @@ def check_build_config(
             report.ok("%s points to %s" % (var, suffix))
 
 
+def check_battery_config(root: Path, report: Report) -> None:
+    """Require legacy battery services and reject the sc27xx-fgu percent node."""
+    assignments, _make_files = parse_make_files(root)
+    check_expected_literal(
+        report,
+        assignments,
+        "TW_USE_LEGACY_BATTERY_SERVICES",
+        "true",
+        "battery reporting",
+    )
+    custom_entries = values_of(assignments, "TW_CUSTOM_BATTERY_PATH")
+    bad = [
+        entry
+        for entry in custom_entries
+        if "sc27xx-fgu" in entry.clean_value().lower()
+    ]
+    if bad:
+        report.fail(
+            "TW_CUSTOM_BATTERY_PATH must not point at sc27xx-fgu (it reports "
+            "tenths of a percent, not percent); found %s"
+            % describe_values(bad)
+        )
+    else:
+        report.ok(
+            "TW_CUSTOM_BATTERY_PATH does not select sc27xx-fgu "
+            "(battery/capacity is the percent node)"
+        )
+
+
 def check_banned_tokens(root: Path, report: Report) -> None:
     """Scan build and overlay text files for stale tokens, ignoring comments."""
     files: List[Tuple[Path, bool]] = []
@@ -4767,6 +4796,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_prebuilts(root, report)
     assignments, _make_files = parse_make_files(root)
     check_build_config(root, assignments, report)
+    check_battery_config(root, report)
     check_banned_tokens(root, report)
     check_fstab_and_flags(root, report)
     check_xml_json(root, report)

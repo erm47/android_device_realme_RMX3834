@@ -208,6 +208,11 @@ TW_INPUT_BLACKLIST := "hbtp_vm"
 TWRP_INCLUDE_LOGCAT := true
 TARGET_USES_LOGD := true
 
+# Recovery lacks a registered android.hardware.health@2.0 IHealth, so use
+# legacy direct battery sysfs reads (/sys/class/power_supply/battery).
+# Do not set TW_CUSTOM_BATTERY_PATH: sc27xx-fgu reports tenths of a percent.
+TW_USE_LEGACY_BATTERY_SERVICES := true
+
 # OrangeFox-specific settings live in fox_RMX3834.mk; include them here so
 # build config dumps (used by OrangeFox_A12.sh) see them consistently.
 include $(DEVICE_PATH)/fox_RMX3834.mk
