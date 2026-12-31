@@ -4736,6 +4736,216 @@ def check_run16_boot_hal_provider(root: Path, report: Report) -> None:
         )
 
 
+def check_torch_flashlight_patch(root: Path, report: Report) -> None:
+    """Validate the RMX3834 SPRD raw torch patch tool, config and CI wiring."""
+    patch_tool = root / "tools" / "patch_flashlight.py"
+    if not patch_tool.is_file():
+        report.fail("torch patch tool missing: tools/patch_flashlight.py")
+    else:
+        patch_text = read_text_safe(patch_tool)
+        if patch_text is None:
+            report.fail("tools/patch_flashlight.py is unreadable or binary")
+        else:
+            try:
+                compile(patch_text, str(patch_tool), "exec")
+            except SyntaxError as exc:
+                report.fail(
+                    "tools/patch_flashlight.py has a Python syntax error: %s"
+                    % exc
+                )
+            else:
+                required_tool_markers = (
+                    "/sys/devices/virtual/misc/sprd_flash/test",
+                    "sprd_flashlight_write",
+                    r"0x0012\\n",
+                    r"0x0013\\n",
+                    "of_flash_on",
+                    "TWFunc::Path_Exists",
+                    "TWFunc::write_to_file",
+                )
+                missing_tool = [
+                    marker
+                    for marker in required_tool_markers
+                    if marker not in patch_text
+                ]
+                if missing_tool:
+                    report.fail(
+                        "tools/patch_flashlight.py missing torch protocol "
+                        "marker(s): %s" % ", ".join(missing_tool)
+                    )
+                else:
+                    report.ok(
+                        "tools/patch_flashlight.py is present, parses as "
+                        "Python and carries the SPRD raw torch protocol"
+                    )
+
+    test_file = root / "tests" / "test_patch_flashlight.py"
+    if not test_file.is_file():
+        report.fail(
+            "torch patch tests missing: tests/test_patch_flashlight.py"
+        )
+    else:
+        test_text = read_text_safe(test_file)
+        if test_text is None:
+            report.fail("tests/test_patch_flashlight.py is unreadable or binary")
+        else:
+            missing_coverage: List[str] = []
+            for marker in (
+                "0x0012",
+                "0x0013",
+                "sprd_flashlight_write",
+                "of_flash_on",
+                "path_two",
+                "--check",
+                "--dry-run",
+                "atomic",
+                "origin/fox_12.1:gui/action.cpp",
+            ):
+                if marker not in test_text:
+                    missing_coverage.append(marker)
+            if missing_coverage:
+                report.fail(
+                    "tests/test_patch_flashlight.py lacks coverage marker(s): "
+                    "%s" % ", ".join(missing_coverage)
+                )
+            else:
+                report.ok(
+                    "tests/test_patch_flashlight.py covers apply/idempotent/"
+                    "--check/--dry-run/atomic/upstream anchors and on/off/"
+                    "node-missing/generic-LED behavior"
+                )
+
+    assignments, _make_files = parse_make_files(root)
+    fox_entries = [
+        entry
+        for entry in values_of(assignments, "OF_FLASHLIGHT_ENABLE")
+        if entry.rel == "fox_RMX3834.mk"
+    ]
+    if [e.clean_value() for e in fox_entries] == ["1"]:
+        report.ok(
+            "fox_RMX3834.mk configures OF_FLASHLIGHT_ENABLE := 1"
+        )
+    else:
+        report.fail(
+            "fox_RMX3834.mk must configure OF_FLASHLIGHT_ENABLE := 1 "
+            "(found %s)" % describe_values(values_of(assignments, "OF_FLASHLIGHT_ENABLE"))
+        )
+    path_entries = [
+        entry
+        for entry in values_of(assignments, "OF_FL_PATH1")
+        if entry.rel == "fox_RMX3834.mk"
+    ]
+    expected_node = "/sys/devices/virtual/misc/sprd_flash/test"
+    if [e.clean_value() for e in path_entries] == [expected_node]:
+        report.ok(
+            "fox_RMX3834.mk sets OF_FL_PATH1 := %s" % expected_node
+        )
+    else:
+        report.fail(
+            "fox_RMX3834.mk must set OF_FL_PATH1 := %s (found %s)"
+            % (expected_node, describe_values(values_of(assignments, "OF_FL_PATH1")))
+        )
+
+    build_script = root / "ci" / "build_orangefox.sh"
+    if not build_script.is_file():
+        report.fail(
+            "torch patch build wiring missing: ci/build_orangefox.sh"
+        )
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            report.fail("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            missing_wiring: List[str] = []
+            for marker in (
+                "tools/patch_flashlight.py",
+                'python3 "$patch_tool" "$upstream"',
+                'python3 "$patch_tool" --check "$upstream"',
+                "FLASHLIGHT_PATCHED.txt",
+                "static int sprd_flashlight_write(",
+                'path_one == "%s"' % expected_node,
+                r'value = "0x0012\n"',
+                r'value = "0x0013\n"',
+                'fl_used == "0" ? "1" : "0"',
+                "of_flash_on",
+                "torch_flashlight_patch",
+            ):
+                if marker not in build_active:
+                    missing_wiring.append(marker)
+            if build_active.count("patch_flashlight") < 2:
+                missing_wiring.append("patch_flashlight definition and call")
+            if (
+                "patch_graphics_drm\n  patch_flashlight\n"
+                "  prepare_workspace_stubs"
+                not in build_active
+            ):
+                missing_wiring.append(
+                    "patch_flashlight called after sync and before build"
+                )
+            if missing_wiring:
+                report.fail(
+                    "ci/build_orangefox.sh lacks torch flashlight wiring: %s"
+                    % ", ".join(missing_wiring)
+                )
+            else:
+                report.ok(
+                    "ci/build_orangefox.sh applies and --check verifies "
+                    "tools/patch_flashlight.py after sync before build, "
+                    "verifies markers and records FLASHLIGHT_PATCHED.txt/"
+                    "torch_flashlight_patch"
+                )
+
+    github_ci = root / ".github" / "workflows" / "build-orangefox.yml"
+    if not github_ci.is_file():
+        report.fail(
+            "torch patch GitHub workflow missing: "
+            ".github/workflows/build-orangefox.yml"
+        )
+    else:
+        github_text = read_text_safe(github_ci)
+        if github_text is None:
+            report.fail(
+                ".github/workflows/build-orangefox.yml is unreadable or binary"
+            )
+        else:
+            github_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in github_text.splitlines()
+            )
+            missing_github: List[str] = []
+            for marker in (
+                "Apply audited RMX3834 flashlight gui/action.cpp patch",
+                "tools/patch_flashlight.py",
+                'python3 "$patch_tool" "$upstream"',
+                'python3 "$patch_tool" --check "$upstream"',
+                "FLASHLIGHT_PATCHED.txt",
+                "static int sprd_flashlight_write(",
+                'path_one == "%s"' % expected_node,
+                r'value = "0x0012\n"',
+                r'value = "0x0013\n"',
+                'fl_used == "0" ? "1" : "0"',
+                "of_flash_on",
+                "workspace/bootable/recovery/gui/action.cpp",
+            ):
+                if marker not in github_active:
+                    missing_github.append(marker)
+            if missing_github:
+                report.fail(
+                    ".github/workflows/build-orangefox.yml lacks torch "
+                    "flashlight patch wiring: %s" % ", ".join(missing_github)
+                )
+            else:
+                report.ok(
+                    ".github/workflows/build-orangefox.yml applies and "
+                    "--check verifies the flashlight patch before the build, "
+                    "verifies markers and writes FLASHLIGHT_PATCHED.txt"
+                )
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 
@@ -4781,6 +4991,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run14_prop_override(root, report)
     check_run15_boot_hal(root, report)
     check_run16_boot_hal_provider(root, report)
+    check_torch_flashlight_patch(root, report)
 
     print(
         "\nSummary: %d passed, %d failed, %d warning(s)"

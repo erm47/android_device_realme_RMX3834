@@ -7,7 +7,8 @@ overrides/policy overlays, ueventd syntax, DRM audit/guard coverage/build
 wiring, run-12 linker config/service env/SELinux/boot AIDL/audit/replacement
 guards, run-14 KEYMINT_PATCHLEVEL_OVERRIDES contract/test/audit/build
 guards, run-15 boot-HAL boot-compat prepare/rc/test/audit/build guards,
-run-16 stock SPRD wrapper/rc/hwservice label/audit/build/CI guards, and the
+run-16 stock SPRD wrapper/rc/hwservice label/audit/build/CI guards, the
+RMX3834 flashlight patch tool/config/build/CI guards, and the
 CLI root error path.  Every test copies the relevant repository files into
 a temporary fixture and mutates only that copy.
 """
@@ -2018,6 +2019,174 @@ class ValidateStaticRun16BootHalTests(Run11ValidatorTestCase):
                 ),
                 "workflow payload verification missing "
                 "android.hardware.boot@1.0-impl-1.2.so",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticTorchFlashlightTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "tools/patch_flashlight.py",
+        "tests/test_patch_flashlight.py",
+        "fox_RMX3834.mk",
+        "ci/build_orangefox.sh",
+        ".github/workflows/build-orangefox.yml",
+    )
+    CHECK = "check_torch_flashlight_patch"
+
+    def test_torch_flashlight_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_torch_flashlight_rejects_tool_and_test_errors(self) -> None:
+        tool = "tools/patch_flashlight.py"
+        tests = "tests/test_patch_flashlight.py"
+        cases = (
+            (
+                "missing-tool",
+                lambda root: (root / tool).unlink(),
+                "torch patch tool missing: tools/patch_flashlight.py",
+            ),
+            (
+                "missing-tool-marker",
+                lambda root: replace_text(
+                    root / tool,
+                    "0x0012",
+                    "0x0099",
+                ),
+                "missing torch protocol marker(s)",
+            ),
+            (
+                "syntax-error-tool",
+                lambda root: append_text(root / tool, "\nif True print('x')\n"),
+                "has a Python syntax error",
+            ),
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "torch patch tests missing: tests/test_patch_flashlight.py",
+            ),
+            (
+                "missing-test-coverage",
+                lambda root: replace_text(
+                    root / tests,
+                    "origin/fox_12.1:gui/action.cpp",
+                    "upstream action.cpp",
+                ),
+                "lacks coverage marker(s): origin/fox_12.1:gui/action.cpp",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_torch_flashlight_rejects_makefile_config_errors(self) -> None:
+        fox = "fox_RMX3834.mk"
+        cases = (
+            (
+                "flashlight-disabled",
+                lambda root: replace_text(
+                    root / fox,
+                    "OF_FLASHLIGHT_ENABLE := 1",
+                    "OF_FLASHLIGHT_ENABLE := 0",
+                ),
+                "must configure OF_FLASHLIGHT_ENABLE := 1",
+            ),
+            (
+                "wrong-marker-path",
+                lambda root: replace_text(
+                    root / fox,
+                    "OF_FL_PATH1 := /sys/devices/virtual/misc/sprd_flash/test",
+                    "OF_FL_PATH1 := /sys/class/leds/flashlight",
+                ),
+                "must set OF_FL_PATH1 := "
+                "/sys/devices/virtual/misc/sprd_flash/test",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_torch_flashlight_rejects_build_wiring_errors(self) -> None:
+        build = "ci/build_orangefox.sh"
+        cases = (
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "torch patch build wiring missing: ci/build_orangefox.sh",
+            ),
+            (
+                "missing-patch-call-order",
+                lambda root: replace_text(
+                    root / build,
+                    "  patch_graphics_drm\n"
+                    "  patch_flashlight\n"
+                    "  prepare_workspace_stubs",
+                    "  patch_graphics_drm\n"
+                    "  prepare_workspace_stubs",
+                ),
+                "patch_flashlight called after sync and before build",
+            ),
+            (
+                "missing-marker-check",
+                lambda root: replace_text(
+                    root / build,
+                    "static int sprd_flashlight_write(",
+                    "static int sprd_flashlight_missing(",
+                ),
+                "static int sprd_flashlight_write(",
+            ),
+            (
+                "missing-artifact",
+                lambda root: replace_text(
+                    root / build,
+                    "FLASHLIGHT_PATCHED.txt",
+                    "FLASHLIGHT_OTHER.txt",
+                ),
+                "FLASHLIGHT_PATCHED.txt",
+            ),
+            (
+                "missing-summary",
+                lambda root: replace_text(
+                    root / build,
+                    "torch_flashlight_patch:",
+                    "torch_other:",
+                ),
+                "torch_flashlight_patch",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_torch_flashlight_rejects_github_workflow_errors(self) -> None:
+        workflow = ".github/workflows/build-orangefox.yml"
+        cases = (
+            (
+                "missing-workflow",
+                lambda root: (root / workflow).unlink(),
+                "torch patch GitHub workflow missing: "
+                ".github/workflows/build-orangefox.yml",
+            ),
+            (
+                "missing-apply-step",
+                lambda root: replace_text(
+                    root / workflow,
+                    "Apply audited RMX3834 flashlight gui/action.cpp patch",
+                    "Apply other patch",
+                ),
+                "Apply audited RMX3834 flashlight gui/action.cpp patch",
+            ),
+            (
+                "missing-workflow-artifact",
+                lambda root: replace_text(
+                    root / workflow,
+                    "FLASHLIGHT_PATCHED.txt",
+                    "FLASHLIGHT_OTHER.txt",
+                ),
+                "FLASHLIGHT_PATCHED.txt",
+            ),
+            (
+                "missing-workflow-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    'value = "0x0012\\n"',
+                    'value = "0x0012"',
+                ),
+                "0x0012",
             ),
         )
         self.assertMutationFails(cases, "")

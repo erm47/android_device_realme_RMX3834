@@ -99,12 +99,15 @@ T612).
   The next manual `build-orangefox` GitLab CI job (`ci/build_orangefox.sh`)
   defaults `RUN_NUMBER` to `16`, applies the audited run-8
   `minuitwrp/graphics_drm.cpp` patch (`tools/patch_graphics_drm.py`, with the
-  run-11 `update_plane_fb()` blank-state guard), ships the expanded
-  diagnostic payload (misc slots `0x80000`–`0xE0000`) and includes the run-11
-  VINTF/SELinux/init/ueventd, run-12
+  run-11 `update_plane_fb()` blank-state guard) and the RMX3834 raw SPRD
+  flashlight `gui/action.cpp` patch (`tools/patch_flashlight.py`), ships the
+  expanded diagnostic payload (misc slots `0x80000`–`0xE0000`) and includes
+  the run-11 VINTF/SELinux/init/ueventd, run-12
   linker-config/service-env/SELinux/boot-AIDL, run-14 patchlevel override
   run-15 boot HAL compatibility overlay and run-16 stock SPRD boot wrapper,
-  rc and hwservice label. Run-14 is built and hardware-tested (KeyMint `-33`
+  rc and hwservice label. The flashlight raw node protocol was user-tested via
+  recovery ADB; the integrated OrangeFox UI toggle is not yet hardware-tested.
+  Run-14 is built and hardware-tested (KeyMint `-33`
   resolved; the UI stalled at the OrangeFox splash waiting on
   `IBootControl`); run-15 was built and hardware-tested (boot-compat libs
   loaded, but the AOSP wrapper rejected the stock SPRD descriptor and the
@@ -1049,17 +1052,26 @@ two failures.
   (`if (current_blank_state) return;`), covered in
   `tests/test_patch_graphics_drm.py`; rationale is in
   `recovery/DRM_UI_AUDIT.md`.
+- **Flashlight:** `fox_RMX3834.mk` sets `OF_FLASHLIGHT_ENABLE := 1` and
+  `OF_FL_PATH1 := /sys/devices/virtual/misc/sprd_flash/test`;
+  `tools/patch_flashlight.py` patches upstream `gui/action.cpp` so the marker
+  path writes the user-verified raw SPRD node protocol (`"0x0012\n"` on,
+  `"0x0013\n"` off) using `of_flash_on` (see
+  [RMX3834 flashlight raw SPRD node patch](#rmx3834-flashlight-raw-sprd-node-patch)).
 - **Validation/CI:** `ci/validate_static.py` enforces all of the above
-  fail-closed (the validator now has 127 checks total including run-12,
-  run-14, run-15 and run-16); `ci/build_orangefox.sh` also requires the
-  `if (current_blank_state)` marker in patched `graphics_drm.cpp` and records
-  `drm_blank_state_guard`, `run11_vintf_selinux_ueventd_overlay`,
+  fail-closed (the validator now has 133 checks total including run-12,
+  run-14, run-15, run-16 and flashlight patch wiring);
+  `ci/build_orangefox.sh` also requires the `if (current_blank_state)` marker
+  in patched `graphics_drm.cpp` and records `drm_blank_state_guard`,
+  `run11_vintf_selinux_ueventd_overlay`,
   `run12_linkerconfig_env_selinux_boot_overlay`,
   `run14_patchlevel_prop_override`,
   `run14_patchlevel_prop_override_verify`, `run15_boot_hal_overlay`,
-  `run15_boot_hal_compat_verify`, `run16_boot_hal_provider` and
-  `run16_boot_hal_verify` in `artifacts/BUILD_SUMMARY.txt`, plus the
-  guard marker in `GRAPHICS_DRM_PATCHED.txt`.
+  `run15_boot_hal_compat_verify`, `run16_boot_hal_provider`,
+  `run16_boot_hal_verify` and `torch_flashlight_patch` in
+  `artifacts/BUILD_SUMMARY.txt`, plus the guard marker in
+  `GRAPHICS_DRM_PATCHED.txt` and flashlight markers in
+  `FLASHLIGHT_PATCHED.txt`.
 
 ### Hardware validation status
 
@@ -1103,8 +1115,13 @@ two failures.
 - Vibrator: `/sys/class/timed_output/vibrator/enable` is absent and
   `sc27xx-vibra` registers input FF; the fix belongs in OrangeFox
   `events.cpp`, outside this device tree.
-- Torch: the OCP8137 flash driver exposes no LED-class node and the OrangeFox
-  torch path is unproven; do not guess a sysfs path.
+- Torch: the OCP8137 flash driver exposes no LED-class torch node. The raw
+  SPRD flash test node `/sys/devices/virtual/misc/sprd_flash/test`
+  (`"0x0012\n"` on, `"0x0013\n"` off) was user-tested via recovery ADB;
+  `tools/patch_flashlight.py` integrates it into OrangeFox `flashlightImpl`
+  via `OF_FL_PATH1`/`of_flash_on`. The integrated OrangeFox UI torch toggle on
+  RMX3834 is **not yet hardware-tested**, and `"0x0817"` showed no observable
+  change so brightness is not implemented. Do not guess other sysfs paths.
 - Touch "jank": the run-10 fastboot-path log (built Mon Dec 28 10:09:15 2026)
   showed janky touch/theme/vibrator; the touch driver initializes cleanly and
   the cause is unproven; reassess after a hardware test of the run-11
@@ -1135,7 +1152,7 @@ two failures.
 ### GitLab CI usage and capacity
 
 The automatic `validate` job is untagged and runs on the small free GitLab.com
-runner with the fail-closed unit, compile, shell and static checks (now 127
+runner with the fail-closed unit, compile, shell and static checks (now 133
 validator checks). The `build-orangefox` job remains manual-only
 (`RUN_NUMBER=16`, `RUN_ATTEMPT=1` by default), publishes `artifacts/` for 14
 days, and is tagged `saas-linux-xlarge-amd64`: the GitLab.com hosted Linux
@@ -1225,8 +1242,8 @@ gatekeeper Trusty `err=110` remains unresolved.
 - Static validator: `ci/validate_static.py` requires the run-12 linker export,
   keymint/gatekeeper `seclabel` plus vendor-first `setenv`, both boot AIDL
   service blocks `disabled`, audit section 15, and no sepolicy/libc++
-  replacement (now 127 checks total including run-14, run-15 and run-16,
-  0 failed, 1 expected warning locally).
+  replacement (now 133 checks total including run-14, run-15, run-16 and
+  flashlight patch wiring, 0 failed, 1 expected warning locally).
 - `ci/build_orangefox.sh` requires the run-12 overlay files/content while
   collecting artifacts and records
   `run12_linkerconfig_env_selinux_boot_overlay` in
@@ -1514,6 +1531,55 @@ validated; it has **not** been built or hardware-tested.
   `No match for interface`, `cp_needsCheckpoint()` returns, `/data` mounts
   and the OrangeFox UI loads; gatekeeper `err=110` (missing TAM loader) is
   unchanged and unresolved.
+
+## RMX3834 flashlight raw SPRD node patch
+
+RMX3834 exposes no LED-class torch node, so upstream OrangeFox
+`flashlightImpl()` (which expects `<path>/brightness` and
+`<path>/max_brightness`) prints `"Flashlight file not found!"` for the
+configured path. The SPRD flash test node
+`/sys/devices/virtual/misc/sprd_flash/test` (also reachable via
+`/sys/class/misc/sprd_flash/test`, mode `0600 root:root`, SELinux
+`sysfs:s0`; the upstream recovery sepolicy is permissive) was user-verified
+via recovery ADB: writing `"0x0012\n"` turns the torch on and writing
+`"0x0013\n"` turns it off. Writing `"0x0817"` produced no observable change,
+so brightness control is not implemented.
+
+- **Configuration:** `fox_RMX3834.mk` sets
+  `OF_FLASHLIGHT_ENABLE := 1` and
+  `OF_FL_PATH1 := /sys/devices/virtual/misc/sprd_flash/test`. Upstream
+  `data.cpp` maps these to `of_fl_path_1`, `of_fl_path_2` and `of_flash_on`
+  for `flashlightImpl()`.
+- **Patch:** `tools/patch_flashlight.py` deterministically patches upstream
+  `fox_12.1` `bootable/recovery/gui/action.cpp` at exact anchors. It inserts
+  `sprd_flashlight_write()`, which checks `TWFunc::Path_Exists(node)`, writes
+  `"0x0012\n"` when `of_flash_on` is `"0"` and `"0x0013\n"` otherwise, and
+  logs a warning without crashing if the node is missing or the write fails.
+  In `flashlightImpl()`, the exact marker path takes this branch and updates
+  `of_flash_on` only after a successful write; the upstream
+  `<path>/brightness`+`max_brightness` handling and the `OF_FL_PATH2` generic
+  LED path are left unchanged. The tool is idempotent, supports `--check` and
+  `--dry-run`, preserves file mode, writes atomically and fails closed on
+  missing/ambiguous anchors or partial patch state.
+- **Build wiring:** the next manual `build-orangefox` run
+  (`ci/build_orangefox.sh` and the retained GitHub workflow) applies the tool
+  after source sync and before the build, verifies the patched markers and
+  `--check`, fails closed otherwise, and records before/after SHA-256 and
+  markers in `artifacts/FLASHLIGHT_PATCHED.txt`. `BUILD_SUMMARY.txt` records
+  `torch_flashlight_patch`; `.gitlab-ci.yml` uploads `artifacts/`.
+- **Tests/validator:** `tests/test_patch_flashlight.py` covers
+  apply/idempotency/`--check`/`--dry-run`, missing/ambiguous anchors,
+  malformed source, atomic failure leaving the original untouched, exact
+  anchors against upstream `origin/fox_12.1:gui/action.cpp`, the on/off magic
+  strings and trailing newline, `of_flash_on` state toggle, missing-node and
+  write-failure paths, and unchanged generic LED/`OF_FL_PATH2` behavior.
+  `ci/validate_static.py` enforces the tool contract, `fox_RMX3834.mk`
+  markers and build/workflow wiring; `tests/test_validate_static.py` adds
+  `ValidateStaticTorchFlashlightTests` mutation fixtures.
+- **Hardware status:** the raw node protocol was user-tested via recovery ADB
+  (`"0x0012\n"` on, `"0x0013\n"` off); the integrated OrangeFox UI torch
+  toggle on RMX3834 is **not yet hardware-tested**. `"0x0817"` brightness
+  control is not implemented.
 
 ## GitLab CI
 
@@ -1939,12 +2005,13 @@ build/hardware testing.
 ## Local verification commands
 
 Run from the device tree root. On the maintainer host (without the `lz4` CLI
-or `g++`), `ci/validate_static.py` reports **127 passed, 0 failed, 1 warning**
+or `g++`), `ci/validate_static.py` reports **133 passed, 0 failed, 1 warning**
 (the warning is the intentionally optional absent
 `issue_atomic/graphics_drm.cpp`); `tests/test_validate_static.py` reports
-**43 tests OK** and `tests/test_ramdisk_tools.py` reports **27 tests OK (2
-skipped)**. Full `discover` reports **108 tests OK (23 skipped)** — the skips
-are tests requiring the unavailable `lz4` binary. The
+**48 tests OK**, `tests/test_patch_flashlight.py` reports **12 tests OK (1
+skipped: g++ stub unavailable)** and `tests/test_ramdisk_tools.py` reports
+**27 tests OK (2 skipped)**. Full `discover` reports **125 tests OK (24
+skipped)** — the skips require the unavailable `lz4` or `g++` compiler. The
 `tests/test_verify_diag_image.py` synthetic stock fixture supplies synthetic
 stock `libc++.so`/`libbase.so` for run-15 prepare. The recorded run-7 local
 verifier fix passed 9/9.

@@ -41,6 +41,14 @@ name: Build OrangeFox Recovery (RMX3834)
 # error-path bugs (double drmModeFreeResources, NULL dereferences) and has no
 # RMX3834 validation evidence, so it is intentionally NOT copied or applied by
 # this workflow.
+#
+# flashlight: the upstream OrangeFox fox_12.1 bootable/recovery/gui/action.cpp
+# is patched in CI by tools/patch_flashlight.py so the configured marker path
+# /sys/devices/virtual/misc/sprd_flash/test writes the raw SPRD flash test
+# node protocol ("0x0012\n" on, "0x0013\n" off) using of_flash_on.
+# fox_RMX3834.mk sets OF_FLASHLIGHT_ENABLE := 1 and OF_FL_PATH1 to that node.
+# The raw node protocol was user-tested via recovery ADB; the integrated
+# OrangeFox UI torch toggle is not yet hardware-tested.
 
 env:
   # Internal build numbering (keep aligned with .gitlab-ci.yml / README.md).
@@ -347,6 +355,7 @@ jobs:
           for required in \
             "$GITHUB_WORKSPACE/workspace/build/envsetup.sh" \
             "$GITHUB_WORKSPACE/workspace/bootable/recovery/minuitwrp/graphics_drm.cpp" \
+            "$GITHUB_WORKSPACE/workspace/bootable/recovery/gui/action.cpp" \
             "$GITHUB_WORKSPACE/workspace/vendor/recovery/OrangeFox_A12.sh" \
             "$GITHUB_WORKSPACE/workspace/vendor/twrp"; do
             if [ ! -e "$required" ]; then
@@ -553,6 +562,56 @@ jobs:
             echo "::warning::issue_atomic/graphics_drm.cpp exists in the device tree but is NOT copied or applied; the audited run-8 patch edits upstream minuitwrp/graphics_drm.cpp instead."
           fi
 
+      - name: Apply audited RMX3834 flashlight gui/action.cpp patch
+        run: |
+          set -euo pipefail
+          upstream="$GITHUB_WORKSPACE/workspace/bootable/recovery/gui/action.cpp"
+          if [ ! -s "$upstream" ]; then
+            echo "::error::Synced OrangeFox tree is missing gui/action.cpp"
+            exit 1
+          fi
+          patch_tool="$GITHUB_WORKSPACE/tools/patch_flashlight.py"
+          if [ ! -f "$patch_tool" ]; then
+            patch_tool="$GITHUB_WORKSPACE/workspace/device/realme/RMX3834/tools/patch_flashlight.py"
+          fi
+          if [ ! -f "$patch_tool" ]; then
+            echo "::error::tools/patch_flashlight.py not found in the checked-out device tree"
+            exit 1
+          fi
+          artifacts_dir="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$artifacts_dir"
+          before=$(sha256sum "$upstream" | awk '{print $1}')
+          echo "action.cpp SHA-256 before patch: $before"
+          python3 "$patch_tool" "$upstream"
+          after=$(sha256sum "$upstream" | awk '{print $1}')
+          echo "action.cpp SHA-256 after patch:  $after"
+          for marker in \
+            'static int sprd_flashlight_write(' \
+            'path_one == "/sys/devices/virtual/misc/sprd_flash/test"' \
+            'value = "0x0012\n"' \
+            'value = "0x0013\n"' \
+            'fl_used == "0" ? "1" : "0"'; do
+            if ! grep -qF "$marker" "$upstream"; then
+              echo "::error::Patched gui/action.cpp missing expected marker: $marker"
+              exit 1
+            fi
+          done
+          if ! python3 "$patch_tool" --check "$upstream"; then
+            echo "::error::Patched gui/action.cpp failed --check verification"
+            exit 1
+          fi
+          {
+            echo "gui/action.cpp patched with tools/patch_flashlight.py"
+            echo "upstream: $upstream"
+            echo "patch_tool: $patch_tool"
+            echo "sha256_before: $before"
+            echo "sha256_after: $after"
+            echo "markers:"
+            grep -nE 'sprd_flashlight_write|sprd_flash/test|0x0012|0x0013|fl_used == "0"' "$upstream" | sed 's/^/  /'
+            echo "sprd_torch_protocol: on=0x0012\\n off=0x0013\\n state=of_flash_on"
+            echo "path_two_generic_led_unchanged: yes"
+          } > "$artifacts_dir/FLASHLIGHT_PATCHED.txt"
+
       - name: Prepare build tree stubs and locate tools
         env:
           HAS_REFERENCE: ${{ steps.reference_vendor_boot.outputs.path != '' }}
@@ -561,6 +620,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/workspace"
           test -s build/envsetup.sh
           test -s bootable/recovery/minuitwrp/graphics_drm.cpp
+          test -s bootable/recovery/gui/action.cpp
           test -f vendor/recovery/OrangeFox_A12.sh
           # OrangeFox's patched build/envsetup.sh sources
           # vendor/twrp/build/envsetup.sh; the TWRP vendor tree may not ship it.
@@ -1151,6 +1211,14 @@ jobs:
           test-key or unsigned/hash-only at best; stock private keys are
           unavailable. The run-8 build and diagnostic payload have not been
           tested on a physical RMX3834.
+
+          Note: bootable/recovery/gui/action.cpp is patched in CI by
+          tools/patch_flashlight.py so the configured marker path
+          /sys/devices/virtual/misc/sprd_flash/test toggles the raw SPRD flash
+          test node (0x0012 newline on, 0x0013 newline off) using of_flash_on
+          and fox_RMX3834.mk sets OF_FLASHLIGHT_ENABLE := 1 and OF_FL_PATH1.
+          The raw node protocol was user-tested via recovery ADB; the
+          integrated OrangeFox UI torch toggle is not yet hardware-tested.
 
           Note: minuitwrp/graphics_drm.cpp is patched in CI by
           tools/patch_graphics_drm.py with the audited RMX3834 run-8 DRM fix
