@@ -3266,7 +3266,7 @@ class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
 class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (
         "recovery/root/vendor/bin/sprdstorageproxyd",
-        "recovery/root/vendor/lib64/prodproxy/libbase.so",
+        "recovery/root/system/lib64/prodproxy/libbase.so",
         "recovery/root/system/etc/ld.config.txt",
         "recovery/root/vendor/etc/init/storageproxyd_recovery.rc",
         "recovery/root/system/bin/rmx3834-prodnv-setup.sh",
@@ -3281,13 +3281,14 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
         "recovery/OVERLAY_AUDIT.md",
         "README.md",
         "AGENTS.md",
+        "tools/prepare_recovery.py",
         "ci/build_orangefox.sh",
         ".github/workflows/build-orangefox.yml",
     )
     CHECK = "check_stage2_prodnv_proxy"
     PROXY = "recovery/root/vendor/bin/sprdstorageproxyd"
-    LIBBASE = "recovery/root/vendor/lib64/prodproxy/libbase.so"
-    LIBBASE_DIR = "recovery/root/vendor/lib64/prodproxy"
+    LIBBASE = "recovery/root/system/lib64/prodproxy/libbase.so"
+    LIBBASE_DIR = "recovery/root/system/lib64/prodproxy"
     LD_CONFIG = "recovery/root/system/etc/ld.config.txt"
     RC = "recovery/root/vendor/etc/init/storageproxyd_recovery.rc"
     HELPER = "recovery/root/system/bin/rmx3834-prodnv-setup.sh"
@@ -3495,7 +3496,7 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 "missing-setenv",
                 lambda root: replace_text(
                     root / rc,
-                    "    setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:"
+                    "    setenv LD_LIBRARY_PATH /system/lib64/prodproxy:"
                     "/vendor/lib64:/vendor/lib64/hw:/system/lib64\n",
                     "",
                 ),
@@ -3506,9 +3507,9 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 lambda root: replace_text(
                     root / rc,
                     "    seclabel u:r:recovery:s0\n"
-                    "    setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:"
+                    "    setenv LD_LIBRARY_PATH /system/lib64/prodproxy:"
                     "/vendor/lib64:/vendor/lib64/hw:/system/lib64\n",
-                    "    setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:"
+                    "    setenv LD_LIBRARY_PATH /system/lib64/prodproxy:"
                     "/vendor/lib64:/vendor/lib64/hw:/system/lib64\n"
                     "    seclabel u:r:recovery:s0\n",
                 ),
@@ -3518,7 +3519,7 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 "setenv-without-prodproxy",
                 lambda root: replace_text(
                     root / rc,
-                    "setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:"
+                    "setenv LD_LIBRARY_PATH /system/lib64/prodproxy:"
                     "/vendor/lib64:/vendor/lib64/hw:/system/lib64",
                     "setenv LD_LIBRARY_PATH "
                     "/vendor/lib64:/vendor/lib64/hw:/system/lib64",
@@ -3563,6 +3564,12 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
     def test_stage2_rejects_scope_fallback_and_board_errors(self) -> None:
         board = self.BOARD
         common = self.COMMON
+
+        def add_legacy_symlink(root: Path) -> None:
+            link = root / "recovery/root/vendor/lib64/prodproxy"
+            link.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink("/system/lib64/prodproxy", link)
+
         cases = (
             (
                 "common-restores-productinfo-mkdir",
@@ -3610,6 +3617,35 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 "forbidden global/extra libbase.so path",
             ),
             (
+                "legacy-vendor-libbase-file",
+                lambda root: write_file(
+                    root / "recovery/root/vendor/lib64/prodproxy/libbase.so",
+                    "x",
+                ),
+                "forbidden legacy vendor prodproxy path",
+            ),
+            (
+                "legacy-vendor-prodproxy-empty-dir",
+                lambda root: (
+                    root / "recovery/root/vendor/lib64/prodproxy"
+                ).mkdir(parents=True),
+                "forbidden legacy vendor prodproxy path",
+            ),
+            (
+                "legacy-vendor-prodproxy-symlink",
+                add_legacy_symlink,
+                "forbidden legacy vendor prodproxy path",
+            ),
+            (
+                "legacy-vendor-path-in-rc",
+                lambda root: append_text(
+                    root / board,
+                    "\nservice vendor.other /bin/true\n"
+                    "    setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy\n",
+                ),
+                "forbidden legacy vendor prodproxy path in rc",
+            ),
+            (
                 "extra-prodproxy-file",
                 lambda root: write_file(
                     root / self.LIBBASE_DIR / "libc++.so",
@@ -3633,7 +3669,7 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 "ld-config-prodproxy",
                 lambda root: append_text(
                     root / self.LD_CONFIG,
-                    "namespace.prodproxy.search.paths = /vendor/lib64/prodproxy\n",
+                    "namespace.prodproxy.search.paths = /system/lib64/prodproxy\n",
                 ),
                 "must not add a prodproxy linker path/namespace",
             ),
@@ -3642,7 +3678,7 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 lambda root: append_text(
                     root / board,
                     "\nservice vendor.other /bin/true\n"
-                    "    setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy\n",
+                    "    setenv LD_LIBRARY_PATH /system/lib64/prodproxy\n",
                 ),
                 "forbidden per-service prodproxy LD path outside",
             ),
@@ -3738,6 +3774,16 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 "test_stock_vndk33_libbase_overlay_exact",
             ),
             (
+                "missing-maps-gate-test-marker",
+                lambda root: replace_text(
+                    root / tests,
+                    "test_hardware_pre_pin_gate_requires_rootfs_libbase_mapping",
+                    "test_other",
+                ),
+                "Stage 2 tests lack coverage marker(s): "
+                "test_hardware_pre_pin_gate_requires_rootfs_libbase_mapping",
+            ),
+            (
                 "missing-audit-section",
                 lambda root: replace_text(root / audit, heading, "## 21. Other"),
                 "Stage 2 audit section 21 missing or mistitled",
@@ -3746,8 +3792,26 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 "incomplete-audit-section",
                 lambda root: replace_text(
                     root / audit,
-                    "vendor/lib64/prodproxy/libbase.so",
+                    "system/lib64/prodproxy/libbase.so",
                     "vendor/lib64/other/libbase.so",
+                ),
+                "Stage 2 audit section 21 is incomplete",
+            ),
+            (
+                "missing-audit-maps-gate-marker",
+                lambda root: replace_text(
+                    root / audit,
+                    "STAGE2_LIBBASE_MAPS_COMMAND",
+                    "OTHER_MAPS_COMMAND",
+                ),
+                "Stage 2 audit section 21 is incomplete",
+            ),
+            (
+                "missing-audit-legacy-marker",
+                lambda root: replace_text(
+                    root / audit,
+                    "vendor/lib64/prodproxy",
+                    "vendor/lib64/other",
                 ),
                 "Stage 2 audit section 21 is incomplete",
             ),
@@ -3771,7 +3835,7 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 "missing-agents-libbase-marker",
                 lambda root: replace_text(
                     root / "AGENTS.md",
-                    "setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:"
+                    "setenv LD_LIBRARY_PATH /system/lib64/prodproxy:"
                     "/vendor/lib64:/vendor/lib64/hw:/system/lib64",
                     "setenv LD_LIBRARY_PATH /vendor/lib64:/system/lib64",
                 ),
@@ -3808,6 +3872,35 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 ),
                 "Stage 2 build wiring invalid: missing marker "
                 "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9",
+            ),
+            (
+                "missing-build-maps-gate-marker",
+                lambda root: replace_text(
+                    root / build,
+                    "stage2_libbase_maps_gate:",
+                    "other_libbase_maps_gate:",
+                ),
+                "Stage 2 build wiring invalid: missing marker "
+                "stage2_libbase_maps_gate:",
+            ),
+            (
+                "missing-prepare-recovery-marker",
+                lambda root: replace_text(
+                    root / "tools/prepare_recovery.py",
+                    'PRODPROXY_REL = "system/lib64/prodproxy"',
+                    'PRODPROXY_REL = "system/lib64/other"',
+                ),
+                "Stage 2 prepare_recovery.py prodproxy rootfs contract failed: "
+                "missing marker PRODPROXY_REL",
+            ),
+            (
+                "missing-prepare-legacy-guard",
+                lambda root: replace_text(
+                    root / "tools/prepare_recovery.py",
+                    "if _is_legacy_prodproxy_path(rel):",
+                    "if False:",
+                ),
+                "legacy vendor prodproxy path must be protected",
             ),
             (
                 "missing-workflow",
@@ -3852,11 +3945,11 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                 "missing-workflow-libbase-path",
                 lambda root: replace_text(
                     root / workflow,
-                    "vendor/lib64/prodproxy/libbase.so",
-                    "vendor/lib64/prodproxy/other.so",
+                    "system/lib64/prodproxy/libbase.so",
+                    "system/lib64/prodproxy/other.so",
                 ),
                 "workflow payload verification missing "
-                "vendor/lib64/prodproxy/libbase.so",
+                "system/lib64/prodproxy/libbase.so",
             ),
             (
                 "missing-workflow-cannot-link",
@@ -3864,6 +3957,25 @@ class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
                     root / workflow, "CANNOT LINK", "link failure"
                 ),
                 "workflow payload verification missing CANNOT LINK",
+            ),
+            (
+                "missing-workflow-legacy-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "LEGACY_LIBBASE_REL",
+                    "OTHER_LEGACY",
+                ),
+                "workflow payload verification missing LEGACY_LIBBASE_REL",
+            ),
+            (
+                "missing-workflow-rootfs-maps-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "rootfs /system/lib64/prodproxy/libbase.so",
+                    "other /system/lib64/prodproxy/libbase.so",
+                ),
+                "workflow payload verification missing "
+                "rootfs /system/lib64/prodproxy/libbase.so",
             ),
         )
         self.assertMutationFails(cases, "")

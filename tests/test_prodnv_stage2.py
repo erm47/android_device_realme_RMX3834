@@ -6,11 +6,13 @@ stock ``sprdstorageproxyd`` binary, a recovery-only ``storageproxyd_recovery.rc`
 defining disabled helper/proxy services, the fail-closed root helper
 ``rmx3834-prodnv-setup.sh`` that mounts real prodNV at ``/mnt/vendor``, verifies
 ``productinfo/sprd_ss`` on that mount and starts only ``vendor.prodproxy``, and
-the byte-identical stock VNDK33 ``libbase.so`` in the isolated
-``vendor/lib64/prodproxy/`` directory used only by ``vendor.prodproxy`` through
-its service-local ``LD_LIBRARY_PATH``.  These tests also guard removal of the
-rootfs ``mkdir`` fallback, the unchanged ``ld.config.txt``/global libraries and
-the board/common/Stage 1 invariants.
+the byte-identical stock VNDK33 ``libbase.so`` in the isolated rootfs
+``system/lib64/prodproxy/`` directory (not under ``/vendor``, which dm-2
+mounts can hide) used only by ``vendor.prodproxy`` through its service-local
+``LD_LIBRARY_PATH``.  These tests also guard removal of the legacy
+``vendor/lib64/prodproxy`` path and rootfs ``mkdir`` fallback, the unchanged
+``ld.config.txt``/global libraries, the hardware pre-PIN rootfs mapping gate
+and the board/common/Stage 1 invariants.
 
 Run:
     python3 -m unittest tests/test_prodnv_stage2.py -v
@@ -34,8 +36,12 @@ SPRD_PROXY_SHA256 = (
     "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473"
 )
 
-LIBBASE = RECOVERY_ROOT / "vendor" / "lib64" / "prodproxy" / "libbase.so"
+LIBBASE = RECOVERY_ROOT / "system" / "lib64" / "prodproxy" / "libbase.so"
 LIBBASE_DIR = LIBBASE.parent
+LEGACY_LIBBASE = (
+    RECOVERY_ROOT / "vendor" / "lib64" / "prodproxy" / "libbase.so"
+)
+LEGACY_LIBBASE_DIR = LEGACY_LIBBASE.parent
 LIBBASE_SIZE = 251152
 LIBBASE_MODE = 0o644
 LIBBASE_SHA256 = (
@@ -47,11 +53,17 @@ LIBBASE_TOKENIZE = (
 )
 PROXY_SETENV = (
     "setenv LD_LIBRARY_PATH "
-    "/vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+    "/system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
 )
 LD_CONFIG = RECOVERY_ROOT / "system" / "etc" / "ld.config.txt"
 LD_CONFIG_SHA256 = (
     "7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18"
+)
+STAGE2_LIBBASE_MAPS_COMMAND = (
+    "adb -s YOUR_DEVICE_SERIAL shell "
+    '"grep -H -e /system/lib64/prodproxy/libbase.so '
+    "-e /vendor/lib64/prodproxy/libbase.so /proc/[0-9]*/maps 2>/dev/null; "
+    'ps -A | grep -i sprdstorageproxyd"'
 )
 
 STAGE2_RC = (
@@ -198,7 +210,16 @@ class Stage2ProdnvProxyTests(unittest.TestCase):
             path.relative_to(RECOVERY_ROOT).as_posix()
             for path in RECOVERY_ROOT.rglob("libbase.so")
         )
-        self.assertEqual(libbases, ["vendor/lib64/prodproxy/libbase.so"])
+        self.assertEqual(libbases, ["system/lib64/prodproxy/libbase.so"])
+        self.assertFalse(LEGACY_LIBBASE.exists())
+        self.assertFalse(
+            LEGACY_LIBBASE.is_symlink(),
+            "legacy vendor prodproxy libbase symlink must be absent",
+        )
+        self.assertFalse(
+            LEGACY_LIBBASE_DIR.exists(),
+            "legacy vendor prodproxy directory must be removed",
+        )
         self.assertFalse(
             (RECOVERY_ROOT / "system" / "lib64" / "libbase.so").exists()
         )
@@ -217,6 +238,7 @@ class Stage2ProdnvProxyTests(unittest.TestCase):
                 rc_path.read_text(encoding="utf-8")
             ):
                 if rc_path != STAGE2_RC:
+                    self.assertNotIn("/system/lib64/prodproxy", code, rc_path)
                     self.assertNotIn("/vendor/lib64/prodproxy", code, rc_path)
         common_lines = [
             code
@@ -238,6 +260,9 @@ class Stage2ProdnvProxyTests(unittest.TestCase):
         self.assertNotIn(b"\x00", raw)
         self.assertTrue(raw.endswith(b"\n"))
         text = raw.decode("utf-8")
+        self.assertIn("/system/lib64/prodproxy", text)
+        self.assertNotIn("/vendor/lib64/prodproxy", text)
+        self.assertIn(PROXY_SETENV, text)
 
         comments = [
             line.strip()
@@ -248,6 +273,7 @@ class Stage2ProdnvProxyTests(unittest.TestCase):
         comment_text = " ".join(comments).lower()
         self.assertIn("recovery", comment_text)
         self.assertIn("prodnv", comment_text)
+        self.assertIn("rootfs", comment_text)
 
         for raw_line in text.splitlines():
             code = _strip_comment(raw_line).strip()
@@ -436,6 +462,59 @@ class Stage2ProdnvProxyTests(unittest.TestCase):
             hashlib.sha256(GATEKEEPER_RC.read_bytes()).hexdigest(),
             "01029ab02448dfb0977ccbd178b4a303c6655d156ae031cfd3ee9fb80d11ccb8",
         )
+
+    def test_hardware_pre_pin_gate_requires_rootfs_libbase_mapping(
+        self,
+    ) -> None:
+        docs = (
+            REPO_ROOT / "recovery" / "OVERLAY_AUDIT.md",
+            REPO_ROOT / "README.md",
+            REPO_ROOT / "AGENTS.md",
+        )
+        required_gate_markers = (
+            "STAGE2_PRE_PIN_COMMAND",
+            "STAGE2_LINKER_CHECK_COMMAND",
+            "STAGE2_MOUNT_CHECK_COMMAND",
+            "STAGE2_LIBBASE_MAPS_COMMAND",
+            STAGE2_LIBBASE_MAPS_COMMAND,
+            "hwservicemanager",
+            "tsupplicant",
+            "gatekeeper",
+            "vendor.prodproxy",
+            "CANNOT LINK",
+            "/mnt/vendor/productinfo/sprd_ss",
+            "/system/lib64/prodproxy/libbase.so",
+            "/vendor/lib64/prodproxy/libbase.so",
+            "rootfs",
+        )
+        for doc in docs:
+            text = doc.read_text(encoding="utf-8")
+            for marker in required_gate_markers:
+                self.assertIn(marker, text, "%s missing %r" % (doc, marker))
+
+        build_text = (
+            REPO_ROOT / "ci" / "build_orangefox.sh"
+        ).read_text(encoding="utf-8")
+        for marker in (
+            "LEGACY_LIBBASE_REL",
+            "legacy vendor/lib64/prodproxy must be absent",
+            "stage2_libbase_maps_gate:",
+            "rootfs /system/lib64/prodproxy/libbase.so",
+            "stable vendor.prodproxy",
+        ):
+            self.assertIn(marker, build_text)
+
+        workflow_text = (
+            REPO_ROOT / ".github" / "workflows" / "build-orangefox.yml"
+        ).read_text(encoding="utf-8")
+        for marker in (
+            "LEGACY_LIBBASE_REL",
+            "legacy vendor/lib64/prodproxy must be absent",
+            STAGE2_LIBBASE_MAPS_COMMAND,
+            "rootfs /system/lib64/prodproxy/libbase.so",
+            "stable vendor.prodproxy",
+        ):
+            self.assertIn(marker, workflow_text)
 
 
 if __name__ == "__main__":

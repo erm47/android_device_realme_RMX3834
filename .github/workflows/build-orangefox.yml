@@ -1274,8 +1274,8 @@ jobs:
           out_dir, artifacts_dir, run_label = sys.argv[1:4]
           root = os.path.join(out_dir, "recovery", "root")
           errors = []
-          LIBBASE_REL = "vendor/lib64/prodproxy/libbase.so"
-          LIBBASE_DIR_REL = "vendor/lib64/prodproxy"
+          LIBBASE_REL = "system/lib64/prodproxy/libbase.so"
+          LIBBASE_DIR_REL = "system/lib64/prodproxy"
           LIBBASE_SIZE = 251152
           LIBBASE_SHA256 = "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9"
           LIBBASE_TOKENIZE = (
@@ -1284,7 +1284,7 @@ jobs:
           )
           PROXY_SETENV = (
               "setenv LD_LIBRARY_PATH "
-              "/vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+              "/system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
           )
           LD_CONFIG_REL = "system/etc/ld.config.txt"
           LD_CONFIG_SHA256 = "7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18"
@@ -1567,8 +1567,10 @@ jobs:
           out_dir, artifacts_dir, run_label = sys.argv[1:4]
           root = os.path.join(out_dir, "recovery", "root")
           errors = []
-          LIBBASE_REL = "vendor/lib64/prodproxy/libbase.so"
-          LIBBASE_DIR_REL = "vendor/lib64/prodproxy"
+          LIBBASE_REL = "system/lib64/prodproxy/libbase.so"
+          LIBBASE_DIR_REL = "system/lib64/prodproxy"
+          LEGACY_LIBBASE_REL = "vendor/lib64/prodproxy/libbase.so"
+          LEGACY_DIR_REL = "vendor/lib64/prodproxy"
           LIBBASE_SIZE = 251152
           LIBBASE_SHA256 = "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9"
           LIBBASE_TOKENIZE = (
@@ -1577,7 +1579,7 @@ jobs:
           )
           PROXY_SETENV = (
               "setenv LD_LIBRARY_PATH "
-              "/vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+              "/system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
           )
           LD_CONFIG_REL = "system/etc/ld.config.txt"
           LD_CONFIG_SHA256 = "7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18"
@@ -1711,6 +1713,15 @@ jobs:
                           % (LIBBASE_DIR_REL, prodproxy_entries)
                       )
 
+          legacy_dir = os.path.join(root, LEGACY_DIR_REL)
+          if os.path.lexists(legacy_dir) or os.path.lexists(
+              os.path.join(root, LEGACY_LIBBASE_REL)
+          ):
+              errors.append(
+                  "legacy vendor/lib64/prodproxy must be absent from prepared "
+                  "recovery root (relocated to %s)" % LIBBASE_REL
+              )
+
           ld_config_data = read_regular(
               LD_CONFIG_REL, "recovery ld.config.txt", 0o644
           )
@@ -1759,6 +1770,11 @@ jobs:
                   if "mkdir" in code:
                       errors.append(
                           "storageproxyd_recovery.rc:%d creates directories: %s"
+                          % (number, code)
+                      )
+                  if "/vendor/lib64/prodproxy" in code:
+                      errors.append(
+                          "storageproxyd_recovery.rc:%d retains legacy vendor prodproxy path: %s"
                           % (number, code)
                       )
                   for marker in (
@@ -2030,13 +2046,14 @@ jobs:
           pre_pin_command = '''adb -s YOUR_DEVICE_SERIAL shell "ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'"'''
           mount_check_command = '''adb -s YOUR_DEVICE_SERIAL shell "grep /mnt/vendor /proc/mounts; ls -ld /mnt/vendor/productinfo/sprd_ss"'''
           linker_check_command = '''adb -s YOUR_DEVICE_SERIAL shell "logcat -d -v brief | grep -E 'CANNOT LINK|sprdstorageproxyd'; ps -A | grep -i sprdstorageproxyd"'''
+          libbase_maps_command = '''adb -s YOUR_DEVICE_SERIAL shell "grep -H -e /system/lib64/prodproxy/libbase.so -e /vendor/lib64/prodproxy/libbase.so /proc/[0-9]*/maps 2>/dev/null; ps -A | grep -i sprdstorageproxyd"'''
           summary = (
               "run-%s Stage 2 prodNV storage proxy verified: stock sprdstorageproxyd 96776 B 0755 "
               "SHA-256 1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473, "
               "per-service stock VNDK33 libbase.so 251152 B 0644 SHA-256 "
               "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9 exporting "
-              "android::base::Tokenize at vendor/lib64/prodproxy/libbase.so with vendor.prodproxy-only "
-              "setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64, "
+              "android::base::Tokenize at system/lib64/prodproxy/libbase.so with vendor.prodproxy-only "
+              "setenv LD_LIBRARY_PATH /system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64, "
               "unchanged ld.config.txt and global /system/lib64/libbase.so; "
               "storageproxyd_recovery.rc defines disabled oneshot vendor.sprdstorage-setup and "
               "vendor.prodproxy (-f prodnv -d /dev/trusty-ipc-dev0 -p /mnt/vendor/productinfo/sprd_ss, "
@@ -2049,8 +2066,16 @@ jobs:
               "with unchanged PIDs for hwservicemanager, tsupplicant, gatekeeper HAL and "
               "vendor.prodproxy, no CANNOT LINK in logcat/linker and stable running vendor.prodproxy (%s), "
               "real prodNV mount and /mnt/vendor/productinfo/sprd_ss present (%s), "
-              "and Trusty client.tn created or at least no TA line 330 -13 before one PIN"
-              % (run_label, pre_pin_command, linker_check_command, mount_check_command)
+              "stable vendor.prodproxy /proc/<pid>/maps mapping rootfs /system/lib64/prodproxy/libbase.so "
+              "with no legacy /vendor/lib64/prodproxy/libbase.so (%s), and Trusty client.tn created "
+              "or at least no TA line 330 -13 before one PIN"
+              % (
+                  run_label,
+                  pre_pin_command,
+                  linker_check_command,
+                  mount_check_command,
+                  libbase_maps_command,
+              )
           )
           with open(os.path.join(artifacts_dir, "STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt"), "w", encoding="utf-8") as fh:
               fh.write(summary + "\n")

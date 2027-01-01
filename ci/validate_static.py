@@ -5767,8 +5767,9 @@ STAGE2_PROXY_SHA256 = (
     "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473"
 )
 STAGE2_PROXY_MODE = 0o755
-STAGE2_LIBBASE_REL = "vendor/lib64/prodproxy/libbase.so"
-STAGE2_LIBBASE_DIR_REL = "vendor/lib64/prodproxy"
+STAGE2_LIBBASE_REL = "system/lib64/prodproxy/libbase.so"
+STAGE2_LIBBASE_DIR_REL = "system/lib64/prodproxy"
+STAGE2_LEGACY_LIBBASE_DIR_REL = "vendor/lib64/prodproxy"
 STAGE2_LIBBASE_SIZE = 251152
 STAGE2_LIBBASE_SHA256 = (
     "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9"
@@ -5779,7 +5780,7 @@ STAGE2_LIBBASE_TOKENIZE = (
     b"IcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_"
 )
 STAGE2_LD_LIBRARY_PATH = (
-    "/vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+    "/system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
 )
 STAGE2_PROXY_SETENV = "setenv LD_LIBRARY_PATH " + STAGE2_LD_LIBRARY_PATH
 STAGE2_LD_CONFIG_REL = "system/etc/ld.config.txt"
@@ -5826,6 +5827,12 @@ STAGE2_MOUNT_CHECK_COMMAND = (
 STAGE2_LINKER_CHECK_COMMAND = (
     "adb -s YOUR_DEVICE_SERIAL shell "
     '"logcat -d -v brief | grep -E \'CANNOT LINK|sprdstorageproxyd\'; '
+    'ps -A | grep -i sprdstorageproxyd"'
+)
+STAGE2_LIBBASE_MAPS_COMMAND = (
+    "adb -s YOUR_DEVICE_SERIAL shell "
+    '"grep -H -e /system/lib64/prodproxy/libbase.so '
+    "-e /vendor/lib64/prodproxy/libbase.so /proc/[0-9]*/maps 2>/dev/null; "
     'ps -A | grep -i sprdstorageproxyd"'
 )
 STAGE2_HELPER_MARKERS = (
@@ -6331,6 +6338,16 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                         "unexpected file under per-service prodproxy library "
                         "directory: recovery/root/%s" % rel
                     )
+        legacy_prodproxy = overlay / STAGE2_LEGACY_LIBBASE_DIR_REL
+        if legacy_prodproxy.exists() or legacy_prodproxy.is_symlink():
+            rc_scope_errors.append(
+                "forbidden legacy vendor prodproxy path: recovery/root/%s "
+                "(relocated to recovery/root/%s)"
+                % (
+                    STAGE2_LEGACY_LIBBASE_DIR_REL,
+                    STAGE2_LIBBASE_DIR_REL,
+                )
+            )
         for rc_file in sorted(overlay.rglob("*.rc")):
             rel = rc_file.relative_to(root).as_posix()
             lines = _active_code_lines(rc_file)
@@ -6352,8 +6369,14 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                         "%s:%d: forbidden stock/unrelated storage proxy: %s"
                         % (rel, number, code)
                     )
+                if "/vendor/lib64/prodproxy" in code:
+                    rc_scope_errors.append(
+                        "%s:%d: forbidden legacy vendor prodproxy path in rc "
+                        "(dm-2 /vendor can hide it): %s"
+                        % (rel, number, code)
+                    )
                 if (
-                    "/vendor/lib64/prodproxy" in code
+                    "/system/lib64/prodproxy" in code
                     and rel != "recovery/root/" + STAGE2_RC_REL
                 ):
                     rc_scope_errors.append(
@@ -6423,7 +6446,7 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
             ]:
                 rc_scope_errors.append(
                     "recovery/root/%s must keep restorecon_recursive "
-                    "/vendor/lib64 for per-service library labeling"
+                    "/vendor/lib64 unchanged"
                     % STAGE2_COMMON_RC_REL
                 )
             for number, code in active_common:
@@ -6551,6 +6574,7 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                     "test_storageproxyd_recovery_rc_exact_services_and_options",
                     "test_helper_fail_closed_mount_and_start_only_proxy",
                     "test_board_common_stage1_and_no_rootfs_fallback",
+                    "test_hardware_pre_pin_gate_requires_rootfs_libbase_mapping",
                 )
                 if marker not in test_text
             ]
@@ -6627,6 +6651,10 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                     "one PIN",
                     "STAGE2_PRE_PIN_COMMAND",
                     "STAGE2_MOUNT_CHECK_COMMAND",
+                    "STAGE2_LIBBASE_MAPS_COMMAND",
+                    STAGE2_LIBBASE_MAPS_COMMAND,
+                    STAGE2_LEGACY_LIBBASE_DIR_REL,
+                    "rootfs",
                     "rpmb",
                     "teens",
                 )
@@ -6688,6 +6716,10 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                 "one PIN",
                 "STAGE2_PRE_PIN_COMMAND",
                 "STAGE2_MOUNT_CHECK_COMMAND",
+                "STAGE2_LIBBASE_MAPS_COMMAND",
+                STAGE2_LIBBASE_MAPS_COMMAND,
+                STAGE2_LEGACY_LIBBASE_DIR_REL,
+                "rootfs",
                 "rpmb",
                 "teens",
             )
@@ -6707,6 +6739,44 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
             "README.md and AGENTS.md document Stage 2 artifacts/hashes, "
             "fail-closed prodNV mount gate, hardware pre-PIN gate and "
             "deferred proxies"
+        )
+
+    prepare_tool = root / "tools" / "prepare_recovery.py"
+    prepare_errors: List[str] = []
+    if not prepare_tool.is_file():
+        prepare_errors.append("missing tools/prepare_recovery.py")
+    else:
+        prepare_text = read_text_safe(prepare_tool)
+        if prepare_text is None:
+            prepare_errors.append(
+                "tools/prepare_recovery.py is unreadable or binary"
+            )
+        else:
+            for marker in (
+                'PRODPROXY_REL = "system/lib64/prodproxy"',
+                'LEGACY_PRODPROXY_REL = "vendor/lib64/prodproxy"',
+                "def _is_prodproxy_path(rel: str) -> bool:",
+                "def _is_legacy_prodproxy_path(rel: str) -> bool:",
+                "if _is_prodproxy_path(rel):",
+                "if _is_legacy_prodproxy_path(rel):",
+            ):
+                if marker not in prepare_text:
+                    prepare_errors.append("missing marker %s" % marker)
+            if prepare_text.count("if _is_legacy_prodproxy_path(rel):") < 2:
+                prepare_errors.append(
+                    "legacy vendor prodproxy path must be protected from "
+                    "stock merge and overlay"
+                )
+    if prepare_errors:
+        report.fail(
+            "Stage 2 prepare_recovery.py prodproxy rootfs contract failed: %s"
+            % "; ".join(prepare_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 tools/prepare_recovery.py reserves rootfs "
+            "system/lib64/prodproxy for the overlay and blocks legacy "
+            "vendor/lib64/prodproxy from stock merge and overlay"
         )
 
     build_script = root / "ci" / "build_orangefox.sh"
@@ -6739,6 +6809,11 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                 STAGE2_SETUP_SERVICE_LINE,
                 "/mnt/vendor/productinfo/sprd_ss",
                 "start vendor.sprdstorage-setup",
+                "LEGACY_LIBBASE_REL",
+                "legacy vendor/lib64/prodproxy must be absent",
+                "stage2_libbase_maps_gate:",
+                "rootfs /system/lib64/prodproxy/libbase.so",
+                "stable vendor.prodproxy",
                 "CANNOT LINK",
             ):
                 if marker not in build_active:
@@ -6786,6 +6861,11 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                 STAGE2_PROXY_SETENV,
                 STAGE2_PROXY_SERVICE_LINE,
                 STAGE2_SETUP_SERVICE_LINE,
+                "LEGACY_LIBBASE_REL",
+                "legacy vendor/lib64/prodproxy must be absent",
+                STAGE2_LIBBASE_MAPS_COMMAND,
+                "rootfs /system/lib64/prodproxy/libbase.so",
+                "stable vendor.prodproxy",
                 "client.tn",
                 "line 330",
                 "/mnt/vendor/productinfo/sprd_ss",

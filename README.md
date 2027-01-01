@@ -306,9 +306,9 @@ super partition image is committed here. Sizes and SHA-256 hashes (verified by
 The recovery overlay is curated and audited in
 [`recovery/OVERLAY_AUDIT.md`](recovery/OVERLAY_AUDIT.md):
 
-- `recovery/root/` contains **56 files, 3,079,896 bytes**:
+- `recovery/root/` contains **56 files, 3,079,946 bytes**:
   - 29 curated configuration/rc/VINTF/SELinux/ueventd/fstab/flags/diagnostic
-    text files (82,728 bytes), including the run-15/run-16 boot HAL rc, the
+    text files (82,778 bytes), including the run-15/run-16 boot HAL rc, the
     one-line run-16 `vendor_hwservice_contexts` label and the Stage 2
     authored prodNV helper/rc, and
   - 27 byte-identical stock binary/library/TA files (2,997,168 bytes): 26
@@ -1690,8 +1690,8 @@ edits two existing rc files:
 | Overlay file | Provenance | Size | Mode | SHA-256 |
 | --- | --- | ---: | --- | --- |
 | `vendor/bin/sprdstorageproxyd` | stock `vendor_a/bin/sprdstorageproxyd`, byte-exact | 96,776 B | `0755` | `1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473` |
-| `vendor/lib64/prodproxy/libbase.so` | stock VNDK33 `lib64/libbase.so`, byte-exact | 251,152 B | `0644` | `0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9` |
-| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV helper/proxy services | 972 B | `0644` | `8866530609516b5880d76963cfeb980eee2ae49e7f29c1928dc9f7db6d6f78c6` |
+| `system/lib64/prodproxy/libbase.so` | stock VNDK33 `lib64/libbase.so`, byte-exact | 251,152 B | `0644` | `0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9` |
+| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV helper/proxy services | 1,022 B | `0644` | `88ed310782e9e4424952e66a435f853e05c238af4ca895aa1bfc5a33548bb5c7` |
 | `system/bin/rmx3834-prodnv-setup.sh` | authored fail-closed root setup helper | 4,174 B | `0755` | `51bfba52df64be34136b7b8620fba7bd1576c3b868189f35475d3bd82b220d08` |
 
 The first GitHub Actions Stage 2 build (run `53059989073`) succeeded, but the
@@ -1705,20 +1705,28 @@ VNDK33 `libbase.so` is the only audited candidate with
 `_ZNSt3__122__libcpp_verbose_abortEPKcz`, and the recovery one additionally
 misses `Tokenize`). The stock VNDK33 library exports `Tokenize`, has
 `DT_NEEDED` `liblog.so`, `libc++.so`, `libc.so`, `libm.so`, `libdl.so`,
-SONAME `libbase.so`, and `BIND_NOW`. It is therefore installed only in the
-isolated per-service directory `/vendor/lib64/prodproxy/libbase.so`; there is
-**no global** `/system/lib64/libbase.so` replacement and `/system/lib64/libbase.so`
-stays unchanged.
+SONAME `libbase.so`, and `BIND_NOW`. The initial Stage 2 revision placed it
+at `/vendor/lib64/prodproxy/libbase.so`, but dm-2 mounts `/vendor` over the
+recovery vendor tree and hides that file, so the proxy resolved the
+incompatible `/system/lib64/libbase.so` and failed with `CANNOT LINK`. It is
+therefore installed only at the rootfs path
+`/system/lib64/prodproxy/libbase.so`, which dm-2 `/vendor` mounts cannot
+hide. The legacy `vendor/lib64/prodproxy` directory and
+`vendor/lib64/prodproxy/libbase.so` are removed and rejected by tests,
+`tools/prepare_recovery.py`, the static validator, build verification and
+the workflow. There is **no global** `/system/lib64/libbase.so` replacement
+and `/system/lib64/libbase.so` stays unchanged.
 
 The authored `storageproxyd_recovery.rc` sets a proxy-only environment line
-`setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64`
+`setenv LD_LIBRARY_PATH /system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64`
 on `vendor.prodproxy`; Bionic gives `LD_LIBRARY_PATH` highest search
 priority, so the proxy resolves its private VNDK33 `libbase.so` while every
 other service keeps the unchanged recovery library paths. Recovery
 `ld.config.txt` (`dir.vendor = /vendor/bin`, non-isolated `[vendor]` namespace)
-is unchanged, no SELinux policy/context change is needed, and the existing
-`restorecon_recursive /vendor/lib64` in `init.recovery.common.rc` already
-covers the new subdirectory. Stock `storageproxyd_android.rc` is not copied:
+is unchanged. Recovery runs permissive SELinux; the existing
+`restorecon_recursive /vendor/lib64` in `init.recovery.common.rc` is kept
+unchanged, does not cover the new rootfs subdirectory, and no policy/context
+change is needed. Stock `storageproxyd_android.rc` is not copied:
 its `post-fs-data` mkdirs run too early, its `factorytest` trigger never fires
 in recovery, `late_start` is not started by recovery, and its
 `ro.vendor.tee.gpapi.support=true` trigger would start unrelated `teensproxy`.
@@ -1738,7 +1746,7 @@ service vendor.prodproxy /vendor/bin/sprdstorageproxyd -f prodnv -d /dev/trusty-
     oneshot
     group system
     seclabel u:r:recovery:s0
-    setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64
+    setenv LD_LIBRARY_PATH /system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64
 ```
 
 `vendor.prodproxy` deliberately omits `user`: the stock binary drops to
@@ -1786,15 +1794,21 @@ flash, never create empty directories, never loop PIN attempts):
    Require **no `CANNOT LINK`** line (and no linker failure for
    `sprdstorageproxyd`), plus a stable running `vendor.prodproxy` PID. Any
    `CANNOT LINK` or `cannot locate symbol` output means stop before PIN.
-4. Run the mount/content gate (`STAGE2_MOUNT_CHECK_COMMAND`):
+4. Run the rootfs mapping gate (`STAGE2_LIBBASE_MAPS_COMMAND`):
+   `adb -s YOUR_DEVICE_SERIAL shell "grep -H -e /system/lib64/prodproxy/libbase.so -e /vendor/lib64/prodproxy/libbase.so /proc/[0-9]*/maps 2>/dev/null; ps -A | grep -i sprdstorageproxyd"`
+   Using the stable `vendor.prodproxy` (`sprdstorageproxyd`) PID, require its
+   `/proc/<pid>/maps` to map rootfs `/system/lib64/prodproxy/libbase.so` and
+   contain no legacy `/vendor/lib64/prodproxy/libbase.so`. A missing rootfs
+   mapping or any legacy vendor mapping means stop before PIN.
+5. Run the mount/content gate (`STAGE2_MOUNT_CHECK_COMMAND`):
    `adb -s YOUR_DEVICE_SERIAL shell "grep /mnt/vendor /proc/mounts; ls -ld /mnt/vendor/productinfo/sprd_ss"`
    Require real prodNV (`/dev/block/mmcblk0p1` or a source resolving to it,
    `ext4`) mounted at `/mnt/vendor` and an existing
    `/mnt/vendor/productinfo/sprd_ss` directory. If missing, do not create
    anything and do not attempt the PIN.
-5. Check Trusty/logcat for `com.android.trusty.storage.client.tn` creation
+6. Check Trusty/logcat for `com.android.trusty.storage.client.tn` creation
    (`client.tn` created) or at least no TA line 330 `-13` (TN open timeout)
-   error. Only after steps 2-4 are stable **and** Trusty shows `client.tn`
+   error. Only after steps 2-5 are stable **and** Trusty shows `client.tn`
    or no line 330 `-13` may you type **one PIN** attempt. If the PIN fails,
    capture logs and classify TIPC/TAM vs auth-token vs storage/v2 vs `-13`
    errors rather than retrying blindly.
@@ -1806,14 +1820,19 @@ Validation and pending work: `tests/test_prodnv_stage2.py`,
 `stage2_prodnv_storage_proxy`/`stage2_prodnv_storage_proxy_verify`) and the
 `Verify Stage 2 prodNV storage proxy payload` workflow step (writing
 `STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt`) verify the exact stock binary and
-VNDK33 libbase size/hash/mode/Tokenize export, proxy-only `LD_LIBRARY_PATH`,
-unchanged `ld.config.txt`/global libraries, services/options, fail-closed
-helper, removed rootfs fallback, board ordering, docs/audit and build
-payload. **Hardware status:** run `53059989073` built successfully and the
-hardware pre-PIN gate failed on `CANNOT LINK` (`Tokenize`); the per-service
-VNDK33 libbase closure is statically validated and unit-tested, and the next
-hardware boot must prove no `CANNOT LINK`, stable running `vendor.prodproxy`,
-`client.tn` creation, Verify success and real-PIN unlock.
+VNDK33 libbase size/hash/mode/Tokenize export, sole rootfs
+`system/lib64/prodproxy/libbase.so` with no legacy `vendor/lib64/prodproxy`
+file/directory, proxy-only `LD_LIBRARY_PATH`, unchanged
+`ld.config.txt`/global libraries, services/options, fail-closed helper,
+removed rootfs fallback, board ordering, rootfs maps gate, docs/audit and
+build payload. **Hardware status:** run `53059989073` built successfully and
+the hardware pre-PIN gate failed on `CANNOT LINK` (`Tokenize`) because dm-2
+`/vendor` mounts hid the old vendor-side closure path. The relocated rootfs
+per-service VNDK33 libbase closure is statically validated and unit-tested,
+and the next hardware boot must prove no `CANNOT LINK`, stable running
+`vendor.prodproxy`, rootfs `/system/lib64/prodproxy/libbase.so` mapped with
+no legacy vendor mapping, `client.tn` creation, Verify success and real-PIN
+unlock.
 
 ## test/next-fbe integration branch
 

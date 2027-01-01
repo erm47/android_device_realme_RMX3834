@@ -1458,8 +1458,10 @@ root = Path(sys.argv[1])
 PROXY_REL = "vendor/bin/sprdstorageproxyd"
 PROXY_SIZE = 96776
 PROXY_SHA256 = "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473"
-LIBBASE_REL = "vendor/lib64/prodproxy/libbase.so"
-LIBBASE_DIR_REL = "vendor/lib64/prodproxy"
+LIBBASE_REL = "system/lib64/prodproxy/libbase.so"
+LIBBASE_DIR_REL = "system/lib64/prodproxy"
+LEGACY_LIBBASE_REL = "vendor/lib64/prodproxy/libbase.so"
+LEGACY_DIR_REL = "vendor/lib64/prodproxy"
 LIBBASE_SIZE = 251152
 LIBBASE_SHA256 = (
     "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9"
@@ -1474,7 +1476,7 @@ LD_CONFIG_SHA256 = (
 )
 PROXY_SETENV = (
     "setenv LD_LIBRARY_PATH "
-    "/vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+    "/system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
 )
 RC_REL = "vendor/etc/init/storageproxyd_recovery.rc"
 HELPER_REL = "system/bin/rmx3834-prodnv-setup.sh"
@@ -1673,6 +1675,13 @@ else:
                 % (LIBBASE_DIR_REL, prodproxy_entries)
             )
 
+legacy_dir = root / LEGACY_DIR_REL
+if os.path.lexists(legacy_dir) or os.path.lexists(root / LEGACY_LIBBASE_REL):
+    errors.append(
+        "legacy vendor/lib64/prodproxy must be absent from prepared "
+        "recovery root (relocated to %s)" % LIBBASE_REL
+    )
+
 ld_config_data = read_regular(
     LD_CONFIG_REL, "recovery ld.config.txt", 0o644
 )
@@ -1721,6 +1730,11 @@ if rc_text is not None:
             errors.append(
                 "prepared storageproxyd_recovery.rc:%d creates directories: %s"
                 % (number, code)
+            )
+        if "/vendor/lib64/prodproxy" in code:
+            errors.append(
+                "prepared storageproxyd_recovery.rc:%d retains legacy vendor "
+                "prodproxy path: %s" % (number, code)
             )
         for marker in FORBIDDEN_RC_MARKERS:
             if marker in code:
@@ -2317,13 +2331,16 @@ EOF
   local stage2_helper="$REPO_ROOT/recovery/root/system/bin/rmx3834-prodnv-setup.sh"
   local stage2_board="$REPO_ROOT/recovery/root/init.recovery.ums9230_hulk.rc"
   local stage2_common="$REPO_ROOT/recovery/root/init.recovery.common.rc"
-  local stage2_libbase="$REPO_ROOT/recovery/root/vendor/lib64/prodproxy/libbase.so"
+  local stage2_libbase="$REPO_ROOT/recovery/root/system/lib64/prodproxy/libbase.so"
+  local stage2_legacy_prodproxy="$REPO_ROOT/recovery/root/vendor/lib64/prodproxy"
   if [ -f "$stage2_proxy" ] \
     && [ -f "$stage2_libbase" ] \
+    && [ ! -e "$stage2_legacy_prodproxy" ] \
+    && [ ! -L "$stage2_legacy_prodproxy" ] \
     && [ -f "$stage2_rc" ] \
     && [ -f "$stage2_helper" ] \
     && grep -qF 'service vendor.prodproxy /vendor/bin/sprdstorageproxyd -f prodnv -d /dev/trusty-ipc-dev0 -p /mnt/vendor/productinfo/sprd_ss' "$stage2_rc" \
-    && grep -qF 'setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64' "$stage2_rc" \
+    && grep -qF 'setenv LD_LIBRARY_PATH /system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64' "$stage2_rc" \
     && grep -qF 'service vendor.sprdstorage-setup /system/bin/rmx3834-prodnv-setup.sh' "$stage2_rc" \
     && grep -Eq '^[[:space:]]*disabled[[:space:]]*$' "$stage2_rc" \
     && grep -Eq '^[[:space:]]*oneshot[[:space:]]*$' "$stage2_rc" \
@@ -2362,7 +2379,8 @@ EOF
     echo "stage1_pre_pin_gate: adb -s YOUR_DEVICE_SERIAL shell \"ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'\""
     echo "stage2_prodnv_storage_proxy: ${stage2_overlay}"
     echo "stage2_prodnv_storage_proxy_verify: ${STAGE2_RESULT}"
-    echo "stage2_pre_pin_gate: two stable ps reads (hwservicemanager, tsupplicant, gatekeeper HAL, vendor.prodproxy unchanged PIDs) + no CANNOT LINK in logcat/linker and stable running vendor.prodproxy + /mnt/vendor real prodNV mount and existing /mnt/vendor/productinfo/sprd_ss + client.tn or no TA line-330 -13 before one PIN"
+    echo "stage2_pre_pin_gate: two stable ps reads (hwservicemanager, tsupplicant, gatekeeper HAL, vendor.prodproxy unchanged PIDs) + no CANNOT LINK in logcat/linker and stable running vendor.prodproxy + /mnt/vendor real prodNV mount and existing /mnt/vendor/productinfo/sprd_ss + stable vendor.prodproxy /proc/<pid>/maps mapping rootfs /system/lib64/prodproxy/libbase.so with no /vendor/lib64/prodproxy/libbase.so + client.tn or no TA line-330 -13 before one PIN"
+    echo "stage2_libbase_maps_gate: require stable vendor.prodproxy PID /proc/<pid>/maps entry for rootfs /system/lib64/prodproxy/libbase.so (no legacy /vendor/lib64/prodproxy/libbase.so); see STAGE2_LIBBASE_MAPS_COMMAND in recovery/OVERLAY_AUDIT.md"
     echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
     echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
     echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"
@@ -2574,7 +2592,7 @@ main() {
     STAGE2_STATUS=$?
     set -e
     if [ "$STAGE2_STATUS" -eq 0 ]; then
-      STAGE2_RESULT="passed (prepared stock sprdstorageproxyd with per-service VNDK33 libbase closure, exact prodNV helper/rc gate, unchanged ld.config.txt/global libraries, removed rootfs fallback and board ordering verified)"
+      STAGE2_RESULT="passed (prepared stock sprdstorageproxyd with rootfs system/lib64/prodproxy VNDK33 libbase closure, no legacy vendor prodproxy path, exact prodNV helper/rc gate, unchanged ld.config.txt/global libraries, removed rootfs fallback and board ordering verified)"
     else
       STAGE2_RESULT="failed (exit ${STAGE2_STATUS})"
       echo "ERROR: Stage 2 prodNV storage proxy verification failed" >&2

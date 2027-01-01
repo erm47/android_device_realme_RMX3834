@@ -73,7 +73,7 @@ STAGE2_RC = (
 STAGE2_BINARY = RECOVERY_ROOT / "vendor" / "bin" / "sprdstorageproxyd"
 STAGE2_ALLOWED_PATHS = {
     "vendor/bin/sprdstorageproxyd",
-    "vendor/lib64/prodproxy/libbase.so",
+    "system/lib64/prodproxy/libbase.so",
     "vendor/etc/init/storageproxyd_recovery.rc",
 }
 STAGE2_CODE_MARKERS = (
@@ -256,9 +256,15 @@ class TsupplicantClosureTests(unittest.TestCase):
             path.relative_to(RECOVERY_ROOT).as_posix()
             for path in RECOVERY_ROOT.rglob("libbase.so")
         )
-        self.assertEqual(libbase_paths, ["vendor/lib64/prodproxy/libbase.so"])
+        self.assertEqual(libbase_paths, ["system/lib64/prodproxy/libbase.so"])
         self.assertFalse(
             (RECOVERY_ROOT / "system" / "lib64" / "libbase.so").exists()
+        )
+        self.assertFalse(
+            (RECOVERY_ROOT / "vendor" / "lib64" / "prodproxy").exists()
+            or (
+                RECOVERY_ROOT / "vendor" / "lib64" / "prodproxy"
+            ).is_symlink()
         )
 
     def test_gatekeeper_rc_class_hal_and_board_order(self) -> None:

@@ -694,9 +694,9 @@ hardware.
   legacy file has audited error-path defects and no RMX3834 validation;
   static validator warns only because optional
   `issue_atomic/graphics_drm.cpp` is absent.
-- Overlay provenance: `recovery/root/` has 56 files / 3,079,896 bytes
+- Overlay provenance: `recovery/root/` has 56 files / 3,079,946 bytes
   (29 curated config/rc/VINTF/SELinux/ueventd/fstab/flags/diagnostic text
-  files totaling 82,728 bytes, including the run-15/run-16 boot HAL rc, the
+  files totaling 82,778 bytes, including the run-15/run-16 boot HAL rc, the
   one-line run-16 `vendor_hwservice_contexts` and the Stage 2 authored
   prodNV helper/rc; plus 27 byte-identical stock binary/library/TA files
   totaling 2,997,168 bytes: 26 ELF binaries/libraries including the run-16
@@ -1481,8 +1481,8 @@ edits to `recovery/root/init.recovery.ums9230_hulk.rc` and
 | Overlay file | Source/provenance | Size | Mode | SHA-256 |
 | --- | --- | ---: | --- | --- |
 | `vendor/bin/sprdstorageproxyd` | stock `vendor_a/bin/sprdstorageproxyd`, byte-exact | 96,776 B | `0755` | `1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473` |
-| `vendor/lib64/prodproxy/libbase.so` | stock VNDK33 `lib64/libbase.so`, byte-exact | 251,152 B | `0644` | `0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9` |
-| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV services | 972 B | `0644` | `8866530609516b5880d76963cfeb980eee2ae49e7f29c1928dc9f7db6d6f78c6` |
+| `system/lib64/prodproxy/libbase.so` | stock VNDK33 `lib64/libbase.so`, byte-exact | 251,152 B | `0644` | `0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9` |
+| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV services | 1,022 B | `0644` | `88ed310782e9e4424952e66a435f853e05c238af4ca895aa1bfc5a33548bb5c7` |
 | `system/bin/rmx3834-prodnv-setup.sh` | authored fail-closed root setup helper | 4,174 B | `0755` | `51bfba52df64be34136b7b8620fba7bd1576c3b868189f35475d3bd82b220d08` |
 
 The eight `DT_NEEDED` libraries exist in recovery `/system/lib64`, but the
@@ -1491,14 +1491,22 @@ recovery `/system/lib64/libbase.so` lacks `android::base::Tokenize`. A full
 linkage-closure audit found stock VNDK33 `libbase.so` is the only candidate
 with **zero strong unresolved** symbols across the eight direct and
 transitive dependencies; it exports `Tokenize`, needs
-`liblog.so`/`libc++.so`/`libc.so`/`libm.so`/`libdl.so`, and is copied
-byte-exact only to `vendor/lib64/prodproxy/libbase.so` (251,152 B, `0644`,
-SHA-256 `0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9`).
-The proxy-only rc line
-`setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64`
+`liblog.so`/`libc++.so`/`libc.so`/`libm.so`/`libdl.so`. The initial Stage 2
+revision copied it to `vendor/lib64/prodproxy/libbase.so`, but dm-2 mounts
+`/vendor` over the recovery vendor tree and hides that file, so the proxy
+resolved the incompatible `/system/lib64/libbase.so` and failed with
+`CANNOT LINK`. It is therefore copied byte-exact only to the rootfs path
+`system/lib64/prodproxy/libbase.so` (251,152 B, `0644`, SHA-256
+`0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9`), which
+dm-2 `/vendor` mounts cannot hide. The legacy
+`vendor/lib64/prodproxy/libbase.so` and `vendor/lib64/prodproxy` directory
+are removed and rejected by tests, `tools/prepare_recovery.py`, the static
+validator, build verification and the workflow. The proxy-only rc line
+`setenv LD_LIBRARY_PATH /system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64`
 loads that private library while `ld.config.txt` remains unchanged and no
-global `/system/lib64/libbase.so` replacement is made. The existing
-`restorecon_recursive /vendor/lib64` covers the new directory; no SELinux
+global `/system/lib64/libbase.so` replacement is made. Recovery runs
+permissive SELinux; the existing `restorecon_recursive /vendor/lib64` is kept
+unchanged, does not cover the new rootfs directory, and no SELinux
 policy/context change is needed. Do not copy stock `storageproxyd_android.rc`:
 its early `post-fs-data` mkdirs, `factorytest`/`late_start` triggers and
 `ro.vendor.tee.gpapi.support=true` (which starts `teensproxy`) are unsuitable
@@ -1518,7 +1526,7 @@ service vendor.prodproxy /vendor/bin/sprdstorageproxyd -f prodnv -d /dev/trusty-
     oneshot
     group system
     seclabel u:r:recovery:s0
-    setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64
+    setenv LD_LIBRARY_PATH /system/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64
 ```
 
 `vendor.prodproxy` must omit `user` (the binary drops to uid/gid 1000
@@ -1562,6 +1570,12 @@ flash, never create empty directories, never loop PIN attempts):
   Require **no `CANNOT LINK`** line (and no linker failure for
   `sprdstorageproxyd`) plus a stable running `vendor.prodproxy` PID; any
   `CANNOT LINK` or `cannot locate symbol` output means stop before PIN.
+- Run the rootfs mapping gate (`STAGE2_LIBBASE_MAPS_COMMAND`):
+  `adb -s YOUR_DEVICE_SERIAL shell "grep -H -e /system/lib64/prodproxy/libbase.so -e /vendor/lib64/prodproxy/libbase.so /proc/[0-9]*/maps 2>/dev/null; ps -A | grep -i sprdstorageproxyd"`
+  Using the stable `vendor.prodproxy` (`sprdstorageproxyd`) PID, require its
+  `/proc/<pid>/maps` to map rootfs `/system/lib64/prodproxy/libbase.so` and
+  contain no legacy `/vendor/lib64/prodproxy/libbase.so`; missing rootfs
+  mapping or any legacy vendor mapping means stop before PIN.
 - Run the mount gate (`STAGE2_MOUNT_CHECK_COMMAND`):
   `adb -s YOUR_DEVICE_SERIAL shell "grep /mnt/vendor /proc/mounts; ls -ld /mnt/vendor/productinfo/sprd_ss"`
   Require real prodNV (`/dev/block/mmcblk0p1` or source resolving to it,
@@ -1570,29 +1584,34 @@ flash, never create empty directories, never loop PIN attempts):
 - Check Trusty/logcat for `com.android.trusty.storage.client.tn` creation
   (`client.tn` created) or at least no TA line 330 `-13` TN-open-timeout
   line. Only after the two stable process reads, the no-`CANNOT LINK`
-  linker gate, the real mount check and the Trusty check (`client.tn` or no
-  line 330 `-13`) may you type **one PIN**. If it fails, capture logs and
-  classify TIPC/TAM vs auth-token vs storage/v2 vs `-13` rather than retrying
-  blindly.
+  linker gate, the rootfs mapping gate, the real mount check and the Trusty
+  check (`client.tn` or no line 330 `-13`) may you type **one PIN**. If it
+  fails, capture logs and classify TIPC/TAM vs auth-token vs storage/v2 vs
+  `-13` rather than retrying blindly.
 
 Validation wiring: `tests/test_prodnv_stage2.py` covers the exact stock
-binary and VNDK33 libbase size/hash/mode/Tokenize export, proxy-only
-`LD_LIBRARY_PATH`, unchanged `ld.config.txt`/global libraries, rc
-services/options, fail-closed helper, board/common invariants and
-no-rootfs-fallback behavior; `ci/validate_static.py`
-(`check_stage2_prodnv_proxy`) and `ValidateStaticStage2ProdnvProxyTests` in
-`tests/test_validate_static.py` enforce artifacts, rc/helper, scope,
-docs/audit and build/workflow markers with mutation cases;
-`ci/build_orangefox.sh` runs `verify_stage2_prodnv_proxy`
-(`STAGE2_STATUS`/`STAGE2_RESULT`, summary
-`stage2_prodnv_storage_proxy`/`stage2_prodnv_storage_proxy_verify`);
-`.github/workflows/build-orangefox.yml` verifies the prepared payload and
-writes `STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt`. **Hardware status:** run
-`53059989073` built successfully and hardware pre-PIN failed with
-`CANNOT LINK` (`Tokenize`); the per-service VNDK33 libbase closure is
-statically validated and unit-tested, and next hardware boot must prove no
-`CANNOT LINK`, stable running `vendor.prodproxy`, `client.tn`, Verify and
-PIN unlock.
+binary and VNDK33 libbase size/hash/mode/Tokenize export, sole rootfs
+`system/lib64/prodproxy/libbase.so` with no legacy `vendor/lib64/prodproxy`
+file/directory, proxy-only `LD_LIBRARY_PATH`, unchanged `ld.config.txt`/global
+libraries, rc services/options, fail-closed helper, board/common invariants,
+no-rootfs-fallback behavior and the hardware rootfs mapping gate;
+`ci/validate_static.py` (`check_stage2_prodnv_proxy`) and
+`ValidateStaticStage2ProdnvProxyTests` in `tests/test_validate_static.py`
+enforce artifacts, rc/helper, scope, legacy vendor path rejection,
+`prepare_recovery.py` rootfs protection, docs/audit and build/workflow
+markers with mutation cases; `ci/build_orangefox.sh` runs
+`verify_stage2_prodnv_proxy` (`STAGE2_STATUS`/`STAGE2_RESULT`, summary
+`stage2_prodnv_storage_proxy`/`stage2_prodnv_storage_proxy_verify`) and
+rejects legacy vendor prodproxy paths; `.github/workflows/build-orangefox.yml`
+verifies the prepared payload, rejects legacy vendor paths, records the
+rootfs maps gate and writes `STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt`.
+**Hardware status:** run `53059989073` built successfully and hardware
+pre-PIN failed with `CANNOT LINK` (`Tokenize`) because dm-2 `/vendor` mounts
+hid the old vendor-side closure path; the relocated rootfs per-service VNDK33
+libbase closure is statically validated and unit-tested, and next hardware
+boot must prove no `CANNOT LINK`, stable running `vendor.prodproxy`, rootfs
+`/system/lib64/prodproxy/libbase.so` mapped with no legacy vendor mapping,
+`client.tn`, Verify and PIN unlock.
 
 ## test/next-fbe: deferred FBE keyring trigger
 

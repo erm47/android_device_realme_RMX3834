@@ -1262,6 +1262,101 @@ class PrepareTests(TmpCase):
         self.assertEqual(report.overlay_applied, 0)
         self.assertEqual(report.boot_compat_files_written, 2)
 
+    def test_prepare_prodproxy_rootfs_and_legacy_paths(self) -> None:
+        self.assertTrue(
+            prepare_recovery.stock_is_protected(
+                "system/lib64/prodproxy", "dir"
+            )
+        )
+        self.assertTrue(
+            prepare_recovery.stock_is_protected(
+                "system/lib64/prodproxy/libbase.so", "file"
+            )
+        )
+        self.assertFalse(
+            prepare_recovery.overlay_is_protected(
+                "system/lib64/prodproxy/libbase.so", "file"
+            )
+        )
+        self.assertTrue(
+            prepare_recovery.stock_is_protected(
+                "vendor/lib64/prodproxy/libbase.so", "file"
+            )
+        )
+        self.assertTrue(
+            prepare_recovery.overlay_is_protected(
+                "vendor/lib64/prodproxy/libbase.so", "file"
+            )
+        )
+        root = os.path.join(self.tmp, "root-prodproxy")
+        os.mkdir(root)
+        stock_cpio = os.path.join(self.tmp, "stock-prodproxy.cpio")
+        write_file(
+            stock_cpio,
+            build_cpio(
+                boot_compat_stock_entries(mtime=5678)
+                + [
+                    cpio_entry("system", stat.S_IFDIR | 0o755),
+                    cpio_entry("system/lib64", stat.S_IFDIR | 0o755),
+                    cpio_entry(
+                        "system/lib64/prodproxy", stat.S_IFDIR | 0o755
+                    ),
+                    cpio_entry(
+                        "system/lib64/prodproxy/libbase.so",
+                        stat.S_IFREG | 0o644,
+                        b"STOCK-PRODPROXY-LIBBASE",
+                        mtime=5678,
+                    ),
+                    cpio_entry("vendor", stat.S_IFDIR | 0o755),
+                    cpio_entry("vendor/lib64", stat.S_IFDIR | 0o755),
+                    cpio_entry(
+                        "vendor/lib64/prodproxy", stat.S_IFDIR | 0o755
+                    ),
+                    cpio_entry(
+                        "vendor/lib64/prodproxy/libbase.so",
+                        stat.S_IFREG | 0o644,
+                        b"LEGACY-VENDOR-LIBBASE",
+                        mtime=5678,
+                    ),
+                ]
+            ),
+        )
+        overlay = os.path.join(self.tmp, "overlay-prodproxy")
+        write_file(
+            os.path.join(
+                overlay, "system/lib64/prodproxy/libbase.so"
+            ),
+            b"OVERLAY-ROOTFS-LIBBASE",
+            0o644,
+        )
+        write_file(
+            os.path.join(overlay, "vendor/lib64/prodproxy/libbase.so"),
+            b"OVERLAY-LEGACY-LIBBASE",
+            0o644,
+        )
+        staging_base = os.path.join(self.tmp, "staging-prodproxy")
+        os.mkdir(staging_base)
+        report = prepare_recovery.prepare(
+            root,
+            cpio_path=stock_cpio,
+            overlay_path=overlay,
+            staging_base=staging_base,
+        )
+        rootfs_libbase = os.path.join(
+            root, "system/lib64/prodproxy/libbase.so"
+        )
+        st = os.lstat(rootfs_libbase)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertFalse(os.path.islink(rootfs_libbase))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o644)
+        with open(rootfs_libbase, "rb") as handle:
+            self.assertEqual(handle.read(), b"OVERLAY-ROOTFS-LIBBASE")
+        self.assertFalse(
+            os.path.lexists(os.path.join(root, "vendor/lib64/prodproxy"))
+        )
+        self.assertGreaterEqual(report.stock_skipped_protected, 4)
+        self.assertGreaterEqual(report.overlay_skipped_protected, 2)
+
     def test_prepare_overlay_replaces_empty_vendor_hwservice_contexts(self):
         root = os.path.join(self.tmp, "root-hwsvc")
         os.mkdir(root)
