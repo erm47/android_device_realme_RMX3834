@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Stage 2 prodNV storage-proxy tests.
 
-Stage 2 adds exactly three files under ``recovery/root/``: the byte-identical
+Stage 2 adds exactly four files under ``recovery/root/``: the byte-identical
 stock ``sprdstorageproxyd`` binary, a recovery-only ``storageproxyd_recovery.rc``
-defining disabled helper/proxy services, and the fail-closed root helper
+defining disabled helper/proxy services, the fail-closed root helper
 ``rmx3834-prodnv-setup.sh`` that mounts real prodNV at ``/mnt/vendor``, verifies
-``productinfo/sprd_ss`` on that mount and starts only ``vendor.prodproxy``.
-These tests also guard removal of the rootfs ``mkdir`` fallback and the
-board/common/Stage 1 invariants.
+``productinfo/sprd_ss`` on that mount and starts only ``vendor.prodproxy``, and
+the byte-identical stock VNDK33 ``libbase.so`` in the isolated
+``vendor/lib64/prodproxy/`` directory used only by ``vendor.prodproxy`` through
+its service-local ``LD_LIBRARY_PATH``.  These tests also guard removal of the
+rootfs ``mkdir`` fallback, the unchanged ``ld.config.txt``/global libraries and
+the board/common/Stage 1 invariants.
 
 Run:
     python3 -m unittest tests/test_prodnv_stage2.py -v
@@ -29,6 +32,26 @@ SPRD_PROXY_SIZE = 96776
 SPRD_PROXY_MODE = 0o755
 SPRD_PROXY_SHA256 = (
     "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473"
+)
+
+LIBBASE = RECOVERY_ROOT / "vendor" / "lib64" / "prodproxy" / "libbase.so"
+LIBBASE_DIR = LIBBASE.parent
+LIBBASE_SIZE = 251152
+LIBBASE_MODE = 0o644
+LIBBASE_SHA256 = (
+    "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9"
+)
+LIBBASE_TOKENIZE = (
+    b"_ZN7android4base8TokenizeERKNSt3__112basic_string"
+    b"IcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_"
+)
+PROXY_SETENV = (
+    "setenv LD_LIBRARY_PATH "
+    "/vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+)
+LD_CONFIG = RECOVERY_ROOT / "system" / "etc" / "ld.config.txt"
+LD_CONFIG_SHA256 = (
+    "7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18"
 )
 
 STAGE2_RC = (
@@ -65,6 +88,7 @@ STAGE2_PROXY_OPTIONS = [
     "oneshot",
     "group system",
     "seclabel u:r:recovery:s0",
+    PROXY_SETENV,
 ]
 SETUP_SERVICE = (
     "service vendor.sprdstorage-setup /system/bin/rmx3834-prodnv-setup.sh"
@@ -142,6 +166,65 @@ class Stage2ProdnvProxyTests(unittest.TestCase):
         self.assertEqual(
             hashlib.sha256(data).hexdigest(), SPRD_PROXY_SHA256
         )
+
+    def test_stock_vndk33_libbase_overlay_exact(self) -> None:
+        self.assertTrue(LIBBASE.is_file(), LIBBASE)
+        self.assertFalse(LIBBASE.is_symlink())
+        st = LIBBASE.lstat()
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(st.st_mode & 0o777, LIBBASE_MODE)
+        self.assertEqual(st.st_size, LIBBASE_SIZE)
+        data = LIBBASE.read_bytes()
+        self.assertEqual(len(data), LIBBASE_SIZE)
+        self.assertEqual(data[:4], b"\x7fELF")
+        self.assertEqual(hashlib.sha256(data).hexdigest(), LIBBASE_SHA256)
+        self.assertIn(LIBBASE_TOKENIZE, data)
+
+    def test_per_service_libbase_isolation_and_unchanged_ld_config(
+        self,
+    ) -> None:
+        self.assertTrue(LIBBASE_DIR.is_dir(), LIBBASE_DIR)
+        self.assertFalse(LIBBASE_DIR.is_symlink())
+        entries = sorted(
+            path.relative_to(LIBBASE_DIR).as_posix()
+            for path in LIBBASE_DIR.rglob("*")
+        )
+        self.assertEqual(entries, ["libbase.so"])
+        entry_st = LIBBASE.lstat()
+        self.assertTrue(stat.S_ISREG(entry_st.st_mode))
+        self.assertFalse(LIBBASE.is_symlink())
+
+        libbases = sorted(
+            path.relative_to(RECOVERY_ROOT).as_posix()
+            for path in RECOVERY_ROOT.rglob("libbase.so")
+        )
+        self.assertEqual(libbases, ["vendor/lib64/prodproxy/libbase.so"])
+        self.assertFalse(
+            (RECOVERY_ROOT / "system" / "lib64" / "libbase.so").exists()
+        )
+
+        ld_text = LD_CONFIG.read_text(encoding="utf-8")
+        self.assertEqual(
+            hashlib.sha256(ld_text.encode("utf-8")).hexdigest(),
+            LD_CONFIG_SHA256,
+        )
+        self.assertNotIn("prodproxy", ld_text)
+        self.assertIn("dir.vendor = /vendor/bin", ld_text)
+        self.assertIn("namespace.default.isolated = false", ld_text)
+
+        for rc_path in _rc_files():
+            for _number, code in _active_lines(
+                rc_path.read_text(encoding="utf-8")
+            ):
+                if rc_path != STAGE2_RC:
+                    self.assertNotIn("/vendor/lib64/prodproxy", code, rc_path)
+        common_lines = [
+            code
+            for _n, code in _active_lines(
+                COMMON_RC.read_text(encoding="utf-8")
+            )
+        ]
+        self.assertIn("restorecon_recursive /vendor/lib64", common_lines)
 
     def test_storageproxyd_recovery_rc_exact_services_and_options(
         self,

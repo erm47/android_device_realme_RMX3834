@@ -306,13 +306,16 @@ super partition image is committed here. Sizes and SHA-256 hashes (verified by
 The recovery overlay is curated and audited in
 [`recovery/OVERLAY_AUDIT.md`](recovery/OVERLAY_AUDIT.md):
 
-- `recovery/root/` contains **48 files, 2,618,278 bytes**:
-  - 25 curated configuration/rc/VINTF/SELinux/ueventd/fstab/flags/diagnostic
-    text files (70,718 bytes), including the run-15/run-16 boot HAL rc and the
-    one-line run-16 `vendor_hwservice_contexts` label, and
-  - 23 byte-identical stock binaries/libraries (2,547,560 bytes): 22 stock
-    vendor closure binaries/libraries for KeyMint, Gatekeeper, Trusty and
-    `tee_rpc`, plus the run-16 stock SPRD HIDL boot wrapper (26,080 bytes).
+- `recovery/root/` contains **56 files, 3,079,896 bytes**:
+  - 29 curated configuration/rc/VINTF/SELinux/ueventd/fstab/flags/diagnostic
+    text files (82,728 bytes), including the run-15/run-16 boot HAL rc, the
+    one-line run-16 `vendor_hwservice_contexts` label and the Stage 2
+    authored prodNV helper/rc, and
+  - 27 byte-identical stock binary/library/TA files (2,997,168 bytes): 26
+    stock ELF binaries/libraries for KeyMint, Gatekeeper, Trusty, `tee_rpc`,
+    the run-16 SPRD HIDL boot wrapper, the Stage 2 `sprdstorageproxyd` and
+    per-service VNDK33 `libbase.so`, plus the stock ASTO Gatekeeper TA
+    container `gatekeeper.elf` (90,448 bytes).
 - The full stock closure is 36 files / 8,823,648 bytes. The 14 shared
   libraries already present in the stock recovery ramdisk `system/lib64/`
   (`libc.so`, `libm.so`, `libbase.so`, `libc++.so`, `libbinder.so`,
@@ -1681,20 +1684,43 @@ failed TN open timed out with `-13`, the TA reported Verify status `3`, and
 the HAL emitted `fail:3`. Real prodNV (`/dev/block/by-name/prodnv`, which
 resolves to `/dev/block/mmcblk0p1`, ext4) must be mounted at `/mnt/vendor`
 and `/mnt/vendor/productinfo/sprd_ss` must exist on that mount before the
-proxy can serve `client.tn`. Stage 2 adds exactly three overlay files and
+proxy can serve `client.tn`. Stage 2 adds exactly four overlay files and
 edits two existing rc files:
 
 | Overlay file | Provenance | Size | Mode | SHA-256 |
 | --- | --- | ---: | --- | --- |
 | `vendor/bin/sprdstorageproxyd` | stock `vendor_a/bin/sprdstorageproxyd`, byte-exact | 96,776 B | `0755` | `1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473` |
-| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV helper/proxy services | 707 B | `0644` | `ab733d50da3e316db0a6965c30081ad42415228be40ad0222637a7f6f2abdbb5` |
+| `vendor/lib64/prodproxy/libbase.so` | stock VNDK33 `lib64/libbase.so`, byte-exact | 251,152 B | `0644` | `0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9` |
+| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV helper/proxy services | 972 B | `0644` | `8866530609516b5880d76963cfeb980eee2ae49e7f29c1928dc9f7db6d6f78c6` |
 | `system/bin/rmx3834-prodnv-setup.sh` | authored fail-closed root setup helper | 4,174 B | `0755` | `51bfba52df64be34136b7b8620fba7bd1576c3b868189f35475d3bd82b220d08` |
 
-The stock binary's eight `DT_NEEDED` libraries already exist in recovery
-`/system/lib64`; **no libraries are copied** and no linker/`ld.config.txt`
-change is needed. Stock `storageproxyd_android.rc` is not copied: its
-`post-fs-data` mkdirs run too early, its `factorytest` trigger never fires in
-recovery, `late_start` is not started by recovery, and its
+The first GitHub Actions Stage 2 build (run `53059989073`) succeeded, but the
+hardware pre-PIN gate failed at executable startup: OrangeFox recovery
+`/system/lib64/libbase.so` does not export `android::base::Tokenize`, so
+logcat showed `F linker : CANNOT LINK EXECUTABLE "/vendor/bin/sprdstorageproxyd"`
+and `vendor.prodproxy` exited. A full linkage-closure audit of the eight
+`DT_NEEDED` libraries and their transitive dependencies found that stock
+VNDK33 `libbase.so` is the only audited candidate with
+**zero strong unresolved** symbols (the recovery/other `libbase.so` candidates also miss
+`_ZNSt3__122__libcpp_verbose_abortEPKcz`, and the recovery one additionally
+misses `Tokenize`). The stock VNDK33 library exports `Tokenize`, has
+`DT_NEEDED` `liblog.so`, `libc++.so`, `libc.so`, `libm.so`, `libdl.so`,
+SONAME `libbase.so`, and `BIND_NOW`. It is therefore installed only in the
+isolated per-service directory `/vendor/lib64/prodproxy/libbase.so`; there is
+**no global** `/system/lib64/libbase.so` replacement and `/system/lib64/libbase.so`
+stays unchanged.
+
+The authored `storageproxyd_recovery.rc` sets a proxy-only environment line
+`setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64`
+on `vendor.prodproxy`; Bionic gives `LD_LIBRARY_PATH` highest search
+priority, so the proxy resolves its private VNDK33 `libbase.so` while every
+other service keeps the unchanged recovery library paths. Recovery
+`ld.config.txt` (`dir.vendor = /vendor/bin`, non-isolated `[vendor]` namespace)
+is unchanged, no SELinux policy/context change is needed, and the existing
+`restorecon_recursive /vendor/lib64` in `init.recovery.common.rc` already
+covers the new subdirectory. Stock `storageproxyd_android.rc` is not copied:
+its `post-fs-data` mkdirs run too early, its `factorytest` trigger never fires
+in recovery, `late_start` is not started by recovery, and its
 `ro.vendor.tee.gpapi.support=true` trigger would start unrelated `teensproxy`.
 The authored `storageproxyd_recovery.rc` has no `on` triggers, no mkdir, no
 stock trigger/property lines, and defines only two disabled oneshot services:
@@ -1712,6 +1738,7 @@ service vendor.prodproxy /vendor/bin/sprdstorageproxyd -f prodnv -d /dev/trusty-
     oneshot
     group system
     seclabel u:r:recovery:s0
+    setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64
 ```
 
 `vendor.prodproxy` deliberately omits `user`: the stock binary drops to
@@ -1733,8 +1760,8 @@ Finally it waits for `/dev/trusty-ipc-dev0` and runs only
 Gatekeeper. The old `mkdir /mnt/vendor/productinfo 0771 system root` line is
 removed from `init.recovery.common.rc`; the deferred `install_keyring` block
 remains byte-for-byte unchanged as the final action. No UI, fstab, SELinux
-policy/context, linker, rpmb/ns/teens proxy, or Gatekeeper/tsupplicant file is
-changed.
+policy/context, `ld.config.txt`, rpmb/ns/teens proxy, global libbase or
+Gatekeeper/tsupplicant file is changed.
 
 Hardware test and pre-PIN gate (use `adb -s YOUR_DEVICE_SERIAL` only; never
 flash, never create empty directories, never loop PIN attempts):
@@ -1751,16 +1778,23 @@ flash, never create empty directories, never loop PIN attempts):
    `adb -s YOUR_DEVICE_SERIAL shell "ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'"`
    Require **two stable reads with unchanged PIDs** for `hwservicemanager`,
    `tsupplicant`, the gatekeeper HAL
-   (`android.hardware.gatekeeper@1.0-service.trusty`) and `vendor.prodproxy`.
-3. Run the mount/content gate (`STAGE2_MOUNT_CHECK_COMMAND`):
+   (`android.hardware.gatekeeper@1.0-service.trusty`) and
+   **stable running `vendor.prodproxy`** (`sprdstorageproxyd`). If
+   `vendor.prodproxy` is missing or restarting, do not attempt the PIN.
+3. Run the linker/logcat gate (`STAGE2_LINKER_CHECK_COMMAND`):
+   `adb -s YOUR_DEVICE_SERIAL shell "logcat -d -v brief | grep -E 'CANNOT LINK|sprdstorageproxyd'; ps -A | grep -i sprdstorageproxyd"`
+   Require **no `CANNOT LINK`** line (and no linker failure for
+   `sprdstorageproxyd`), plus a stable running `vendor.prodproxy` PID. Any
+   `CANNOT LINK` or `cannot locate symbol` output means stop before PIN.
+4. Run the mount/content gate (`STAGE2_MOUNT_CHECK_COMMAND`):
    `adb -s YOUR_DEVICE_SERIAL shell "grep /mnt/vendor /proc/mounts; ls -ld /mnt/vendor/productinfo/sprd_ss"`
    Require real prodNV (`/dev/block/mmcblk0p1` or a source resolving to it,
    `ext4`) mounted at `/mnt/vendor` and an existing
    `/mnt/vendor/productinfo/sprd_ss` directory. If missing, do not create
    anything and do not attempt the PIN.
-4. Check Trusty/logcat for `com.android.trusty.storage.client.tn` creation
+5. Check Trusty/logcat for `com.android.trusty.storage.client.tn` creation
    (`client.tn` created) or at least no TA line 330 `-13` (TN open timeout)
-   error. Only after steps 2-3 are stable **and** Trusty shows `client.tn`
+   error. Only after steps 2-4 are stable **and** Trusty shows `client.tn`
    or no line 330 `-13` may you type **one PIN** attempt. If the PIN fails,
    capture logs and classify TIPC/TAM vs auth-token vs storage/v2 vs `-13`
    errors rather than retrying blindly.
@@ -1771,12 +1805,15 @@ Validation and pending work: `tests/test_prodnv_stage2.py`,
 `verify_stage2_prodnv_proxy` in `ci/build_orangefox.sh` (summary fields
 `stage2_prodnv_storage_proxy`/`stage2_prodnv_storage_proxy_verify`) and the
 `Verify Stage 2 prodNV storage proxy payload` workflow step (writing
-`STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt`) verify the exact stock binary,
-services/options, fail-closed helper, removed rootfs fallback, board ordering,
-docs/audit and build payload. **Hardware status: statically validated and
-unit-tested only; not built or hardware-tested.** The recovery Verify
-behaviour, TAM acceptance, `client.tn` creation and real-PIN unlock remain
-unproven until hardware evidence.
+`STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt`) verify the exact stock binary and
+VNDK33 libbase size/hash/mode/Tokenize export, proxy-only `LD_LIBRARY_PATH`,
+unchanged `ld.config.txt`/global libraries, services/options, fail-closed
+helper, removed rootfs fallback, board ordering, docs/audit and build
+payload. **Hardware status:** run `53059989073` built successfully and the
+hardware pre-PIN gate failed on `CANNOT LINK` (`Tokenize`); the per-service
+VNDK33 libbase closure is statically validated and unit-tested, and the next
+hardware boot must prove no `CANNOT LINK`, stable running `vendor.prodproxy`,
+`client.tn` creation, Verify success and real-PIN unlock.
 
 ## test/next-fbe integration branch
 

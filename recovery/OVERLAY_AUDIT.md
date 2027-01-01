@@ -81,13 +81,21 @@ resolves to `/init.recovery.ums9230_hulk.rc` on this stock bootconfig.
 
 ## 3. Overlay inventory
 
-`recovery/root/` contains **36 files, 2,555,949 bytes**:
+This section records the initial run-6 baseline inventory. The current
+overlay (after runs 7-16 and Stage 1/Stage 2) is **56 files, 3,079,896
+bytes** (29 curated text files 82,728 B; 26 stock ELF binaries/libraries
+2,906,720 B; 1 stock ASTO Gatekeeper TA container 90,448 B); later sections
+document every addition and the Stage 2 section 21 is authoritative for the
+prodNV storage-proxy closure.
+
+At the run-6 baseline `recovery/root/` contained **36 files, 2,555,949
+bytes**:
 
 - 14 curated configuration/rc/VINTF files (34,469 B)
 - 22 stock closure binaries (2,521,480 B)
   (22 binaries + 34,469 = 2,555,949 bytes total)
 
-No other files are overlaid. In particular, the 14 stock closure files already
+No other files were overlaid at that baseline. In particular, the 14 stock closure files already
 present in the stock recovery ramdisk `system/lib64/` are **not** duplicated:
 `ld-android.so`, `libbase.so`, `libbinder.so`, `libbinder_ndk.so`,
 `libc++.so`, `libc.so`, `libcrypto.so`, `libcutils.so`, `libdl.so`,
@@ -2629,9 +2637,14 @@ auth-token vs storage/v2 errors rather than retrying blindly.
 
 ## 21. Stage 2: prodNV storage proxy and fail-closed mount gate
 
-> **Status: statically validated and unit-tested only; not built or
-> hardware-tested.** This section records the Stage 2 prodNV-only storage
-> proxy added on `test/next-fbe`.
+> **Status: statically validated and unit-tested; GitHub Actions run
+> `53059989073` built the Stage 2 image successfully, but the hardware
+> pre-PIN gate failed at `sprdstorageproxyd` linker startup with
+> `CANNOT LINK` for `android::base::Tokenize`.** This revision adds the
+> per-service stock VNDK33 `libbase.so` closure described in 21.3; the
+> closure fix still requires the next hardware boot to prove no
+> `CANNOT LINK`, a stable running `vendor.prodproxy`, `client.tn` and real
+> PIN unlock.
 
 ### 21.1 Failure addressed and scope
 
@@ -2650,30 +2663,39 @@ the `prodnv` proxy is added; `rpmb`, `ns`, `emmc` and `teens` proxies are not
 added, `client.td` is not causal, and no Gatekeeper/tsupplicant restart is
 needed because the TA opens TN on each Verify.
 
+The first Stage 2 hardware boot showed the fail-closed helper mounted and
+verified prodNV correctly, then `vendor.prodproxy` exited with status 1.
+Logcat recorded
+`F linker : CANNOT LINK EXECUTABLE "/vendor/bin/sprdstorageproxyd":
+cannot locate symbol "_ZN7android4base8TokenizeERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_"
+referenced by "/vendor/bin/sprdstorageproxyd"`. OrangeFox recovery's
+`/system/lib64/libbase.so` therefore cannot satisfy the stock binary; the
+per-service closure in 21.3 fixes this without touching global libraries.
+
 ### 21.2 Overlay inventory and provenance
 
-Stage 2 adds exactly three files under `recovery/root/` and edits two rc
-files:
+Stage 2 adds exactly four files under `recovery/root/` and edits two rc files:
 
 | Overlay file | Provenance | Size | Mode | SHA-256 |
 | --- | --- | ---: | --- | --- |
 | `vendor/bin/sprdstorageproxyd` | stock `vendor_a/bin/sprdstorageproxyd`, copied byte-exact | 96,776 B | `0755` | `1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473` |
-| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV helper/proxy services | 707 B | `0644` | `ab733d50da3e316db0a6965c30081ad42415228be40ad0222637a7f6f2abdbb5` |
+| `vendor/lib64/prodproxy/libbase.so` | stock VNDK33 `lib64/libbase.so`, copied byte-exact | 251,152 B | `0644` | `0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9` |
+| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV helper/proxy services | 972 B | `0644` | `8866530609516b5880d76963cfeb980eee2ae49e7f29c1928dc9f7db6d6f78c6` |
 | `system/bin/rmx3834-prodnv-setup.sh` | authored fail-closed root setup helper | 4,174 B | `0755` | `51bfba52df64be34136b7b8620fba7bd1576c3b868189f35475d3bd82b220d08` |
 
 - `sprdstorageproxyd` is the byte-identical stock ELF64 AArch64 binary
-  (96,776 B, mode `0755`). All eight `DT_NEEDED` libraries are already
-  present in recovery `/system/lib64`; **no libraries are copied** and no
-  linker/`ld.config.txt` change is needed. At startup it logs
-  `ss filesystem: <path>` and `trusty dev: <path>`; `-f prodnv` stores the
-  `-p` path only and does not create or validate
+  (96,776 B, mode `0755`). Its eight `DT_NEEDED` libraries exist in recovery
+  `/system/lib64`, but the original global recovery `libbase.so` is
+  incompatible; the closure audit and isolated VNDK33 `libbase.so` are in
+  21.3. At startup it logs `ss filesystem: <path>` and `trusty dev: <path>`;
+  `-f prodnv` stores the `-p` path only and does not create or validate
   `/mnt/vendor/productinfo/sprd_ss`.
 - The authored `recovery/root/vendor/etc/init/storageproxyd_recovery.rc`
   contains a concise comment explaining the recovery-only prodNV gate and
-  defines exactly two disabled oneshot services, with no `on` triggers, no
-  mkdir and no stock `factorytest`/`ro.bootmode=cali`/
-  `vendor.sprd.storageproxyd.enabled`/`ro.vendor.tee.gpapi.support`
-  triggers:
+  per-service libbase path, and defines exactly two disabled oneshot services
+  with no `on` triggers, no mkdir and no stock `factorytest`/
+  `ro.bootmode=cali`/`vendor.sprd.storageproxyd.enabled`/
+  `ro.vendor.tee.gpapi.support` triggers:
 
   ```rc
   service vendor.sprdstorage-setup /system/bin/rmx3834-prodnv-setup.sh
@@ -2688,6 +2710,7 @@ files:
       oneshot
       group system
       seclabel u:r:recovery:s0
+      setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64
   ```
 
   `vendor.prodproxy` omits `user` because the stock binary drops to uid/gid
@@ -2717,12 +2740,51 @@ files:
   `class_start core`, `class_start hal`, `class_start early_hal`, then
   `start vendor.sprdstorage-setup`; no rc action starts `vendor.prodproxy`
   directly. `recovery/root/init.recovery.common.rc` removes
-  `mkdir /mnt/vendor/productinfo 0771 system root` and keeps the deferred
+  `mkdir /mnt/vendor/productinfo 0771 system root`, keeps
+  `restorecon_recursive /vendor/lib64` (which also labels the new
+  `vendor/lib64/prodproxy` subdirectory) and keeps the deferred
   `install_keyring` block unchanged and last. No UI, fstab, SELinux
-  policy/context, linker, keymint, gatekeeper or tsupplicant file is
+  policy/context, `ld.config.txt`, keymint, gatekeeper or tsupplicant file is
   changed.
 
-### 21.3 Hard evidence gate and hardware pre-PIN procedure
+### 21.3 Library closure and per-service linker isolation
+
+The stock binary requires `android::base::Tokenize` from `libbase.so`.
+Linkage closure was audited over all 18 loaded libraries (the eight direct
+`DT_NEEDED` entries and transitive dependencies, including `libc++.so`,
+`liblog.so`, `libcutils.so`, `libhardware_legacy.so`, `libc.so`, `libm.so`
+and `libdl.so`): no `DT_NEEDED` library is missing. Candidate `libbase.so`
+files from recovery/OrangeFox, `system_a`, `product_a` and the stock ramdisk
+all fail strong closure because they lack
+`_ZNSt3__122__libcpp_verbose_abortEPKcz`, and the recovery `libbase.so` also
+lacks `_ZN7android4base8TokenizeERKNSt3__112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_`.
+Stock VNDK33 `lib64/libbase.so` is the only audited candidate with
+**zero strong unresolved** symbols; its only undefined symbols are 13 nonfatal weak
+symbols (`__scudo_*`, `android::CallStack` hooks, `__sanitizer_cov_dump`).
+It is 251,152 B, mode `0644`, SHA-256
+`0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9`, exports
+`android::base::Tokenize`, has SONAME `libbase.so`, `BIND_NOW`, and
+`DT_NEEDED` `liblog.so`, `libc++.so`, `libc.so`, `libm.so`, `libdl.so`.
+
+The VNDK33 library is copied byte-exact to the isolated per-service path
+`recovery/root/vendor/lib64/prodproxy/libbase.so` and loaded only by
+`vendor.prodproxy` through the service-local rc environment
+`setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64`.
+Bionic searches `LD_LIBRARY_PATH` before namespace/default paths, and
+recovery's `ld.config.txt` routes `/vendor/bin` into the non-isolated
+`[vendor]` namespace (`dir.vendor = /vendor/bin`, permitted/search paths
+include `/vendor/${LIB}`, `/vendor/${LIB}/hw`, `/system/${LIB}`), matching
+the proven per-service `setenv LD_LIBRARY_PATH` mechanism used by the
+run-15/run-16 boot HAL. No `ld.config.txt` change is needed or made; its
+SHA-256 remains
+`7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18`.
+There is **no global** `/system/lib64/libbase.so` replacement, no extra file
+under `vendor/lib64/prodproxy/`, and only `storageproxyd_recovery.rc` may
+reference `/vendor/lib64/prodproxy`. Recovery runs permissive SELinux and the
+existing `restorecon_recursive /vendor/lib64` covers the new subdirectory, so
+no policy or file_contexts change is required.
+
+### 21.4 Hard evidence gate and hardware pre-PIN procedure
 
 Real prodNV must be mounted before the proxy starts; the helper refuses an
 empty rootfs `/mnt/vendor/productinfo`/`sprd_ss` fallback. On a recovery
@@ -2737,41 +2799,57 @@ directories, never loop PIN attempts):
    not start/restart services manually.
 2. `STAGE2_PRE_PIN_COMMAND`:
    `adb -s YOUR_DEVICE_SERIAL shell "ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'"`
-   Run twice a few seconds apart. Require two stable reads with **unchanged PIDs** for `hwservicemanager`, `tsupplicant`, the gatekeeper HAL
-   (`android.hardware.gatekeeper@1.0-service.trusty`) and
-   `vendor.prodproxy`.
-3. `STAGE2_MOUNT_CHECK_COMMAND`:
+   Run twice a few seconds apart. Require two stable reads with
+   **unchanged PIDs** for `hwservicemanager`, `tsupplicant`, the gatekeeper HAL
+   (`android.hardware.gatekeeper@1.0-service.trusty`) and **stable running
+   `vendor.prodproxy`** (`sprdstorageproxyd`). If `vendor.prodproxy` is
+   missing or restarting, stop before PIN.
+3. `STAGE2_LINKER_CHECK_COMMAND`:
+   `adb -s YOUR_DEVICE_SERIAL shell "logcat -d -v brief | grep -E 'CANNOT LINK|sprdstorageproxyd'; ps -A | grep -i sprdstorageproxyd"`
+   Require **no `CANNOT LINK`** line (and no linker failure for
+   `sprdstorageproxyd`) plus a stable running `vendor.prodproxy` PID. Any
+   `CANNOT LINK` or `cannot locate symbol` output means stop before PIN.
+4. `STAGE2_MOUNT_CHECK_COMMAND`:
    `adb -s YOUR_DEVICE_SERIAL shell "grep /mnt/vendor /proc/mounts; ls -ld /mnt/vendor/productinfo/sprd_ss"`
    Require `/mnt/vendor` mounted from `/dev/block/mmcblk0p1` (or a source
    resolving to it) with fstype `ext4` and an existing
    `/mnt/vendor/productinfo/sprd_ss` directory.
-4. Inspect Trusty/logcat for `com.android.trusty.storage.client.tn`
+5. Inspect Trusty/logcat for `com.android.trusty.storage.client.tn`
    creation (`client.tn` created) or at least no TA line 330 `-13` (TN open
-   timeout) error. Only after steps 2-3 pass and Trusty shows `client.tn`
+   timeout) error. Only after steps 2-4 pass and Trusty shows `client.tn`
    or no line 330 `-13` may you type **one PIN**. If the PIN fails, capture
    logs and classify TIPC/TAM vs auth-token vs storage/v2 vs `-13` errors;
    do not retry blindly.
 
-### 21.4 Static verification and limitations
+### 21.5 Static verification and limitations
 
-- `tests/test_prodnv_stage2.py` checks the exact stock binary
-  size/hash/mode/ELF magic, exact two-service rc and options (disabled
+- `tests/test_prodnv_stage2.py` checks the exact stock binary and VNDK33
+  `libbase.so` size/hash/mode/ELF magic/`Tokenize` export, sole per-service
+  `libbase.so` path with no global replacement, unchanged `ld.config.txt` and
+  proxy-only `LD_LIBRARY_PATH`, exact two-service rc and options (disabled
   oneshot, no user on `vendor.prodproxy`, recovery seclabel, no triggers or
   forbidden proxies), fail-closed helper markers/mount/verification/start
   order, board/common invariants, removed rootfs fallback and unchanged
   Stage 1 files.
 - `ci/validate_static.py` adds `check_stage2_prodnv_proxy` with fail-closed
-  checks for artifacts, rc, helper, scope, board ordering, docs/audit and
-  build/workflow wiring; `tests/test_validate_static.py` adds mutation
-  coverage in repository style.
+  checks for artifacts, rc, helper, scope, per-service libbase isolation,
+  unchanged `ld.config.txt`, board ordering, docs/audit and build/workflow
+  wiring; `tests/test_validate_static.py` adds mutation coverage for missing
+  or mutated libbase, wrong mode, missing Symbol/Tokenize export, global
+  libbase, extra prodproxy files, wrong/missing/out-of-order `LD_LIBRARY_PATH`,
+  changed ld.config and missing linker-gate markers.
 - `ci/build_orangefox.sh` adds `verify_stage2_prodnv_proxy`
   (`STAGE2_STATUS`/`STAGE2_RESULT`, summary
   `stage2_prodnv_storage_proxy`/`stage2_prodnv_storage_proxy_verify`);
   `.github/workflows/build-orangefox.yml` separately verifies the prepared
-  payload and writes `STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt`.
-- **Not proven until hardware:** no build, flash or hardware boot has been
-  run for Stage 2 at the time of this overlay commit. Trusty `client.tn`
-  creation, removal of TA line 330 `-13`, Verify status change from `3`,
-  actual PIN unlock, and TWRP/OrangeFox `Update_Size`/unmount interaction
-  with an early `/mnt/vendor` mount remain to be confirmed on hardware.
-  `rpmb`, `ns` and `teens` proxies are intentionally not included.
+  payload and writes `STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt`, including
+  the per-service VNDK33 libbase hash and unchanged ld.config.
+- **Hardware status:** GitHub Actions run `53059989073` built the previous
+  Stage 2 payload successfully; the hardware pre-PIN gate then failed with
+  `CANNOT LINK` for `Tokenize` and `vendor.prodproxy` was absent. The
+  per-service VNDK33 libbase closure is validated statically and by unit
+  tests; the next hardware boot must confirm no `CANNOT LINK`, stable
+  running `vendor.prodproxy`, Trusty `client.tn` creation, removal of TA line
+  330 `-13`, Verify status change from `3`, actual PIN unlock, and
+  TWRP/OrangeFox `Update_Size`/unmount interaction with an early `/mnt/vendor`
+  mount. `rpmb`, `ns` and `teens` proxies are intentionally not included.

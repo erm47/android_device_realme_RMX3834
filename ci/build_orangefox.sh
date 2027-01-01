@@ -1458,6 +1458,24 @@ root = Path(sys.argv[1])
 PROXY_REL = "vendor/bin/sprdstorageproxyd"
 PROXY_SIZE = 96776
 PROXY_SHA256 = "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473"
+LIBBASE_REL = "vendor/lib64/prodproxy/libbase.so"
+LIBBASE_DIR_REL = "vendor/lib64/prodproxy"
+LIBBASE_SIZE = 251152
+LIBBASE_SHA256 = (
+    "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9"
+)
+LIBBASE_TOKENIZE = (
+    b"_ZN7android4base8TokenizeERKNSt3__112basic_string"
+    b"IcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_"
+)
+LD_CONFIG_REL = "system/etc/ld.config.txt"
+LD_CONFIG_SHA256 = (
+    "7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18"
+)
+PROXY_SETENV = (
+    "setenv LD_LIBRARY_PATH "
+    "/vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+)
 RC_REL = "vendor/etc/init/storageproxyd_recovery.rc"
 HELPER_REL = "system/bin/rmx3834-prodnv-setup.sh"
 PROXY_SERVICE_LINE = (
@@ -1470,6 +1488,7 @@ PROXY_OPTIONS = [
     "oneshot",
     "group system",
     "seclabel u:r:recovery:s0",
+    PROXY_SETENV,
 ]
 SETUP_SERVICE_LINE = (
     "service vendor.sprdstorage-setup "
@@ -1610,6 +1629,64 @@ if proxy_data is not None:
         errors.append(
             "prepared stock sprdstorageproxyd SHA-256 %s != expected %s"
             % (digest, PROXY_SHA256)
+        )
+
+libbase_data = read_regular(
+    LIBBASE_REL, "stock VNDK33 libbase.so", 0o644
+)
+if libbase_data is not None:
+    if len(libbase_data) != LIBBASE_SIZE:
+        errors.append(
+            "prepared stock VNDK33 libbase.so size %d, expected %d"
+            % (len(libbase_data), LIBBASE_SIZE)
+        )
+    if libbase_data[:4] != b"\x7fELF":
+        errors.append("prepared stock VNDK33 libbase.so is not ELF")
+    libbase_digest = hashlib.sha256(libbase_data).hexdigest()
+    if libbase_digest != LIBBASE_SHA256:
+        errors.append(
+            "prepared stock VNDK33 libbase.so SHA-256 %s != expected %s"
+            % (libbase_digest, LIBBASE_SHA256)
+        )
+    if LIBBASE_TOKENIZE not in libbase_data:
+        errors.append(
+            "prepared stock VNDK33 libbase.so does not export "
+            "android::base::Tokenize"
+        )
+
+prodproxy_dir = root / LIBBASE_DIR_REL
+if os.path.islink(prodproxy_dir) or not os.path.isdir(prodproxy_dir):
+    errors.append(
+        "prepared %s must be a real directory" % LIBBASE_DIR_REL
+    )
+else:
+    try:
+        prodproxy_entries = sorted(os.listdir(prodproxy_dir))
+    except OSError as exc:
+        errors.append(
+            "cannot list prepared %s: %s" % (LIBBASE_DIR_REL, exc)
+        )
+    else:
+        if prodproxy_entries != ["libbase.so"]:
+            errors.append(
+                "prepared %s entries %r != ['libbase.so']"
+                % (LIBBASE_DIR_REL, prodproxy_entries)
+            )
+
+ld_config_data = read_regular(
+    LD_CONFIG_REL, "recovery ld.config.txt", 0o644
+)
+if ld_config_data is not None:
+    ld_config_digest = hashlib.sha256(ld_config_data).hexdigest()
+    if ld_config_digest != LD_CONFIG_SHA256:
+        errors.append(
+            "prepared recovery ld.config.txt SHA-256 %s != expected %s"
+            % (ld_config_digest, LD_CONFIG_SHA256)
+        )
+    if b"prodproxy" in ld_config_data:
+        errors.append(
+            "prepared recovery ld.config.txt must not add a prodproxy "
+            "linker path/namespace"
         )
 
 rc_data = read_regular(RC_REL, "storageproxyd_recovery.rc", 0o644)
@@ -1864,8 +1941,11 @@ if errors:
     sys.exit(1)
 print(
     "Stage 2 prodNV storage proxy verified: stock sprdstorageproxyd "
-    "ELF/size/SHA-256, exact recovery-only storageproxyd_recovery.rc, "
-    "fail-closed prodNV mount/helper gate, real /mnt/vendor and "
+    "ELF/size/SHA-256, per-service VNDK33 libbase.so ELF/size/SHA-256 "
+    "exporting android::base::Tokenize with vendor.prodproxy-only "
+    "LD_LIBRARY_PATH, unchanged ld.config.txt/global libraries, exact "
+    "recovery-only storageproxyd_recovery.rc, fail-closed prodNV "
+    "mount/helper gate, real /mnt/vendor and "
     "/mnt/vendor/productinfo/sprd_ss check without creation, board helper "
     "order and removed rootfs fallback with deferred install_keyring "
     "unchanged"
@@ -2237,10 +2317,13 @@ EOF
   local stage2_helper="$REPO_ROOT/recovery/root/system/bin/rmx3834-prodnv-setup.sh"
   local stage2_board="$REPO_ROOT/recovery/root/init.recovery.ums9230_hulk.rc"
   local stage2_common="$REPO_ROOT/recovery/root/init.recovery.common.rc"
+  local stage2_libbase="$REPO_ROOT/recovery/root/vendor/lib64/prodproxy/libbase.so"
   if [ -f "$stage2_proxy" ] \
+    && [ -f "$stage2_libbase" ] \
     && [ -f "$stage2_rc" ] \
     && [ -f "$stage2_helper" ] \
     && grep -qF 'service vendor.prodproxy /vendor/bin/sprdstorageproxyd -f prodnv -d /dev/trusty-ipc-dev0 -p /mnt/vendor/productinfo/sprd_ss' "$stage2_rc" \
+    && grep -qF 'setenv LD_LIBRARY_PATH /vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64' "$stage2_rc" \
     && grep -qF 'service vendor.sprdstorage-setup /system/bin/rmx3834-prodnv-setup.sh' "$stage2_rc" \
     && grep -Eq '^[[:space:]]*disabled[[:space:]]*$' "$stage2_rc" \
     && grep -Eq '^[[:space:]]*oneshot[[:space:]]*$' "$stage2_rc" \
@@ -2279,7 +2362,7 @@ EOF
     echo "stage1_pre_pin_gate: adb -s YOUR_DEVICE_SERIAL shell \"ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'\""
     echo "stage2_prodnv_storage_proxy: ${stage2_overlay}"
     echo "stage2_prodnv_storage_proxy_verify: ${STAGE2_RESULT}"
-    echo "stage2_pre_pin_gate: two stable ps reads (hwservicemanager, tsupplicant, gatekeeper HAL, vendor.prodproxy unchanged PIDs) + /mnt/vendor real prodNV mount and existing /mnt/vendor/productinfo/sprd_ss + client.tn or no TA line-330 -13 before one PIN"
+    echo "stage2_pre_pin_gate: two stable ps reads (hwservicemanager, tsupplicant, gatekeeper HAL, vendor.prodproxy unchanged PIDs) + no CANNOT LINK in logcat/linker and stable running vendor.prodproxy + /mnt/vendor real prodNV mount and existing /mnt/vendor/productinfo/sprd_ss + client.tn or no TA line-330 -13 before one PIN"
     echo "gitlab_project: ${CI_PROJECT_PATH:-unknown}"
     echo "gitlab_pipeline_id: ${CI_PIPELINE_ID:-unknown}"
     echo "gitlab_pipeline_iid: ${CI_PIPELINE_IID:-unknown}"
@@ -2491,7 +2574,7 @@ main() {
     STAGE2_STATUS=$?
     set -e
     if [ "$STAGE2_STATUS" -eq 0 ]; then
-      STAGE2_RESULT="passed (prepared stock sprdstorageproxyd, exact prodNV helper/rc gate, removed rootfs fallback and board ordering verified)"
+      STAGE2_RESULT="passed (prepared stock sprdstorageproxyd with per-service VNDK33 libbase closure, exact prodNV helper/rc gate, unchanged ld.config.txt/global libraries, removed rootfs fallback and board ordering verified)"
     else
       STAGE2_RESULT="failed (exit ${STAGE2_STATUS})"
       echo "ERROR: Stage 2 prodNV storage proxy verification failed" >&2

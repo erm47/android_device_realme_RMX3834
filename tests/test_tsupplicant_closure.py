@@ -73,6 +73,7 @@ STAGE2_RC = (
 STAGE2_BINARY = RECOVERY_ROOT / "vendor" / "bin" / "sprdstorageproxyd"
 STAGE2_ALLOWED_PATHS = {
     "vendor/bin/sprdstorageproxyd",
+    "vendor/lib64/prodproxy/libbase.so",
     "vendor/etc/init/storageproxyd_recovery.rc",
 }
 STAGE2_CODE_MARKERS = (
@@ -251,6 +252,14 @@ class TsupplicantClosureTests(unittest.TestCase):
             if "storageproxy" in lower or "sprdstorage" in lower:
                 self.assertIn(rel, STAGE2_ALLOWED_PATHS)
             self.assertNotIn("storageproxyd_android.rc", lower)
+        libbase_paths = sorted(
+            path.relative_to(RECOVERY_ROOT).as_posix()
+            for path in RECOVERY_ROOT.rglob("libbase.so")
+        )
+        self.assertEqual(libbase_paths, ["vendor/lib64/prodproxy/libbase.so"])
+        self.assertFalse(
+            (RECOVERY_ROOT / "system" / "lib64" / "libbase.so").exists()
+        )
 
     def test_gatekeeper_rc_class_hal_and_board_order(self) -> None:
         self.assertTrue(GATEKEEPER_RC.is_file(), GATEKEEPER_RC)

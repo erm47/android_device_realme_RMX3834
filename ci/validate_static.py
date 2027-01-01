@@ -5767,6 +5767,25 @@ STAGE2_PROXY_SHA256 = (
     "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473"
 )
 STAGE2_PROXY_MODE = 0o755
+STAGE2_LIBBASE_REL = "vendor/lib64/prodproxy/libbase.so"
+STAGE2_LIBBASE_DIR_REL = "vendor/lib64/prodproxy"
+STAGE2_LIBBASE_SIZE = 251152
+STAGE2_LIBBASE_SHA256 = (
+    "0504e8d6b8c362e2b3d5ee4f14e8ce719176109e01a3ac2a277af6fabbc82ed9"
+)
+STAGE2_LIBBASE_MODE = 0o644
+STAGE2_LIBBASE_TOKENIZE = (
+    b"_ZN7android4base8TokenizeERKNSt3__112basic_string"
+    b"IcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_"
+)
+STAGE2_LD_LIBRARY_PATH = (
+    "/vendor/lib64/prodproxy:/vendor/lib64:/vendor/lib64/hw:/system/lib64"
+)
+STAGE2_PROXY_SETENV = "setenv LD_LIBRARY_PATH " + STAGE2_LD_LIBRARY_PATH
+STAGE2_LD_CONFIG_REL = "system/etc/ld.config.txt"
+STAGE2_LD_CONFIG_SHA256 = (
+    "7bfbfea5b72869f089206a467515f38e5fbdc63d118749479d0d42be5ecaba18"
+)
 STAGE2_RC_REL = "vendor/etc/init/storageproxyd_recovery.rc"
 STAGE2_HELPER_REL = "system/bin/rmx3834-prodnv-setup.sh"
 STAGE2_PROXY_SERVICE_LINE = (
@@ -5779,6 +5798,7 @@ STAGE2_PROXY_OPTIONS = (
     "oneshot",
     "group system",
     "seclabel u:r:recovery:s0",
+    STAGE2_PROXY_SETENV,
 )
 STAGE2_SETUP_SERVICE_LINE = (
     "service vendor.sprdstorage-setup "
@@ -5802,6 +5822,11 @@ STAGE2_MOUNT_CHECK_COMMAND = (
     "adb -s YOUR_DEVICE_SERIAL shell "
     '"grep /mnt/vendor /proc/mounts; '
     'ls -ld /mnt/vendor/productinfo/sprd_ss"'
+)
+STAGE2_LINKER_CHECK_COMMAND = (
+    "adb -s YOUR_DEVICE_SERIAL shell "
+    '"logcat -d -v brief | grep -E \'CANNOT LINK|sprdstorageproxyd\'; '
+    'ps -A | grep -i sprdstorageproxyd"'
 )
 STAGE2_HELPER_MARKERS = (
     "#!/system/bin/sh",
@@ -5889,6 +5914,51 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
             "Stage 2 stock sprdstorageproxyd is a regular 0755 ELF, size "
             "%d, SHA-256 %s"
             % (STAGE2_PROXY_SIZE, STAGE2_PROXY_SHA256)
+        )
+
+    libbase_errors: List[str] = []
+    libbase_data, libbase_st, libbase_read_errors = read_artifact(
+        STAGE2_LIBBASE_REL, "stock VNDK33 libbase.so"
+    )
+    libbase_errors.extend(libbase_read_errors)
+    if libbase_data is not None and libbase_st is not None:
+        mode = libbase_st.st_mode & 0o777
+        if mode != STAGE2_LIBBASE_MODE:
+            libbase_errors.append(
+                "recovery/root/%s mode %04o, expected 0644"
+                % (STAGE2_LIBBASE_REL, mode)
+            )
+        if len(libbase_data) != STAGE2_LIBBASE_SIZE:
+            libbase_errors.append(
+                "recovery/root/%s size %d, expected %d"
+                % (STAGE2_LIBBASE_REL, len(libbase_data), STAGE2_LIBBASE_SIZE)
+            )
+        if libbase_data[:4] != b"\x7fELF":
+            libbase_errors.append(
+                "recovery/root/%s is not ELF (magic %r)"
+                % (STAGE2_LIBBASE_REL, libbase_data[:4])
+            )
+        digest = hashlib.sha256(libbase_data).hexdigest()
+        if digest != STAGE2_LIBBASE_SHA256:
+            libbase_errors.append(
+                "recovery/root/%s SHA-256 %s, expected %s"
+                % (STAGE2_LIBBASE_REL, digest, STAGE2_LIBBASE_SHA256)
+            )
+        if STAGE2_LIBBASE_TOKENIZE not in libbase_data:
+            libbase_errors.append(
+                "recovery/root/%s does not export the required android::base::"
+                "Tokenize symbol" % STAGE2_LIBBASE_REL
+            )
+    if libbase_errors:
+        report.fail(
+            "Stage 2 per-service VNDK33 libbase closure validation failed: %s"
+            % "; ".join(libbase_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 per-service VNDK33 libbase.so is a regular 0644 ELF, "
+            "size %d, SHA-256 %s exporting android::base::Tokenize"
+            % (STAGE2_LIBBASE_SIZE, STAGE2_LIBBASE_SHA256)
         )
 
     rc_errors: List[str] = []
@@ -6232,6 +6302,35 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                     "forbidden extra Stage 2 storage-proxy path: "
                     "recovery/root/%s" % rel
                 )
+        for libbase_path in sorted(overlay.rglob("libbase.so")):
+            rel = libbase_path.relative_to(overlay).as_posix()
+            if rel != STAGE2_LIBBASE_REL:
+                rc_scope_errors.append(
+                    "forbidden global/extra libbase.so path: recovery/root/%s "
+                    "(only per-service %s is allowed)"
+                    % (rel, STAGE2_LIBBASE_REL)
+                )
+        prodproxy_dir = overlay / STAGE2_LIBBASE_DIR_REL
+        if prodproxy_dir.is_symlink() or (
+            prodproxy_dir.exists() and not prodproxy_dir.is_dir()
+        ):
+            rc_scope_errors.append(
+                "recovery/root/%s must be a real directory"
+                % STAGE2_LIBBASE_DIR_REL
+            )
+        elif prodproxy_dir.is_dir():
+            for extra in sorted(prodproxy_dir.rglob("*")):
+                rel = extra.relative_to(overlay).as_posix()
+                if extra.is_dir() and not extra.is_symlink():
+                    rc_scope_errors.append(
+                        "unexpected directory under per-service prodproxy "
+                        "library directory: recovery/root/%s" % rel
+                    )
+                elif rel != STAGE2_LIBBASE_REL:
+                    rc_scope_errors.append(
+                        "unexpected file under per-service prodproxy library "
+                        "directory: recovery/root/%s" % rel
+                    )
         for rc_file in sorted(overlay.rglob("*.rc")):
             rel = rc_file.relative_to(root).as_posix()
             lines = _active_code_lines(rc_file)
@@ -6253,6 +6352,15 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                         "%s:%d: forbidden stock/unrelated storage proxy: %s"
                         % (rel, number, code)
                     )
+                if (
+                    "/vendor/lib64/prodproxy" in code
+                    and rel != "recovery/root/" + STAGE2_RC_REL
+                ):
+                    rc_scope_errors.append(
+                        "%s:%d: forbidden per-service prodproxy LD path outside "
+                        "%s: %s"
+                        % (rel, number, STAGE2_RC_REL, code)
+                    )
                 if "mkdir" in code and (
                     "productinfo" in code
                     or "sprd_ss" in code
@@ -6261,6 +6369,36 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                     rc_scope_errors.append(
                         "%s:%d: forbidden rootfs productinfo/mnt/vendor "
                         "mkdir fallback: %s" % (rel, number, code)
+                    )
+        ld_config_path = overlay / STAGE2_LD_CONFIG_REL
+        if ld_config_path.is_symlink() or not ld_config_path.is_file():
+            rc_scope_errors.append(
+                "recovery/root/%s must remain a regular linker config file"
+                % STAGE2_LD_CONFIG_REL
+            )
+        else:
+            try:
+                ld_config_data = ld_config_path.read_bytes()
+            except OSError as exc:
+                rc_scope_errors.append(
+                    "cannot read recovery/root/%s: %s"
+                    % (STAGE2_LD_CONFIG_REL, exc)
+                )
+            else:
+                ld_digest = hashlib.sha256(ld_config_data).hexdigest()
+                if ld_digest != STAGE2_LD_CONFIG_SHA256:
+                    rc_scope_errors.append(
+                        "recovery/root/%s SHA-256 %s, expected unchanged %s"
+                        % (
+                            STAGE2_LD_CONFIG_REL,
+                            ld_digest,
+                            STAGE2_LD_CONFIG_SHA256,
+                        )
+                    )
+                if b"prodproxy" in ld_config_data:
+                    rc_scope_errors.append(
+                        "recovery/root/%s must not add a prodproxy linker "
+                        "path/namespace" % STAGE2_LD_CONFIG_REL
                     )
     common = overlay / STAGE2_COMMON_RC_REL
     common_text: Optional[str] = None
@@ -6280,6 +6418,14 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                 (number, code)
                 for number, code in _active_code_lines(common) or []
             ]
+            if "restorecon_recursive /vendor/lib64" not in [
+                code for _number, code in active_common
+            ]:
+                rc_scope_errors.append(
+                    "recovery/root/%s must keep restorecon_recursive "
+                    "/vendor/lib64 for per-service library labeling"
+                    % STAGE2_COMMON_RC_REL
+                )
             for number, code in active_common:
                 if "/mnt/vendor/productinfo" in code or (
                     "mkdir" in code and "/mnt/vendor" in code
@@ -6400,6 +6546,8 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                 marker
                 for marker in (
                     "test_stock_sprdstorageproxyd_artifact_exact",
+                    "test_stock_vndk33_libbase_overlay_exact",
+                    "test_per_service_libbase_isolation_and_unchanged_ld_config",
                     "test_storageproxyd_recovery_rc_exact_services_and_options",
                     "test_helper_fail_closed_mount_and_start_only_proxy",
                     "test_board_common_stage1_and_no_rootfs_fallback",
@@ -6459,7 +6607,16 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                     "/proc/mounts",
                     "mountpoint",
                     "never create",
-                    "no libraries are copied",
+                    STAGE2_LIBBASE_REL,
+                    STAGE2_LIBBASE_SHA256,
+                    "251,152",
+                    "VNDK33",
+                    "Tokenize",
+                    STAGE2_PROXY_SETENV,
+                    "ld.config.txt",
+                    "zero strong unresolved",
+                    "CANNOT LINK",
+                    "STAGE2_LINKER_CHECK_COMMAND",
                     "client.tn",
                     "line 330",
                     "-13",
@@ -6514,7 +6671,16 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                 "/dev/block/by-name/prodnv",
                 "/dev/block/mmcblk0p1",
                 "/mnt/vendor/productinfo/sprd_ss",
-                "no libraries are copied",
+                STAGE2_LIBBASE_REL,
+                STAGE2_LIBBASE_SHA256,
+                "251,152",
+                "VNDK33",
+                "Tokenize",
+                STAGE2_PROXY_SETENV,
+                "ld.config.txt",
+                "zero strong unresolved",
+                "CANNOT LINK",
+                "STAGE2_LINKER_CHECK_COMMAND",
                 "client.tn",
                 "line 330",
                 "-13",
@@ -6563,13 +6729,17 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                 "stage2_prodnv_storage_proxy:",
                 "stage2_prodnv_storage_proxy_verify:",
                 STAGE2_PROXY_REL,
+                STAGE2_LIBBASE_REL,
                 STAGE2_RC_REL,
                 STAGE2_HELPER_REL,
                 STAGE2_PROXY_SHA256,
+                STAGE2_LIBBASE_SHA256,
+                STAGE2_PROXY_SETENV,
                 STAGE2_PROXY_SERVICE_LINE,
                 STAGE2_SETUP_SERVICE_LINE,
                 "/mnt/vendor/productinfo/sprd_ss",
                 "start vendor.sprdstorage-setup",
+                "CANNOT LINK",
             ):
                 if marker not in build_active:
                     build_errors.append("missing marker %s" % marker)
@@ -6608,14 +6778,18 @@ def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
                 "Verify Stage 2 prodNV storage proxy payload",
                 "STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt",
                 STAGE2_PROXY_REL,
+                STAGE2_LIBBASE_REL,
                 STAGE2_RC_REL,
                 STAGE2_HELPER_REL,
                 STAGE2_PROXY_SHA256,
+                STAGE2_LIBBASE_SHA256,
+                STAGE2_PROXY_SETENV,
                 STAGE2_PROXY_SERVICE_LINE,
                 STAGE2_SETUP_SERVICE_LINE,
                 "client.tn",
                 "line 330",
                 "/mnt/vendor/productinfo/sprd_ss",
+                "CANNOT LINK",
             ):
                 if marker not in github_active:
                     github_errors.append(
