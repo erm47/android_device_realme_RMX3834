@@ -2566,13 +2566,16 @@ class ValidateStaticFbeKeyringTriggerTests(Run11ValidatorTestCase):
         self.assertMutationFails(cases, "")
 
 
-class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
+class ValidateStaticStage1TsupplicantAdditionalTests(Run11ValidatorTestCase):
     FIXTURE_FILES = (
         "recovery/root/vendor/bin/tsupplicant",
         "recovery/root/vendor/firmware/gatekeeper.elf",
         "recovery/root/vendor/etc/init/tsupplicant.rc",
         "recovery/root/vendor/etc/init/"
         "android.hardware.gatekeeper@1.0-service.trusty.rc",
+        "recovery/root/vendor/bin/sprdstorageproxyd",
+        "recovery/root/vendor/etc/init/storageproxyd_recovery.rc",
+        "recovery/root/system/bin/rmx3834-prodnv-setup.sh",
         "recovery/root/init.recovery.ums9230_hulk.rc",
         "recovery/root/init.recovery.common.rc",
         "tests/test_tsupplicant_closure.py",
@@ -2751,15 +2754,19 @@ class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
                 "duplicate service name(s): vendor.tsupplicant",
             ),
             (
-                "stage2-storage-proxy-file",
+                "stage2-extra-storage-proxy-file",
                 lambda root: write_file(
-                    root / "recovery/root/vendor/bin/sprdstorageproxyd", ""
+                    root
+                    / "recovery/root/vendor/etc/init/"
+                    "storageproxyd_android.rc",
+                    "service vendor.nsproxy /vendor/bin/sprdstorageproxyd "
+                    "-f ns\n",
                 ),
                 "forbidden Stage 2 storage proxy path: "
-                "recovery/root/vendor/bin/sprdstorageproxyd",
+                "recovery/root/vendor/etc/init/storageproxyd_android.rc",
             ),
             (
-                "stage2-storage-proxy-rc",
+                "stage2-storage-proxy-rc-unrelated",
                 lambda root: write_file(
                     root
                     / "recovery/root/vendor/etc/init/"
@@ -2769,7 +2776,7 @@ class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
                     "    class core\n"
                     "    disabled\n",
                 ),
-                "forbidden Stage 2 storage proxy",
+                "forbidden Stage 2 storage proxy rc",
             ),
         )
         self.assertMutationFails(cases, "")
@@ -2831,7 +2838,7 @@ class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
                     "test_gatekeeper_ta_whole_asto_container",
                     "test_other",
                 ),
-                "lacks coverage marker(s): "
+                "Stage 1 closure tests lack coverage marker(s): "
                 "test_gatekeeper_ta_whole_asto_container",
             ),
             (
@@ -2913,6 +2920,9 @@ class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
         "recovery/root/vendor/etc/init/tsupplicant.rc",
         "recovery/root/vendor/etc/init/"
         "android.hardware.gatekeeper@1.0-service.trusty.rc",
+        "recovery/root/vendor/bin/sprdstorageproxyd",
+        "recovery/root/vendor/etc/init/storageproxyd_recovery.rc",
+        "recovery/root/system/bin/rmx3834-prodnv-setup.sh",
         "recovery/root/init.recovery.ums9230_hulk.rc",
         "recovery/root/init.recovery.common.rc",
         "tests/test_tsupplicant_closure.py",
@@ -3121,13 +3131,15 @@ class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
                 "deferred install_keyring block changed",
             ),
             (
-                "stage2-binary-present",
-                lambda root: (root / "recovery/root/vendor/bin/sprdstorageproxyd")
-                .write_bytes(b"x"),
+                "stage2-extra-storage-proxy-path",
+                lambda root: write_file(
+                    root / "recovery/root/vendor/bin/libsprdstorage_helper.so",
+                    "x",
+                ),
                 "forbidden Stage 2 storage proxy path",
             ),
             (
-                "stage2-rc-present",
+                "stage2-unrelated-proxy-rc",
                 lambda root: write_file(
                     root / "recovery/root/vendor/etc/init/"
                     "storageproxyd_recovery.rc",
@@ -3246,6 +3258,445 @@ class ValidateStaticStage1TsupplicantTests(Run11ValidatorTestCase):
                 ),
                 "workflow payload verification missing "
                 "adb -s YOUR_DEVICE_SERIAL shell",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+
+class ValidateStaticStage2ProdnvProxyTests(Run11ValidatorTestCase):
+    FIXTURE_FILES = (
+        "recovery/root/vendor/bin/sprdstorageproxyd",
+        "recovery/root/vendor/etc/init/storageproxyd_recovery.rc",
+        "recovery/root/system/bin/rmx3834-prodnv-setup.sh",
+        "recovery/root/vendor/bin/tsupplicant",
+        "recovery/root/vendor/firmware/gatekeeper.elf",
+        "recovery/root/vendor/etc/init/tsupplicant.rc",
+        "recovery/root/vendor/etc/init/"
+        "android.hardware.gatekeeper@1.0-service.trusty.rc",
+        "recovery/root/init.recovery.ums9230_hulk.rc",
+        "recovery/root/init.recovery.common.rc",
+        "tests/test_prodnv_stage2.py",
+        "recovery/OVERLAY_AUDIT.md",
+        "README.md",
+        "AGENTS.md",
+        "ci/build_orangefox.sh",
+        ".github/workflows/build-orangefox.yml",
+    )
+    CHECK = "check_stage2_prodnv_proxy"
+    PROXY = "recovery/root/vendor/bin/sprdstorageproxyd"
+    RC = "recovery/root/vendor/etc/init/storageproxyd_recovery.rc"
+    HELPER = "recovery/root/system/bin/rmx3834-prodnv-setup.sh"
+    BOARD = "recovery/root/init.recovery.ums9230_hulk.rc"
+    COMMON = "recovery/root/init.recovery.common.rc"
+
+    def test_stage2_valid_fixture_passes(self) -> None:
+        self.assertCheckPasses(self.root)
+
+    def test_stage2_rejects_artifact_errors(self) -> None:
+        proxy = self.PROXY
+        rc = self.RC
+        helper = self.HELPER
+
+        def set_mode(rel: str, mode: int) -> Callable[[Path], None]:
+            def mutate(root: Path) -> None:
+                os.chmod(root / rel, mode)
+            return mutate
+
+        def mutate_bytes(rel: str, transform) -> Callable[[Path], None]:
+            def mutate(root: Path) -> None:
+                path = root / rel
+                path.write_bytes(transform(path.read_bytes()))
+            return mutate
+
+        cases = (
+            (
+                "missing-proxy",
+                lambda root: (root / proxy).unlink(),
+                "missing stock sprdstorageproxyd",
+            ),
+            (
+                "proxy-wrong-mode",
+                set_mode(proxy, 0o644),
+                "mode 0644, expected 0755",
+            ),
+            (
+                "proxy-extra-byte",
+                mutate_bytes(proxy, lambda data: data + b"X"),
+                "size 96777, expected 96776",
+            ),
+            (
+                "proxy-not-elf",
+                mutate_bytes(proxy, lambda data: b"NOPE" + data[4:]),
+                "is not ELF",
+            ),
+            (
+                "proxy-bad-hash",
+                mutate_bytes(proxy, lambda data: data[:-1] + bytes([data[-1] ^ 1])),
+                "SHA-256",
+            ),
+            (
+                "missing-rc",
+                lambda root: (root / rc).unlink(),
+                "missing recovery/root/vendor/etc/init/storageproxyd_recovery.rc",
+            ),
+            (
+                "rc-wrong-mode",
+                set_mode(rc, 0o755),
+                "mode 0755, expected 0644",
+            ),
+            (
+                "rc-no-newline",
+                mutate_bytes(rc, lambda data: data.rstrip(b"\n")),
+                "must end with a trailing newline",
+            ),
+            (
+                "rc-nul-byte",
+                mutate_bytes(rc, lambda data: data + b"\x00"),
+                "contains NUL bytes",
+            ),
+            (
+                "missing-helper",
+                lambda root: (root / helper).unlink(),
+                "missing recovery/root/system/bin/rmx3834-prodnv-setup.sh",
+            ),
+            (
+                "helper-wrong-mode",
+                set_mode(helper, 0o644),
+                "mode 0644, expected 0755",
+            ),
+            (
+                "helper-no-newline",
+                mutate_bytes(helper, lambda data: data.rstrip(b"\n")),
+                "must end with a trailing newline",
+            ),
+            (
+                "helper-missing-mount-marker",
+                lambda root: replace_text(
+                    root / helper,
+                    "MOUNT_POINT=/mnt/vendor",
+                    "MOUNT_POINT=/mnt/other",
+                ),
+                "MOUNT_POINT=/mnt/vendor",
+            ),
+            (
+                "helper-creates-productinfo",
+                lambda root: append_text(
+                    root / helper, 'mkdir -p "$PRODUCTINFO_DIR"\n'
+                ),
+                "must never create productinfo/sprd_ss",
+            ),
+            (
+                "helper-starts-extra-proxy",
+                lambda root: append_text(
+                    root / helper, "start vendor.rpmbproxy\n"
+                ),
+                "must start only vendor.prodproxy",
+            ),
+            (
+                "helper-stops-service",
+                lambda root: append_text(
+                    root / helper, "stop vendor.tsupplicant\n"
+                ),
+                "must not stop/restart services",
+            ),
+            (
+                "helper-missing-fail-closed",
+                lambda root: replace_text(
+                    root / helper,
+                    "refusing empty directory fallback",
+                    "refusing fallback",
+                ),
+                "must fail closed when prodNV lacks",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage2_rejects_rc_errors(self) -> None:
+        rc = self.RC
+
+        def remove_comments(root: Path) -> None:
+            path = root / rc
+            lines = [
+                line
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if not line.lstrip().startswith("#")
+            ]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        cases = (
+            (
+                "missing-comment",
+                remove_comments,
+                "must include a concise comment",
+            ),
+            (
+                "wrong-proxy-args",
+                lambda root: replace_text(
+                    root / rc, "-f prodnv", "-f ns"
+                ),
+                "vendor.prodproxy service header",
+            ),
+            (
+                "proxy-gets-user",
+                lambda root: append_text(root / rc, "    user system\n"),
+                "vendor.prodproxy must omit user",
+            ),
+            (
+                "wrong-seclabel",
+                lambda root: replace_text(
+                    root / rc,
+                    "seclabel u:r:recovery:s0",
+                    "seclabel u:r:tee:s0",
+                ),
+                "options",
+            ),
+            (
+                "add-mkdir",
+                lambda root: append_text(
+                    root / rc, "    mkdir /mnt/vendor/productinfo\n"
+                ),
+                "must not create directories",
+            ),
+            (
+                "add-trigger",
+                lambda root: append_text(
+                    root / rc,
+                    "\non property:vendor.sprd.storageproxyd.enabled=1\n"
+                    "    start vendor.prodproxy\n",
+                ),
+                "must not define action triggers",
+            ),
+            (
+                "add-forbidden-proxy",
+                lambda root: append_text(
+                    root / rc, "    setenv PROXY vendor.nsproxy\n"
+                ),
+                "must not contain stock triggers or unrelated storage proxies",
+            ),
+            (
+                "extra-service",
+                lambda root: append_text(
+                    root / rc,
+                    "\nservice vendor.extra /vendor/bin/sprdstorageproxyd -f ns\n"
+                    "    disabled\n",
+                ),
+                "expected exactly two service sections",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage2_rejects_scope_fallback_and_board_errors(self) -> None:
+        board = self.BOARD
+        common = self.COMMON
+        cases = (
+            (
+                "common-restores-productinfo-mkdir",
+                lambda root: replace_text(
+                    root / common,
+                    "    mkdir /data/vendor/local/otpdata 0777 system root\n",
+                    "    mkdir /mnt/vendor/productinfo 0771 system root\n"
+                    "    mkdir /data/vendor/local/otpdata 0777 system root\n",
+                ),
+                "retains rootfs /mnt/vendor productinfo fallback",
+            ),
+            (
+                "deferred-keyring-changed",
+                lambda root: replace_text(
+                    root / common,
+                    "    install_keyring\n",
+                    "    install_keyring\n    install_keyring\n",
+                ),
+                "deferred install_keyring block changed",
+            ),
+            (
+                "stock-storageproxyd-rc-present",
+                lambda root: write_file(
+                    root
+                    / "recovery/root/vendor/etc/init/"
+                    "storageproxyd_android.rc",
+                    "service vendor.nsproxy /vendor/bin/sprdstorageproxyd -f ns\n",
+                ),
+                "forbidden stock storageproxyd_android.rc path",
+            ),
+            (
+                "extra-storage-proxy-path",
+                lambda root: write_file(
+                    root / "recovery/root/vendor/lib64/libsprdstorage.so",
+                    "x",
+                ),
+                "forbidden extra Stage 2 storage-proxy path",
+            ),
+            (
+                "unrelated-proxy-rc",
+                lambda root: write_file(
+                    root
+                    / "recovery/root/vendor/etc/init/extra_proxy.rc",
+                    "service vendor.teensproxy /vendor/bin/sprdstorageproxyd "
+                    "-f teens\n    disabled\n",
+                ),
+                "forbidden stock/unrelated storage proxy",
+            ),
+            (
+                "rootfs-mkdir-in-rc",
+                lambda root: append_text(
+                    root / board,
+                    "\non boot\n"
+                    "    mkdir /mnt/vendor/productinfo 0771 system root\n",
+                ),
+                "forbidden rootfs productinfo/mnt/vendor mkdir fallback",
+            ),
+            (
+                "board-missing-helper-start",
+                lambda root: replace_text(
+                    root / board,
+                    "    class_start early_hal\n"
+                    "    start vendor.sprdstorage-setup\n",
+                    "    class_start early_hal\n",
+                ),
+                "board rc on boot commands",
+            ),
+            (
+                "board-helper-before-classes",
+                lambda root: replace_text(
+                    root / board,
+                    "    class_start early_hal\n"
+                    "    start vendor.sprdstorage-setup\n",
+                    "    start vendor.sprdstorage-setup\n"
+                    "    class_start early_hal\n",
+                ),
+                "board rc on boot commands",
+            ),
+            (
+                "board-direct-proxy-start",
+                lambda root: append_text(
+                    root / board,
+                    "\non property:foo=bar\n"
+                    "    start vendor.prodproxy\n",
+                ),
+                "must not start vendor.prodproxy or unrelated proxies directly",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage2_rejects_test_coverage_and_audit_errors(self) -> None:
+        tests = "tests/test_prodnv_stage2.py"
+        audit = "recovery/OVERLAY_AUDIT.md"
+        heading = "## 21. Stage 2: prodNV storage proxy and fail-closed mount gate"
+        cases = (
+            (
+                "missing-tests",
+                lambda root: (root / tests).unlink(),
+                "Stage 2 tests missing: %s" % tests,
+            ),
+            (
+                "missing-test-marker",
+                lambda root: replace_text(
+                    root / tests,
+                    "test_helper_fail_closed_mount_and_start_only_proxy",
+                    "test_other",
+                ),
+                "Stage 2 tests lack coverage marker(s): "
+                "test_helper_fail_closed_mount_and_start_only_proxy",
+            ),
+            (
+                "missing-audit-section",
+                lambda root: replace_text(root / audit, heading, "## 21. Other"),
+                "Stage 2 audit section 21 missing or mistitled",
+            ),
+            (
+                "incomplete-audit-section",
+                lambda root: replace_text(
+                    root / audit,
+                    "no libraries are copied",
+                    "libraries omitted",
+                ),
+                "Stage 2 audit section 21 is incomplete",
+            ),
+        )
+        self.assertMutationFails(cases, "")
+
+    def test_stage2_rejects_docs_build_and_workflow_errors(self) -> None:
+        build = "ci/build_orangefox.sh"
+        workflow = ".github/workflows/build-orangefox.yml"
+        cases = (
+            (
+                "missing-readme-proxy-hash",
+                lambda root: replace_text(
+                    root / "README.md",
+                    "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473",
+                    "0" * 64,
+                ),
+                "README.md missing Stage 2 marker(s)",
+            ),
+            (
+                "missing-agents-no-libraries-marker",
+                lambda root: replace_text(
+                    root / "AGENTS.md",
+                    "no libraries are copied",
+                    "libraries omitted",
+                ),
+                "AGENTS.md missing Stage 2 marker(s)",
+            ),
+            (
+                "missing-build-script",
+                lambda root: (root / build).unlink(),
+                "Stage 2 build wiring invalid: missing ci/build_orangefox.sh",
+            ),
+            (
+                "missing-build-function-marker",
+                lambda root: replace_text(
+                    root / build,
+                    "verify_stage2_prodnv_proxy",
+                    "verify_other_stage",
+                ),
+                "Stage 2 build wiring invalid: missing marker "
+                "verify_stage2_prodnv_proxy",
+            ),
+            (
+                "missing-build-result-marker",
+                lambda root: replace_text(
+                    root / build, "STAGE2_RESULT", "STAGE2_OTHER"
+                ),
+                "Stage 2 build wiring invalid: missing marker STAGE2_RESULT",
+            ),
+            (
+                "missing-workflow",
+                lambda root: (root / workflow).unlink(),
+                "Stage 2 GitHub Actions workflow invalid: missing "
+                ".github/workflows/build-orangefox.yml",
+            ),
+            (
+                "missing-workflow-step-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "Verify Stage 2 prodNV storage proxy payload",
+                    "Verify other payload",
+                ),
+                "workflow payload verification missing Verify Stage 2",
+            ),
+            (
+                "missing-workflow-artifact-marker",
+                lambda root: replace_text(
+                    root / workflow,
+                    "STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt",
+                    "OTHER_PAYLOAD_VERIFIED.txt",
+                ),
+                "workflow payload verification missing "
+                "STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt",
+            ),
+            (
+                "missing-workflow-client-tn",
+                lambda root: replace_text(
+                    root / workflow, "client.tn", "client_tn"
+                ),
+                "workflow payload verification missing client.tn",
+            ),
+            (
+                "missing-workflow-line-330",
+                lambda root: replace_text(
+                    root / workflow, "line 330", "line three thirty"
+                ),
+                "workflow payload verification missing line 330",
             ),
         )
         self.assertMutationFails(cases, "")

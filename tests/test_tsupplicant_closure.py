@@ -5,7 +5,8 @@ Stage 1 adds only the stock TAM loader ``tsupplicant``, the whole stock ASTO
 ``gatekeeper.elf`` container and a minimal recovery ``tsupplicant.rc`` using
 the existing ``class core`` ordering before the gatekeeper ``class hal``
 service.  These tests guard the exact bytes, modes, rc service/options and
-the unchanged gatekeeper/board/keyring configuration.
+the unchanged gatekeeper/board/keyring configuration.  Stage 2 is limited to
+the exact prodNV storage-proxy artifacts; unrelated proxies remain forbidden.
 
 Run:
     python3 -m unittest tests/test_tsupplicant_closure.py -v
@@ -66,6 +67,14 @@ DEFERRED_TRIGGER = (
 )
 DEFERRED_ACTION = "install_keyring"
 
+STAGE2_RC = (
+    RECOVERY_ROOT / "vendor" / "etc" / "init" / "storageproxyd_recovery.rc"
+)
+STAGE2_BINARY = RECOVERY_ROOT / "vendor" / "bin" / "sprdstorageproxyd"
+STAGE2_ALLOWED_PATHS = {
+    "vendor/bin/sprdstorageproxyd",
+    "vendor/etc/init/storageproxyd_recovery.rc",
+}
 STAGE2_CODE_MARKERS = (
     "sprdstorageproxyd",
     "storageproxy",
@@ -74,6 +83,16 @@ STAGE2_CODE_MARKERS = (
     "vendor.prodproxy",
     "vendor.teensproxy",
     "vendor.sprdstorage-setup",
+)
+STAGE2_FORBIDDEN_MARKERS = (
+    "vendor.rpmbproxy",
+    "vendor.nsproxy",
+    "vendor.teensproxy",
+    "vendor.emmcproxy",
+    "vendor.plaintext",
+    "storageproxyd_android.rc",
+    "ro.vendor.tee.gpapi.support",
+    "vendor.sprd.storageproxyd.enabled",
 )
 
 
@@ -176,7 +195,7 @@ class TsupplicantClosureTests(unittest.TestCase):
         self.assertEqual(header, TSUPPLICANT_SERVICE_LINE)
         self.assertEqual(options, TSUPPLICANT_OPTIONS)
 
-    def test_recovery_services_unique_and_no_stage2(self) -> None:
+    def test_recovery_services_unique_and_stage2_prodnv_only(self) -> None:
         service_locations = {}
         for rc_path in _rc_files():
             text = rc_path.read_text(encoding="utf-8")
@@ -190,8 +209,25 @@ class TsupplicantClosureTests(unittest.TestCase):
                 code = _strip_comment(raw).strip()
                 if not code:
                     continue
-                for marker in STAGE2_CODE_MARKERS:
+                for marker in STAGE2_FORBIDDEN_MARKERS:
                     self.assertNotIn(marker, code, "%s: %s" % (rc_path, code))
+                if rc_path == BOARD_RC:
+                    if code == "start vendor.sprdstorage-setup":
+                        continue
+                if rc_path != STAGE2_RC:
+                    for marker in STAGE2_CODE_MARKERS:
+                        self.assertNotIn(
+                            marker, code, "%s: %s" % (rc_path, code)
+                        )
+                else:
+                    for marker in (
+                        "vendor.rpmbproxy",
+                        "vendor.nsproxy",
+                        "vendor.teensproxy",
+                        "vendor.emmcproxy",
+                        "vendor.plaintext",
+                    ):
+                        self.assertNotIn(marker, code, "%s: %s" % (rc_path, code))
 
         duplicates = {
             name: paths
@@ -202,12 +238,19 @@ class TsupplicantClosureTests(unittest.TestCase):
         self.assertEqual(
             service_locations.get("vendor.tsupplicant"), [TSUPPLICANT_RC]
         )
+        self.assertEqual(service_locations.get("vendor.prodproxy"), [STAGE2_RC])
+        self.assertEqual(
+            service_locations.get("vendor.sprdstorage-setup"), [STAGE2_RC]
+        )
+        self.assertTrue(STAGE2_BINARY.is_file())
+        self.assertTrue(STAGE2_RC.is_file())
 
         for path in sorted(RECOVERY_ROOT.rglob("*")):
-            rel = path.relative_to(RECOVERY_ROOT).as_posix().lower()
-            self.assertNotIn("storageproxy", rel)
-            self.assertNotIn("sprdstorage", rel)
-            self.assertNotIn("storageproxyd_recovery.rc", rel)
+            rel = path.relative_to(RECOVERY_ROOT).as_posix()
+            lower = rel.lower()
+            if "storageproxy" in lower or "sprdstorage" in lower:
+                self.assertIn(rel, STAGE2_ALLOWED_PATHS)
+            self.assertNotIn("storageproxyd_android.rc", lower)
 
     def test_gatekeeper_rc_class_hal_and_board_order(self) -> None:
         self.assertTrue(GATEKEEPER_RC.is_file(), GATEKEEPER_RC)

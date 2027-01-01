@@ -1526,11 +1526,439 @@ jobs:
               "disabled/oneshot/triggers/storage proxies, gatekeeper rc class hal, core-before-hal "
               "board order, deferred install_keyring unchanged; expected tsupplicant logs "
               "'fopen (/vendor/firmware/gatekeeper.elf) success!' and 'fize_sizse is 90448' "
-              "with no TIPC err=110; storage proxies are not included; pre-PIN gate (run twice, "
+              "with no TIPC err=110; Stage 1 adds no storage proxies; pre-PIN gate (run twice, "
               "require identical PIDs for hwservicemanager, gatekeeper HAL and tsupplicant): %s"
               % (run_label, pre_pin_command)
           )
           with open(os.path.join(artifacts_dir, "STAGE1_GATEKEEPER_TAM_PAYLOAD_VERIFIED.txt"), "w", encoding="utf-8") as fh:
+              fh.write(summary + "\n")
+          print(summary)
+          PY
+
+      - name: Verify Stage 2 prodNV storage proxy payload
+        if: always() && steps.build.outcome == 'success'
+        env:
+          OUT_DIR: ${{ github.workspace }}/workspace/out/target/product/RMX3834
+          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p "$ARTIFACTS_DIR"
+          python3 - "$OUT_DIR" "$ARTIFACTS_DIR" "${RUN_NUMBER}-${RUN_ATTEMPT}" <<'PY'
+          import hashlib
+          import os
+          import re
+          import stat
+          import sys
+
+          out_dir, artifacts_dir, run_label = sys.argv[1:4]
+          root = os.path.join(out_dir, "recovery", "root")
+          errors = []
+
+
+          def read_regular(rel, label, expected_mode):
+              path = os.path.join(root, rel)
+              try:
+                  st = os.lstat(path)
+              except OSError as exc:
+                  errors.append("missing prepared %s (%s): %s" % (label, rel, exc))
+                  return None
+              if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                  errors.append("prepared %s is not a regular non-symlink file" % label)
+                  return None
+              mode = st.st_mode & 0o777
+              if mode != expected_mode:
+                  errors.append(
+                      "prepared %s mode %04o, expected %04o"
+                      % (label, mode, expected_mode)
+                  )
+              try:
+                  with open(path, "rb") as fh:
+                      return fh.read()
+              except OSError as exc:
+                  errors.append("cannot read prepared %s: %s" % (label, exc))
+                  return None
+
+
+          def strip_comment(line):
+              if line.lstrip().startswith("#"):
+                  return ""
+              return line.split("#", 1)[0]
+
+
+          def parse_sections(text):
+              sections = []
+              current = None
+              for raw in text.splitlines():
+                  code_raw = strip_comment(raw).rstrip()
+                  if not code_raw.strip():
+                      continue
+                  if not code_raw[:1].isspace():
+                      header = " ".join(code_raw.strip().split())
+                      current = {
+                          "kind": header.split(None, 1)[0],
+                          "header": header,
+                          "commands": [],
+                      }
+                      sections.append(current)
+                  elif current is not None:
+                      current["commands"].append(" ".join(code_raw.strip().split()))
+              return sections
+
+
+          def active_lines(text):
+              lines = []
+              for number, raw in enumerate(text.splitlines(), 1):
+                  code = strip_comment(raw).strip()
+                  if code:
+                      lines.append((number, code))
+              return lines
+
+
+          def read_utf8(data, label):
+              if data is None:
+                  return None
+              if b"\x00" in data:
+                  errors.append("prepared %s contains NUL bytes" % label)
+                  return None
+              try:
+                  return data.decode("utf-8")
+              except UnicodeDecodeError:
+                  errors.append("prepared %s is not valid UTF-8" % label)
+                  return None
+
+
+          proxy_data = read_regular(
+              "vendor/bin/sprdstorageproxyd", "stock sprdstorageproxyd", 0o755
+          )
+          if proxy_data is not None:
+              if len(proxy_data) != 96776:
+                  errors.append(
+                      "stock sprdstorageproxyd size %d != 96776" % len(proxy_data)
+                  )
+              if proxy_data[:4] != b"\x7fELF":
+                  errors.append("stock sprdstorageproxyd is not ELF")
+              digest = hashlib.sha256(proxy_data).hexdigest()
+              if digest != "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473":
+                  errors.append("stock sprdstorageproxyd SHA-256 %s != expected" % digest)
+
+          rc_data = read_regular(
+              "vendor/etc/init/storageproxyd_recovery.rc",
+              "storageproxyd_recovery.rc",
+              0o644,
+          )
+          if rc_data is not None and not rc_data.endswith(b"\n"):
+              errors.append("storageproxyd_recovery.rc must end with a trailing newline")
+          rc_text = read_utf8(rc_data, "storageproxyd_recovery.rc")
+          if rc_text is not None:
+              comments = [
+                  line.strip()
+                  for line in rc_text.splitlines()
+                  if line.lstrip().startswith("#")
+              ]
+              comment_text = " ".join(comments).lower()
+              if (
+                  not comments
+                  or "recovery" not in comment_text
+                  or "prodnv" not in comment_text
+              ):
+                  errors.append(
+                      "storageproxyd_recovery.rc must explain the recovery-only prodNV gate"
+                  )
+              for number, code in active_lines(rc_text):
+                  if code.split()[0] == "on":
+                      errors.append(
+                          "storageproxyd_recovery.rc:%d has action trigger: %s"
+                          % (number, code)
+                      )
+                  if "mkdir" in code:
+                      errors.append(
+                          "storageproxyd_recovery.rc:%d creates directories: %s"
+                          % (number, code)
+                      )
+                  for marker in (
+                      "factorytest",
+                      "ro.bootmode=cali",
+                      "vendor.sprd.storageproxyd.enabled",
+                      "ro.vendor.tee.gpapi.support",
+                      "post-fs-data",
+                      "class late_start",
+                      "storageproxyd_android.rc",
+                      "vendor.rpmbproxy",
+                      "vendor.nsproxy",
+                      "vendor.teensproxy",
+                      "vendor.emmcproxy",
+                      "vendor.plaintext",
+                  ):
+                      if marker in code:
+                          errors.append(
+                              "storageproxyd_recovery.rc:%d has forbidden %s: %s"
+                              % (number, marker, code)
+                          )
+              sections = parse_sections(rc_text)
+              if len(sections) != 2:
+                  errors.append(
+                      "storageproxyd_recovery.rc must contain exactly two service sections and no triggers, found %d"
+                      % len(sections)
+                  )
+              else:
+                  by_name = {}
+                  for section in sections:
+                      if section["kind"] != "service":
+                          errors.append(
+                              "storageproxyd_recovery.rc section is not a service"
+                          )
+                          continue
+                      parts = section["header"].split()
+                      if len(parts) < 2:
+                          errors.append(
+                              "storageproxyd_recovery.rc malformed service: %r"
+                              % section["header"]
+                          )
+                          continue
+                      by_name[parts[1]] = section
+                  expected_header_proxy = "service vendor.prodproxy /vendor/bin/sprdstorageproxyd -f prodnv -d /dev/trusty-ipc-dev0 -p /mnt/vendor/productinfo/sprd_ss"
+                  expected_header_setup = "service vendor.sprdstorage-setup /system/bin/rmx3834-prodnv-setup.sh"
+                  if set(by_name) != {"vendor.sprdstorage-setup", "vendor.prodproxy"}:
+                      errors.append(
+                          "storageproxyd_recovery.rc services %r != expected vendor.sprdstorage-setup and vendor.prodproxy"
+                          % sorted(by_name)
+                      )
+                  for name, expected_header, expected_options in (
+                      (
+                          "vendor.sprdstorage-setup",
+                          expected_header_setup,
+                          [
+                              "user root",
+                              "group root system",
+                              "disabled",
+                              "oneshot",
+                              "seclabel u:r:recovery:s0",
+                          ],
+                      ),
+                      (
+                          "vendor.prodproxy",
+                          expected_header_proxy,
+                          [
+                              "disabled",
+                              "oneshot",
+                              "group system",
+                              "seclabel u:r:recovery:s0",
+                          ],
+                      ),
+                  ):
+                      section = by_name.get(name)
+                      if section is None:
+                          continue
+                      if section["header"] != expected_header:
+                          errors.append(
+                              "storageproxyd_recovery.rc %s header %r != %r"
+                              % (name, section["header"], expected_header)
+                          )
+                      if section["commands"] != expected_options:
+                          errors.append(
+                              "storageproxyd_recovery.rc %s options %r != %r"
+                              % (name, section["commands"], expected_options)
+                          )
+                      if name == "vendor.prodproxy" and any(
+                          option == "user" or option.startswith("user ")
+                          for option in section["commands"]
+                      ):
+                          errors.append(
+                              "vendor.prodproxy must omit user (binary drops to uid/gid 1000 itself)"
+                          )
+
+          helper_data = read_regular(
+              "system/bin/rmx3834-prodnv-setup.sh",
+              "prodNV setup helper",
+              0o755,
+          )
+          if helper_data is not None and not helper_data.endswith(b"\n"):
+              errors.append(
+                  "rmx3834-prodnv-setup.sh must end with a trailing newline"
+              )
+          helper_text = read_utf8(helper_data, "prodNV setup helper")
+          if helper_text is not None:
+              for marker in (
+                  "#!/system/bin/sh",
+                  "MOUNT_POINT=/mnt/vendor",
+                  "BLOCK_DEV=/dev/block/by-name/prodnv",
+                  "EXPECTED_REAL=/dev/block/mmcblk0p1",
+                  "MOUNT_OPTS=noatime,nosuid,nodev,nomblk_io_submit,noauto_da_alloc",
+                  "/proc/mounts",
+                  "realpath",
+                  "mountpoint -q",
+                  'mount -t ext4 -o "$MOUNT_OPTS" "$BLOCK_DEV" "$MOUNT_POINT"',
+                  "PRODUCTINFO_DIR=/mnt/vendor/productinfo",
+                  "SS_DIR=/mnt/vendor/productinfo/sprd_ss",
+                  '[ ! -d "$PRODUCTINFO_DIR" ]',
+                  '[ ! -d "$SS_DIR" ]',
+                  "refusing empty directory fallback",
+                  "TRUSTY_DEV=/dev/trusty-ipc-dev0",
+                  "start vendor.prodproxy",
+                  "exit 1",
+                  "exit 0",
+              ):
+                  if marker not in helper_text:
+                      errors.append(
+                          "rmx3834-prodnv-setup.sh missing marker %r" % marker
+                      )
+              mkdir_lines = []
+              starts = []
+              for number, code in active_lines(helper_text):
+                  if "mkdir" in code:
+                      mkdir_lines.append(code)
+                      if (
+                          "productinfo" in code
+                          or "sprd_ss" in code
+                          or "PRODUCTINFO_DIR" in code
+                          or "SS_DIR" in code
+                      ):
+                          errors.append(
+                              "rmx3834-prodnv-setup.sh:%d must never create productinfo/sprd_ss: %s"
+                              % (number, code)
+                          )
+                  if re.search(r"(?:^|[;&|]\s*)(?:stop|restart)\s+", code):
+                      errors.append(
+                          "rmx3834-prodnv-setup.sh:%d must not stop/restart services: %s"
+                          % (number, code)
+                      )
+                  if any(
+                      marker in code
+                      for marker in ("tsupplicant", "gatekeeper", "setprop", "rmdir")
+                  ):
+                      errors.append(
+                          "rmx3834-prodnv-setup.sh:%d references forbidden action: %s"
+                          % (number, code)
+                      )
+                  match = re.search(r"(?:^|[;&|]\s*)start\s+(\S+)", code)
+                  if match:
+                      starts.append(match.group(1))
+              expected_mkdir = (
+                  'mkdir -p "$MOUNT_POINT" || fail "cannot create mount point $MOUNT_POINT"'
+              )
+              if mkdir_lines != [expected_mkdir]:
+                  errors.append(
+                      "rmx3834-prodnv-setup.sh must only mkdir the /mnt/vendor mount point, found %r"
+                      % mkdir_lines
+                  )
+              if starts != ["vendor.prodproxy"]:
+                  errors.append(
+                      "rmx3834-prodnv-setup.sh must start only vendor.prodproxy, found %r"
+                      % starts
+                  )
+              if (
+                  'fail "missing $SS_DIR on mounted prodNV; refusing empty directory fallback"'
+                  not in helper_text
+              ):
+                  errors.append(
+                      "rmx3834-prodnv-setup.sh must fail closed when prodNV lacks productinfo/sprd_ss"
+                  )
+
+          board_data = read_regular(
+              "init.recovery.ums9230_hulk.rc", "board recovery rc", 0o644
+          )
+          board_text = read_utf8(board_data, "board recovery rc")
+          if board_text is not None:
+              boot_commands = []
+              for section in parse_sections(board_text):
+                  if section["kind"] == "on" and section["header"] == "on boot":
+                      boot_commands.extend(section["commands"])
+              expected_boot = [
+                  "class_start core",
+                  "class_start hal",
+                  "class_start early_hal",
+                  "start vendor.sprdstorage-setup",
+              ]
+              if boot_commands != expected_boot:
+                  errors.append(
+                      "board rc on boot commands %r != expected %r"
+                      % (boot_commands, expected_boot)
+                  )
+              for rc_name in sorted(os.listdir(root)):
+                  if not rc_name.endswith(".rc"):
+                      continue
+                  rc_path = os.path.join(root, rc_name)
+                  try:
+                      rc_other = open(rc_path, "rb").read()
+                  except OSError:
+                      continue
+                  rc_other_text = read_utf8(rc_other, rc_name)
+                  if rc_other_text is None:
+                      continue
+                  for section in parse_sections(rc_other_text):
+                      if section["kind"] != "on":
+                          continue
+                      for command in section["commands"]:
+                          if command.startswith("start vendor.prodproxy") or any(
+                              marker in command
+                              for marker in (
+                                  "vendor.rpmbproxy",
+                                  "vendor.nsproxy",
+                                  "vendor.teensproxy",
+                              )
+                          ):
+                              errors.append(
+                                  "%s: rc action must not start vendor.prodproxy or unrelated proxies directly: %s"
+                                  % (rc_name, command)
+                              )
+
+          common_data = read_regular(
+              "init.recovery.common.rc", "common recovery rc", 0o644
+          )
+          common_text = read_utf8(common_data, "common recovery rc")
+          if common_text is not None:
+              for number, code in active_lines(common_text):
+                  if "/mnt/vendor/productinfo" in code or (
+                      "mkdir" in code and "/mnt/vendor" in code
+                  ):
+                      errors.append(
+                          "common recovery rc:%d retains rootfs /mnt/vendor productinfo fallback: %s"
+                          % (number, code)
+                      )
+              common_sections = parse_sections(common_text)
+              deferred_trigger = (
+                  "on property:ro.crypto.state=encrypted && property:ro.crypto.type=file"
+              )
+              if (
+                  not common_sections
+                  or common_sections[-1]["kind"] != "on"
+                  or common_sections[-1]["header"] != deferred_trigger
+                  or common_sections[-1]["commands"] != ["install_keyring"]
+              ):
+                  errors.append(
+                      "common recovery rc final deferred install_keyring block changed"
+                  )
+
+          if os.path.exists(os.path.join(root, "vendor/etc/init/storageproxyd_android.rc")):
+              errors.append(
+                  "prepared recovery root must not contain stock storageproxyd_android.rc"
+              )
+
+          if errors:
+              print(
+                  "::error::Stage 2 prodNV storage proxy payload verification failed: "
+                  + "; ".join(errors)
+              )
+              sys.exit(1)
+          pre_pin_command = '''adb -s YOUR_DEVICE_SERIAL shell "ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'"'''
+          mount_check_command = '''adb -s YOUR_DEVICE_SERIAL shell "grep /mnt/vendor /proc/mounts; ls -ld /mnt/vendor/productinfo/sprd_ss"'''
+          summary = (
+              "run-%s Stage 2 prodNV storage proxy verified: stock sprdstorageproxyd 96776 B 0755 "
+              "SHA-256 1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473, "
+              "storageproxyd_recovery.rc defines disabled oneshot vendor.sprdstorage-setup and "
+              "vendor.prodproxy (-f prodnv -d /dev/trusty-ipc-dev0 -p /mnt/vendor/productinfo/sprd_ss, "
+              "group system, no user, recovery seclabel) with no stock triggers/proxies; "
+              "rmx3834-prodnv-setup.sh mounts real prodNV (/dev/block/by-name/prodnv -> "
+              "/dev/block/mmcblk0p1, ext4) at /mnt/vendor with no empty-directory fallback and "
+              "refuses to start on missing /mnt/vendor/productinfo/sprd_ss; board starts "
+              "vendor.sprdstorage-setup after core/hal/early_hal; rootfs productinfo mkdir removed; "
+              "deferred install_keyring unchanged; hardware pre-PIN: two stable process reads (%s) "
+              "with unchanged PIDs for hwservicemanager, tsupplicant, gatekeeper HAL and "
+              "vendor.prodproxy, real prodNV mount and /mnt/vendor/productinfo/sprd_ss present (%s), "
+              "and Trusty client.tn created or at least no TA line 330 -13 before one PIN"
+              % (run_label, pre_pin_command, mount_check_command)
+          )
+          with open(os.path.join(artifacts_dir, "STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt"), "w", encoding="utf-8") as fh:
               fh.write(summary + "\n")
           print(summary)
           PY

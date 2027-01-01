@@ -5331,45 +5331,68 @@ def check_stage1_tsupplicant_closure(root: Path, report: Report) -> None:
         )
 
     stage2_errors: List[str] = []
+    allowed_stage2_paths = {
+        "vendor/bin/sprdstorageproxyd",
+        "vendor/etc/init/storageproxyd_recovery.rc",
+    }
+    allowed_stage2_rc_rel = "recovery/root/vendor/etc/init/storageproxyd_recovery.rc"
+    forbidden_anywhere_markers = (
+        "vendor.rpmbproxy",
+        "vendor.nsproxy",
+        "vendor.teensproxy",
+        "vendor.emmcproxy",
+        "vendor.plaintext",
+    )
+    allowed_stage2_markers = (
+        "sprdstorageproxyd",
+        "storageproxy",
+        "vendor.prodproxy",
+        "vendor.sprdstorage-setup",
+    )
     if overlay.is_dir():
         for path in sorted(overlay.rglob("*")):
             rel = path.relative_to(overlay).as_posix()
             lower = rel.lower()
             if "storageproxy" in lower or "sprdstorage" in lower:
-                stage2_errors.append(
-                    "forbidden Stage 2 storage proxy path: recovery/root/%s"
-                    % rel
-                )
+                if rel not in allowed_stage2_paths:
+                    stage2_errors.append(
+                        "forbidden Stage 2 storage proxy path: recovery/root/%s"
+                        % rel
+                    )
         for rc_file in sorted(overlay.rglob("*.rc")):
             rel = rc_file.relative_to(root).as_posix()
             lines = _active_code_lines(rc_file)
             if lines is None:
                 continue
             for number, code in lines:
-                if any(
-                    marker in code
-                    for marker in (
-                        "sprdstorageproxyd",
-                        "vendor.rpmbproxy",
-                        "vendor.nsproxy",
-                        "vendor.prodproxy",
-                        "vendor.teensproxy",
-                        "vendor.sprdstorage-setup",
+                if any(marker in code for marker in forbidden_anywhere_markers):
+                    stage2_errors.append(
+                        "%s:%d: forbidden Stage 2 storage proxy rc: %s"
+                        % (rel, number, code)
                     )
+                    continue
+                if rel == allowed_stage2_rc_rel:
+                    continue
+                if (
+                    rel == "recovery/root/init.recovery.ums9230_hulk.rc"
+                    and code == "start vendor.sprdstorage-setup"
                 ):
+                    continue
+                if any(marker in code for marker in allowed_stage2_markers):
                     stage2_errors.append(
                         "%s:%d: forbidden Stage 2 storage proxy rc: %s"
                         % (rel, number, code)
                     )
     if stage2_errors:
         report.fail(
-            "Stage 1 must not include Stage 2 storage proxies: %s"
+            "Stage 1 found unsupported Stage 2 storage proxies: %s"
             % "; ".join(stage2_errors)
         )
     else:
         report.ok(
-            "Stage 1 overlay contains no Stage 2 storage-proxy files or rc; "
-            "storage proxies are not included"
+            "Stage 1 adds no storage proxies; only the exact Stage 2 prodNV "
+            "storage-proxy artifacts are permitted and unrelated storage "
+            "proxies/triggers are absent"
         )
 
     gatekeeper_errors: List[str] = []
@@ -5528,7 +5551,7 @@ def check_stage1_tsupplicant_closure(root: Path, report: Report) -> None:
                     "test_stock_tsupplicant_artifact_exact",
                     "test_gatekeeper_ta_whole_asto_container",
                     "test_tsupplicant_rc_exact_service_and_options",
-                    "test_recovery_services_unique_and_no_stage2",
+                    "test_recovery_services_unique_and_stage2_prodnv_only",
                     "test_gatekeeper_rc_class_hal_and_board_order",
                     "test_deferred_install_keyring_block_unchanged",
                 )
@@ -5582,7 +5605,7 @@ def check_stage1_tsupplicant_closure(root: Path, report: Report) -> None:
                     "err=110",
                     "hwservicemanager",
                     STAGE1_PRE_PIN_COMMAND,
-                    "storage proxies are not included",
+                    "Stage 1 adds no storage proxies",
                     "Stage 2",
                 )
                 missing_terms = [
@@ -5623,7 +5646,7 @@ def check_stage1_tsupplicant_closure(root: Path, report: Report) -> None:
                 "fopen (/vendor/firmware/gatekeeper.elf) success!",
                 "fize_sizse is 90448",
                 STAGE1_PRE_PIN_COMMAND,
-                "storage proxies are not included",
+                "Stage 1 adds no storage proxies",
             )
             if term not in doc_text
         ]
@@ -5639,8 +5662,8 @@ def check_stage1_tsupplicant_closure(root: Path, report: Report) -> None:
     else:
         report.ok(
             "README.md and AGENTS.md document Stage 1 artifacts/hashes, "
-            "expected tsupplicant logs, the pre-PIN gate, and that storage "
-            "proxies are not included"
+            "expected tsupplicant logs, the pre-PIN gate, and that Stage 1 "
+            "adds no storage proxies"
         )
 
     build_script = root / "ci" / "build_orangefox.sh"
@@ -5735,6 +5758,879 @@ def check_stage1_tsupplicant_closure(root: Path, report: Report) -> None:
             "Stage 1 .github/workflows/build-orangefox.yml verifies the "
             "prepared stock tsupplicant, whole ASTO gatekeeper.elf and exact "
             "tsupplicant rc payload"
+        )
+
+
+STAGE2_PROXY_REL = "vendor/bin/sprdstorageproxyd"
+STAGE2_PROXY_SIZE = 96776
+STAGE2_PROXY_SHA256 = (
+    "1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473"
+)
+STAGE2_PROXY_MODE = 0o755
+STAGE2_RC_REL = "vendor/etc/init/storageproxyd_recovery.rc"
+STAGE2_HELPER_REL = "system/bin/rmx3834-prodnv-setup.sh"
+STAGE2_PROXY_SERVICE_LINE = (
+    "service vendor.prodproxy /vendor/bin/sprdstorageproxyd "
+    "-f prodnv -d /dev/trusty-ipc-dev0 "
+    "-p /mnt/vendor/productinfo/sprd_ss"
+)
+STAGE2_PROXY_OPTIONS = (
+    "disabled",
+    "oneshot",
+    "group system",
+    "seclabel u:r:recovery:s0",
+)
+STAGE2_SETUP_SERVICE_LINE = (
+    "service vendor.sprdstorage-setup "
+    "/system/bin/rmx3834-prodnv-setup.sh"
+)
+STAGE2_SETUP_OPTIONS = (
+    "user root",
+    "group root system",
+    "disabled",
+    "oneshot",
+    "seclabel u:r:recovery:s0",
+)
+STAGE2_BOARD_RC_REL = "init.recovery.ums9230_hulk.rc"
+STAGE2_COMMON_RC_REL = "init.recovery.common.rc"
+STAGE2_TEST_REL = "tests/test_prodnv_stage2.py"
+STAGE2_AUDIT_HEADING = (
+    "## 21. Stage 2: prodNV storage proxy and fail-closed mount gate"
+)
+STAGE2_PRE_PIN_COMMAND = STAGE1_PRE_PIN_COMMAND
+STAGE2_MOUNT_CHECK_COMMAND = (
+    "adb -s YOUR_DEVICE_SERIAL shell "
+    '"grep /mnt/vendor /proc/mounts; '
+    'ls -ld /mnt/vendor/productinfo/sprd_ss"'
+)
+STAGE2_HELPER_MARKERS = (
+    "#!/system/bin/sh",
+    "MOUNT_POINT=/mnt/vendor",
+    "BLOCK_DEV=/dev/block/by-name/prodnv",
+    "EXPECTED_REAL=/dev/block/mmcblk0p1",
+    "MOUNT_OPTS=noatime,nosuid,nodev,nomblk_io_submit,noauto_da_alloc",
+    "/proc/mounts",
+    "realpath",
+    "mountpoint -q",
+    'mount -t ext4 -o "$MOUNT_OPTS" "$BLOCK_DEV" "$MOUNT_POINT"',
+    "PRODUCTINFO_DIR=/mnt/vendor/productinfo",
+    "SS_DIR=/mnt/vendor/productinfo/sprd_ss",
+    '[ ! -d "$PRODUCTINFO_DIR" ]',
+    '[ ! -d "$SS_DIR" ]',
+    "refusing empty directory fallback",
+    "TRUSTY_DEV=/dev/trusty-ipc-dev0",
+    "start vendor.prodproxy",
+    "exit 1",
+    "exit 0",
+)
+
+
+def check_stage2_prodnv_proxy(root: Path, report: Report) -> None:
+    """Validate the Stage 2 prodNV storage proxy and fail-closed mount gate."""
+    overlay = root / "recovery" / "root"
+
+    def read_artifact(
+        rel: str, label: str
+    ) -> Tuple[Optional[bytes], Optional[os.stat_result], List[str]]:
+        path = overlay / rel
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            return None, None, [
+                "missing %s recovery/root/%s: %s" % (label, rel, exc)
+            ]
+        if path.is_symlink() or not stat.S_ISREG(st.st_mode):
+            return None, None, [
+                "recovery/root/%s must be a regular non-symlink file" % rel
+            ]
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            return None, st, [
+                "cannot read recovery/root/%s: %s" % (rel, exc)
+            ]
+        return data, st, []
+
+    artifact_errors: List[str] = []
+    proxy_data, proxy_st, proxy_read_errors = read_artifact(
+        STAGE2_PROXY_REL, "stock sprdstorageproxyd"
+    )
+    artifact_errors.extend(proxy_read_errors)
+    if proxy_data is not None and proxy_st is not None:
+        mode = proxy_st.st_mode & 0o777
+        if mode != STAGE2_PROXY_MODE:
+            artifact_errors.append(
+                "recovery/root/%s mode %04o, expected 0755"
+                % (STAGE2_PROXY_REL, mode)
+            )
+        if len(proxy_data) != STAGE2_PROXY_SIZE:
+            artifact_errors.append(
+                "recovery/root/%s size %d, expected %d"
+                % (STAGE2_PROXY_REL, len(proxy_data), STAGE2_PROXY_SIZE)
+            )
+        if proxy_data[:4] != b"\x7fELF":
+            artifact_errors.append(
+                "recovery/root/%s is not ELF (magic %r)"
+                % (STAGE2_PROXY_REL, proxy_data[:4])
+            )
+        digest = hashlib.sha256(proxy_data).hexdigest()
+        if digest != STAGE2_PROXY_SHA256:
+            artifact_errors.append(
+                "recovery/root/%s SHA-256 %s, expected %s"
+                % (STAGE2_PROXY_REL, digest, STAGE2_PROXY_SHA256)
+            )
+    if artifact_errors:
+        report.fail(
+            "Stage 2 prodNV storage proxy artifact validation failed: %s"
+            % "; ".join(artifact_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 stock sprdstorageproxyd is a regular 0755 ELF, size "
+            "%d, SHA-256 %s"
+            % (STAGE2_PROXY_SIZE, STAGE2_PROXY_SHA256)
+        )
+
+    rc_errors: List[str] = []
+    rc_text: Optional[str] = None
+    rc_path = overlay / STAGE2_RC_REL
+    try:
+        rc_st = rc_path.lstat()
+    except OSError as exc:
+        rc_errors.append(
+            "missing recovery/root/%s: %s" % (STAGE2_RC_REL, exc)
+        )
+    else:
+        if rc_path.is_symlink() or not stat.S_ISREG(rc_st.st_mode):
+            rc_errors.append(
+                "recovery/root/%s must be a regular non-symlink file"
+                % STAGE2_RC_REL
+            )
+        else:
+            mode = rc_st.st_mode & 0o777
+            if mode != 0o644:
+                rc_errors.append(
+                    "recovery/root/%s mode %04o, expected 0644"
+                    % (STAGE2_RC_REL, mode)
+                )
+            try:
+                rc_bytes = rc_path.read_bytes()
+            except OSError as exc:
+                rc_errors.append(
+                    "cannot read recovery/root/%s: %s" % (STAGE2_RC_REL, exc)
+                )
+            else:
+                if not rc_bytes:
+                    rc_errors.append(
+                        "recovery/root/%s is empty" % STAGE2_RC_REL
+                    )
+                if b"\x00" in rc_bytes:
+                    rc_errors.append(
+                        "recovery/root/%s contains NUL bytes" % STAGE2_RC_REL
+                    )
+                if rc_bytes and not rc_bytes.endswith(b"\n"):
+                    rc_errors.append(
+                        "recovery/root/%s must end with a trailing newline"
+                        % STAGE2_RC_REL
+                    )
+                try:
+                    rc_text = rc_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    rc_errors.append(
+                        "recovery/root/%s is not valid UTF-8" % STAGE2_RC_REL
+                    )
+
+    if rc_text is not None:
+        comments = [
+            raw.strip()
+            for raw in rc_text.splitlines()
+            if raw.lstrip().startswith("#")
+        ]
+        if not comments:
+            rc_errors.append(
+                "recovery/root/%s must include a concise comment explaining "
+                "the recovery-only prodNV gate" % STAGE2_RC_REL
+            )
+        else:
+            comment_text = " ".join(comments).lower()
+            if "recovery" not in comment_text or "prodnv" not in comment_text:
+                rc_errors.append(
+                    "recovery/root/%s comment must explain the recovery-only "
+                    "prodNV gate" % STAGE2_RC_REL
+                )
+        for raw in rc_text.splitlines():
+            code = strip_line_comment(raw, False).strip()
+            if not code:
+                continue
+            tokens = code.split()
+            if tokens and tokens[0] == "on":
+                rc_errors.append(
+                    "recovery/root/%s must not define action triggers: %s"
+                    % (STAGE2_RC_REL, code)
+                )
+            if "mkdir" in code:
+                rc_errors.append(
+                    "recovery/root/%s must not create directories: %s"
+                    % (STAGE2_RC_REL, code)
+                )
+            if any(
+                marker in code
+                for marker in (
+                    "factorytest",
+                    "ro.bootmode=cali",
+                    "vendor.sprd.storageproxyd.enabled",
+                    "ro.vendor.tee.gpapi.support",
+                    "post-fs-data",
+                    "class late_start",
+                    "storageproxyd_android.rc",
+                    "vendor.rpmbproxy",
+                    "vendor.nsproxy",
+                    "vendor.teensproxy",
+                    "vendor.emmcproxy",
+                    "vendor.plaintext",
+                )
+            ):
+                rc_errors.append(
+                    "recovery/root/%s must not contain stock triggers or "
+                    "unrelated storage proxies: %s" % (STAGE2_RC_REL, code)
+                )
+        sections = _parse_rc_sections(rc_text)
+        if len(sections) != 2:
+            rc_errors.append(
+                "recovery/root/%s: expected exactly two service sections "
+                "and no triggers, found %d"
+                % (STAGE2_RC_REL, len(sections))
+            )
+        else:
+            by_name: Dict[str, Dict[str, object]] = {}
+            for section in sections:
+                header = " ".join(str(section["header"]).split())
+                if section["kind"] != "service":
+                    rc_errors.append(
+                        "recovery/root/%s: expected a service section, found %s"
+                        % (STAGE2_RC_REL, section["kind"])
+                    )
+                    continue
+                parts = header.split()
+                if len(parts) < 2:
+                    rc_errors.append(
+                        "recovery/root/%s: malformed service header %r"
+                        % (STAGE2_RC_REL, header)
+                    )
+                    continue
+                by_name[parts[1]] = section
+            if set(by_name) != {
+                "vendor.sprdstorage-setup",
+                "vendor.prodproxy",
+            }:
+                rc_errors.append(
+                    "recovery/root/%s: expected services vendor.sprdstorage-"
+                    "setup and vendor.prodproxy, found %s"
+                    % (STAGE2_RC_REL, ", ".join(sorted(by_name)) or "none")
+                )
+            for name, expected_header, expected_options in (
+                (
+                    "vendor.sprdstorage-setup",
+                    STAGE2_SETUP_SERVICE_LINE,
+                    list(STAGE2_SETUP_OPTIONS),
+                ),
+                (
+                    "vendor.prodproxy",
+                    STAGE2_PROXY_SERVICE_LINE,
+                    list(STAGE2_PROXY_OPTIONS),
+                ),
+            ):
+                section = by_name.get(name)
+                if section is None:
+                    continue
+                header = " ".join(str(section["header"]).split())
+                if header != expected_header:
+                    rc_errors.append(
+                        "recovery/root/%s: %s service header %r, expected %r"
+                        % (STAGE2_RC_REL, name, header, expected_header)
+                    )
+                options = _section_command_texts(section)
+                if name == "vendor.prodproxy" and any(
+                    option == "user" or option.startswith("user ")
+                    for option in options
+                ):
+                    rc_errors.append(
+                        "recovery/root/%s: %s must omit user (binary drops "
+                        "to uid/gid 1000 itself)"
+                        % (STAGE2_RC_REL, name)
+                    )
+                if options != expected_options:
+                    rc_errors.append(
+                        "recovery/root/%s: %s options %r, expected exactly %r"
+                        % (STAGE2_RC_REL, name, options, expected_options)
+                    )
+    if rc_errors:
+        report.fail(
+            "Stage 2 storageproxyd_recovery.rc validation failed: %s"
+            % "; ".join(rc_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 recovery/root/%s defines disabled helper and "
+            "vendor.prodproxy services with exact prodnv args/options, no "
+            "user on the proxy, no stock triggers and no unrelated proxies"
+            % STAGE2_RC_REL
+        )
+
+    helper_errors: List[str] = []
+    helper_text: Optional[str] = None
+    helper_path = overlay / STAGE2_HELPER_REL
+    try:
+        helper_st = helper_path.lstat()
+    except OSError as exc:
+        helper_errors.append(
+            "missing recovery/root/%s: %s" % (STAGE2_HELPER_REL, exc)
+        )
+    else:
+        if helper_path.is_symlink() or not stat.S_ISREG(helper_st.st_mode):
+            helper_errors.append(
+                "recovery/root/%s must be a regular non-symlink file"
+                % STAGE2_HELPER_REL
+            )
+        else:
+            mode = helper_st.st_mode & 0o777
+            if mode != 0o755:
+                helper_errors.append(
+                    "recovery/root/%s mode %04o, expected 0755"
+                    % (STAGE2_HELPER_REL, mode)
+                )
+            try:
+                helper_bytes = helper_path.read_bytes()
+            except OSError as exc:
+                helper_errors.append(
+                    "cannot read recovery/root/%s: %s"
+                    % (STAGE2_HELPER_REL, exc)
+                )
+            else:
+                if not helper_bytes:
+                    helper_errors.append(
+                        "recovery/root/%s is empty" % STAGE2_HELPER_REL
+                    )
+                if b"\x00" in helper_bytes:
+                    helper_errors.append(
+                        "recovery/root/%s contains NUL bytes"
+                        % STAGE2_HELPER_REL
+                    )
+                if helper_bytes and not helper_bytes.endswith(b"\n"):
+                    helper_errors.append(
+                        "recovery/root/%s must end with a trailing newline"
+                        % STAGE2_HELPER_REL
+                    )
+                try:
+                    helper_text = helper_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    helper_errors.append(
+                        "recovery/root/%s is not valid UTF-8"
+                        % STAGE2_HELPER_REL
+                    )
+    if helper_text is not None:
+        missing_helper = [
+            marker
+            for marker in STAGE2_HELPER_MARKERS
+            if marker not in helper_text
+        ]
+        if missing_helper:
+            helper_errors.append(
+                "recovery/root/%s missing marker(s): %s"
+                % (STAGE2_HELPER_REL, ", ".join(missing_helper))
+            )
+        mkdir_lines: List[str] = []
+        starts: List[str] = []
+        for number, raw in enumerate(helper_text.splitlines(), 1):
+            code = strip_line_comment(raw, False).strip()
+            if not code:
+                continue
+            if "mkdir" in code:
+                mkdir_lines.append(code)
+                if (
+                    "productinfo" in code
+                    or "sprd_ss" in code
+                    or "PRODUCTINFO_DIR" in code
+                    or "SS_DIR" in code
+                ):
+                    helper_errors.append(
+                        "recovery/root/%s:%d must never create productinfo/"
+                        "sprd_ss: %s" % (STAGE2_HELPER_REL, number, code)
+                    )
+            if re.search(r"(?:^|[;&|]\s*)(?:stop|restart)\s+", code):
+                helper_errors.append(
+                    "recovery/root/%s:%d must not stop/restart services: %s"
+                    % (STAGE2_HELPER_REL, number, code)
+                )
+            if any(
+                marker in code
+                for marker in (
+                    "tsupplicant",
+                    "gatekeeper",
+                    "setprop",
+                    "rmdir",
+                )
+            ):
+                helper_errors.append(
+                    "recovery/root/%s:%d references forbidden action: %s"
+                    % (STAGE2_HELPER_REL, number, code)
+                )
+            match = re.search(r"(?:^|[;&|]\s*)start\s+(\S+)", code)
+            if match:
+                starts.append(match.group(1))
+        expected_mkdir = (
+            'mkdir -p "$MOUNT_POINT" || fail "cannot create mount point '
+            '$MOUNT_POINT"'
+        )
+        if mkdir_lines != [expected_mkdir]:
+            helper_errors.append(
+                "recovery/root/%s must only mkdir the /mnt/vendor mount "
+                "point, found %r" % (STAGE2_HELPER_REL, mkdir_lines)
+            )
+        if starts != ["vendor.prodproxy"]:
+            helper_errors.append(
+                "recovery/root/%s must start only vendor.prodproxy, found %r"
+                % (STAGE2_HELPER_REL, starts)
+            )
+        if 'fail "missing $SS_DIR on mounted prodNV; refusing empty ' \
+            'directory fallback"' not in helper_text:
+            helper_errors.append(
+                "recovery/root/%s must fail closed when prodNV lacks "
+                "productinfo/sprd_ss" % STAGE2_HELPER_REL
+            )
+    if helper_errors:
+        report.fail(
+            "Stage 2 prodNV setup helper validation failed: %s"
+            % "; ".join(helper_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 recovery/root/%s is a 0755 fail-closed helper that "
+            "mounts real prodNV ext4 at /mnt/vendor via mmcblk0p1, verifies "
+            "existing productinfo/sprd_ss without creating it, waits for "
+            "trusty-ipc-dev0 and starts only vendor.prodproxy"
+            % STAGE2_HELPER_REL
+        )
+
+    rc_scope_errors: List[str] = []
+    if overlay.is_dir():
+        allowed_storage_paths = {STAGE2_PROXY_REL, STAGE2_RC_REL}
+        for path in sorted(overlay.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(overlay).as_posix()
+            lower = rel.lower()
+            if "storageproxyd_android.rc" in lower:
+                rc_scope_errors.append(
+                    "forbidden stock storageproxyd_android.rc path: "
+                    "recovery/root/%s" % rel
+                )
+            if (
+                "storageproxy" in lower or "sprdstorage" in lower
+            ) and rel not in allowed_storage_paths:
+                rc_scope_errors.append(
+                    "forbidden extra Stage 2 storage-proxy path: "
+                    "recovery/root/%s" % rel
+                )
+        for rc_file in sorted(overlay.rglob("*.rc")):
+            rel = rc_file.relative_to(root).as_posix()
+            lines = _active_code_lines(rc_file)
+            if lines is None:
+                continue
+            for number, code in lines:
+                if any(
+                    marker in code
+                    for marker in (
+                        "vendor.rpmbproxy",
+                        "vendor.nsproxy",
+                        "vendor.teensproxy",
+                        "vendor.emmcproxy",
+                        "vendor.plaintext",
+                        "storageproxyd_android.rc",
+                    )
+                ):
+                    rc_scope_errors.append(
+                        "%s:%d: forbidden stock/unrelated storage proxy: %s"
+                        % (rel, number, code)
+                    )
+                if "mkdir" in code and (
+                    "productinfo" in code
+                    or "sprd_ss" in code
+                    or "/mnt/vendor" in code
+                ):
+                    rc_scope_errors.append(
+                        "%s:%d: forbidden rootfs productinfo/mnt/vendor "
+                        "mkdir fallback: %s" % (rel, number, code)
+                    )
+    common = overlay / STAGE2_COMMON_RC_REL
+    common_text: Optional[str] = None
+    if not common.is_file():
+        rc_scope_errors.append(
+            "missing recovery/root/%s" % STAGE2_COMMON_RC_REL
+        )
+    else:
+        common_text = read_text_safe(common)
+        if common_text is None:
+            rc_scope_errors.append(
+                "recovery/root/%s is unreadable or binary"
+                % STAGE2_COMMON_RC_REL
+            )
+        else:
+            active_common = [
+                (number, code)
+                for number, code in _active_code_lines(common) or []
+            ]
+            for number, code in active_common:
+                if "/mnt/vendor/productinfo" in code or (
+                    "mkdir" in code and "/mnt/vendor" in code
+                ):
+                    rc_scope_errors.append(
+                        "recovery/root/%s:%d retains rootfs /mnt/vendor "
+                        "productinfo fallback: %s"
+                        % (STAGE2_COMMON_RC_REL, number, code)
+                    )
+            sections = _parse_rc_sections(common_text)
+            if not sections:
+                rc_scope_errors.append(
+                    "recovery/root/%s has no action block"
+                    % STAGE2_COMMON_RC_REL
+                )
+            else:
+                last = sections[-1]
+                last_header = " ".join(str(last["header"]).split())
+                last_commands = _section_command_texts(last)
+                if (
+                    last_header != FBE_KEYRING_TRIGGER
+                    or last_commands != [FBE_KEYRING_ACTION]
+                ):
+                    rc_scope_errors.append(
+                        "deferred install_keyring block changed: final action "
+                        "is %r with commands %r"
+                        % (last_header, last_commands)
+                    )
+    if rc_scope_errors:
+        report.fail(
+            "Stage 2 storage-proxy scope/rootfs fallback validation failed: %s"
+            % "; ".join(rc_scope_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 contains only the prodNV storage-proxy artifacts, "
+            "removes the rootfs /mnt/vendor/productinfo mkdir fallback and "
+            "keeps the deferred install_keyring block unchanged"
+        )
+
+    board_errors: List[str] = []
+    board_rc = overlay / STAGE2_BOARD_RC_REL
+    if not board_rc.is_file():
+        board_errors.append(
+            "missing recovery/root/%s" % STAGE2_BOARD_RC_REL
+        )
+    else:
+        board_text = read_text_safe(board_rc)
+        if board_text is None:
+            board_errors.append(
+                "recovery/root/%s is unreadable or binary"
+                % STAGE2_BOARD_RC_REL
+            )
+        else:
+            boot_commands: List[str] = []
+            for section in _parse_rc_sections(board_text):
+                header = " ".join(str(section["header"]).split())
+                if section["kind"] == "on" and header == "on boot":
+                    boot_commands.extend(_section_command_texts(section))
+            expected_boot = [
+                "class_start core",
+                "class_start hal",
+                "class_start early_hal",
+                "start vendor.sprdstorage-setup",
+            ]
+            if boot_commands != expected_boot:
+                board_errors.append(
+                    "board rc on boot commands %r, expected exactly %r"
+                    % (boot_commands, expected_boot)
+                )
+            for rc_file in sorted(overlay.rglob("*.rc")):
+                rel = rc_file.relative_to(root).as_posix()
+                text = read_text_safe(rc_file)
+                if text is None:
+                    continue
+                for section in _parse_rc_sections(text):
+                    if section["kind"] != "on":
+                        continue
+                    for command in _section_command_texts(section):
+                        if command.startswith("start vendor.prodproxy") or (
+                            any(
+                                marker in command
+                                for marker in (
+                                    "vendor.rpmbproxy",
+                                    "vendor.nsproxy",
+                                    "vendor.teensproxy",
+                                )
+                            )
+                        ):
+                            board_errors.append(
+                                "%s: rc action must not start vendor.prodproxy "
+                                "or unrelated proxies directly: %s"
+                                % (rel, command)
+                            )
+    if board_errors:
+        report.fail(
+            "Stage 2 board rc ordering validation failed: %s"
+            % "; ".join(board_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 board on boot starts core/hal/early_hal classes before "
+            "the vendor.sprdstorage-setup helper and never starts "
+            "vendor.prodproxy directly from an rc action"
+        )
+
+    test_path = root / STAGE2_TEST_REL
+    if not test_path.is_file():
+        report.fail(
+            "Stage 2 tests missing: %s" % STAGE2_TEST_REL
+        )
+    else:
+        test_text = read_text_safe(test_path)
+        if test_text is None:
+            report.fail("%s is unreadable or binary" % STAGE2_TEST_REL)
+        else:
+            missing_test = [
+                marker
+                for marker in (
+                    "test_stock_sprdstorageproxyd_artifact_exact",
+                    "test_storageproxyd_recovery_rc_exact_services_and_options",
+                    "test_helper_fail_closed_mount_and_start_only_proxy",
+                    "test_board_common_stage1_and_no_rootfs_fallback",
+                )
+                if marker not in test_text
+            ]
+            if missing_test:
+                report.fail(
+                    "Stage 2 tests lack coverage marker(s): %s"
+                    % ", ".join(missing_test)
+                )
+            else:
+                report.ok(
+                    "%s covers the exact stock binary, rc services/options, "
+                    "fail-closed helper, board/common invariants and "
+                    "no-rootfs-fallback behavior" % STAGE2_TEST_REL
+                )
+
+    audit = root / "recovery" / "OVERLAY_AUDIT.md"
+    if not audit.is_file():
+        report.fail("Stage 2 audit missing: recovery/OVERLAY_AUDIT.md")
+    else:
+        audit_text = read_text_safe(audit)
+        if audit_text is None:
+            report.fail("recovery/OVERLAY_AUDIT.md is unreadable or binary")
+        else:
+            match = re.search(
+                r"(?m)^%s[ \t]*$" % re.escape(STAGE2_AUDIT_HEADING),
+                audit_text,
+            )
+            if match is None:
+                report.fail(
+                    "Stage 2 audit section 21 missing or mistitled from "
+                    "recovery/OVERLAY_AUDIT.md"
+                )
+            else:
+                rest = audit_text[match.end():]
+                next_heading = re.search(r"(?m)^##\s+", rest)
+                section_text = (
+                    rest[:next_heading.start()] if next_heading else rest
+                )
+                required_terms = (
+                    "96,776",
+                    STAGE2_PROXY_SHA256,
+                    "0755",
+                    "sprdstorageproxyd",
+                    "storageproxyd_recovery.rc",
+                    "vendor.prodproxy",
+                    "-f prodnv",
+                    "/dev/trusty-ipc-dev0",
+                    "/mnt/vendor/productinfo/sprd_ss",
+                    "rmx3834-prodnv-setup.sh",
+                    "/dev/block/by-name/prodnv",
+                    "/dev/block/mmcblk0p1",
+                    "ext4",
+                    "noatime,nosuid,nodev,nomblk_io_submit,noauto_da_alloc",
+                    "/proc/mounts",
+                    "mountpoint",
+                    "never create",
+                    "no libraries are copied",
+                    "client.tn",
+                    "line 330",
+                    "-13",
+                    "unchanged PIDs",
+                    "hwservicemanager",
+                    "tsupplicant",
+                    "gatekeeper",
+                    "one PIN",
+                    "STAGE2_PRE_PIN_COMMAND",
+                    "STAGE2_MOUNT_CHECK_COMMAND",
+                    "rpmb",
+                    "teens",
+                )
+                missing_terms = [
+                    term for term in required_terms if term not in section_text
+                ]
+                if not section_text.strip() or missing_terms:
+                    report.fail(
+                        "Stage 2 audit section 21 is incomplete; missing: %s"
+                        % (
+                            ", ".join(missing_terms)
+                            if missing_terms
+                            else "content"
+                        )
+                    )
+                else:
+                    report.ok(
+                        "Stage 2 audit section 21 documents stock binary "
+                        "provenance, prodNV mount gate, helper/rc details, "
+                        "hardware pre-PIN gate and deferred proxies"
+                    )
+
+    docs_errors: List[str] = []
+    for rel in ("README.md", "AGENTS.md"):
+        doc_path = root / rel
+        if not doc_path.is_file():
+            docs_errors.append("missing %s" % rel)
+            continue
+        doc_text = read_text_safe(doc_path)
+        if doc_text is None:
+            docs_errors.append("%s is unreadable or binary" % rel)
+            continue
+        missing_terms = [
+            term
+            for term in (
+                "Stage 2",
+                "96,776",
+                STAGE2_PROXY_SHA256,
+                "sprdstorageproxyd",
+                "storageproxyd_recovery.rc",
+                "rmx3834-prodnv-setup.sh",
+                "/dev/block/by-name/prodnv",
+                "/dev/block/mmcblk0p1",
+                "/mnt/vendor/productinfo/sprd_ss",
+                "no libraries are copied",
+                "client.tn",
+                "line 330",
+                "-13",
+                "never create",
+                "one PIN",
+                "STAGE2_PRE_PIN_COMMAND",
+                "STAGE2_MOUNT_CHECK_COMMAND",
+                "rpmb",
+                "teens",
+            )
+            if term not in doc_text
+        ]
+        if missing_terms:
+            docs_errors.append(
+                "%s missing Stage 2 marker(s): %s"
+                % (rel, ", ".join(missing_terms))
+            )
+    if docs_errors:
+        report.fail(
+            "Stage 2 documentation incomplete: %s" % "; ".join(docs_errors)
+        )
+    else:
+        report.ok(
+            "README.md and AGENTS.md document Stage 2 artifacts/hashes, "
+            "fail-closed prodNV mount gate, hardware pre-PIN gate and "
+            "deferred proxies"
+        )
+
+    build_script = root / "ci" / "build_orangefox.sh"
+    build_errors: List[str] = []
+    if not build_script.is_file():
+        build_errors.append("missing ci/build_orangefox.sh")
+    else:
+        build_text = read_text_safe(build_script)
+        if build_text is None:
+            build_errors.append("ci/build_orangefox.sh is unreadable or binary")
+        else:
+            build_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in build_text.splitlines()
+            )
+            for marker in (
+                "verify_stage2_prodnv_proxy",
+                "STAGE2_STATUS",
+                "STAGE2_RESULT",
+                "stage2_prodnv_storage_proxy:",
+                "stage2_prodnv_storage_proxy_verify:",
+                STAGE2_PROXY_REL,
+                STAGE2_RC_REL,
+                STAGE2_HELPER_REL,
+                STAGE2_PROXY_SHA256,
+                STAGE2_PROXY_SERVICE_LINE,
+                STAGE2_SETUP_SERVICE_LINE,
+                "/mnt/vendor/productinfo/sprd_ss",
+                "start vendor.sprdstorage-setup",
+            ):
+                if marker not in build_active:
+                    build_errors.append("missing marker %s" % marker)
+            if build_active.count("verify_stage2_prodnv_proxy") < 2:
+                build_errors.append(
+                    "verify_stage2_prodnv_proxy definition and call"
+                )
+    if build_errors:
+        report.fail(
+            "Stage 2 build wiring invalid: %s" % "; ".join(build_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 ci/build_orangefox.sh defines/calls "
+            "verify_stage2_prodnv_proxy and records Stage 2 summary fields"
+        )
+
+    github_ci = root / ".github" / "workflows" / "build-orangefox.yml"
+    github_errors: List[str] = []
+    if not github_ci.is_file():
+        github_errors.append(
+            "missing .github/workflows/build-orangefox.yml"
+        )
+    else:
+        github_text = read_text_safe(github_ci)
+        if github_text is None:
+            github_errors.append(
+                ".github/workflows/build-orangefox.yml is unreadable or binary"
+            )
+        else:
+            github_active = "\n".join(
+                strip_line_comment(raw, False)
+                for raw in github_text.splitlines()
+            )
+            for marker in (
+                "Verify Stage 2 prodNV storage proxy payload",
+                "STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt",
+                STAGE2_PROXY_REL,
+                STAGE2_RC_REL,
+                STAGE2_HELPER_REL,
+                STAGE2_PROXY_SHA256,
+                STAGE2_PROXY_SERVICE_LINE,
+                STAGE2_SETUP_SERVICE_LINE,
+                "client.tn",
+                "line 330",
+                "/mnt/vendor/productinfo/sprd_ss",
+            ):
+                if marker not in github_active:
+                    github_errors.append(
+                        "workflow payload verification missing %s" % marker
+                    )
+    if github_errors:
+        report.fail(
+            "Stage 2 GitHub Actions workflow invalid: %s"
+            % "; ".join(github_errors)
+        )
+    else:
+        report.ok(
+            "Stage 2 .github/workflows/build-orangefox.yml verifies the "
+            "prepared prodNV proxy payload, helper/rc gate and hardware "
+            "pre-PIN markers"
         )
 
 
@@ -6504,6 +7400,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     check_run15_boot_hal(root, report)
     check_run16_boot_hal_provider(root, report)
     check_stage1_tsupplicant_closure(root, report)
+    check_stage2_prodnv_proxy(root, report)
     check_torch_flashlight_patch(root, report)
     check_fastboot_udc_retry(root, report)
     check_fastboot_health_service(root, report)

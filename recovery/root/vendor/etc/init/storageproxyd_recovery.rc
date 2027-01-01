@@ -1,0 +1,17 @@
+# Recovery-only prodNV setup gate and stock Trusty storage proxy.
+# vendor.sprdstorage-setup mounts real prodNV at /mnt/vendor, verifies the
+# existing /mnt/vendor/productinfo/sprd_ss directory on that mount, and then
+# starts only vendor.prodproxy. Stock storageproxyd_android.rc triggers and
+# the rpmb/ns/teens proxies are intentionally not copied.
+service vendor.sprdstorage-setup /system/bin/rmx3834-prodnv-setup.sh
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:recovery:s0
+
+service vendor.prodproxy /vendor/bin/sprdstorageproxyd -f prodnv -d /dev/trusty-ipc-dev0 -p /mnt/vendor/productinfo/sprd_ss
+    disabled
+    oneshot
+    group system
+    seclabel u:r:recovery:s0

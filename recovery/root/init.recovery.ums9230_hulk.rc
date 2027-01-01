@@ -7,8 +7,11 @@ import /init.recovery.common.rc
 
 # OrangeFox etc/init.rc only starts class default on boot.  The stock
 # vendor rc files under /vendor/etc/init put tee_rpc in core, trusty and
-# gatekeeper in hal, and keymint in early_hal.
+# gatekeeper in hal, and keymint in early_hal.  Stage 2 starts the prodNV
+# setup helper last; it mounts real prodNV and then starts only the disabled
+# vendor.prodproxy service.
 on boot
     class_start core
     class_start hal
     class_start early_hal
+    start vendor.sprdstorage-setup

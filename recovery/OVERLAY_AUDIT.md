@@ -2484,8 +2484,9 @@ init: Service 'boot-hal-1-2' (pid ...) exited with status 1
 
 > **Status: statically validated and unit-tested only; not built or
 > hardware-tested.** This section records the Stage 1 Gatekeeper/TAM closure
-> added on `test/next-fbe`. Stage 2 storage proxies are deferred and are not
-> included.
+> added on `test/next-fbe`. Stage 1 adds no storage proxies; the separate
+> Stage 2 prodNV storage proxy is recorded in section 21 and adds only the
+> prodNV proxy.
 
 ### 20.1 Failure addressed
 
@@ -2556,10 +2557,10 @@ Stage 1 adds exactly three files under `recovery/root/`:
   `recovery/root/init.recovery.common.rc` and is unchanged.
 - UI files, board rc ordering, gatekeeper rc, keymint, linker/`ld.config.txt`,
   fstab, SELinux policy/contexts and the VINTF manifest are not modified.
-- **storage proxies are not included**: no `sprdstorageproxyd`, no
-  `storageproxyd_android.rc`/`storageproxyd_recovery.rc`, and no rpmb/ns/
-  prodnv/teens proxy service or trigger is added. The optional storage-proxy
-  Stage 2 remains deferred until hardware evidence shows a need; stock
+- **Stage 1 adds no storage proxies**: Stage 1 adds no `sprdstorageproxyd`,
+  no `storageproxyd_android.rc`/`storageproxyd_recovery.rc`, and no storage
+  proxy service or trigger. The separate Stage 2 prodNV proxy in section 21
+  adds only `vendor.prodproxy`; rpmb/ns/teens proxies remain deferred. Stock
   `storageproxyd_android.rc` cannot be copied verbatim because its early
   `post-fs-data`/`class core` mkdirs and services run before `/data` and
   `/mnt/vendor` are mounted and its `ro.vendor.tee.gpapi.support=true` trigger
@@ -2605,8 +2606,9 @@ auth-token vs storage/v2 errors rather than retrying blindly.
   disabled/oneshot/triggers/duplicates/storage proxy, `class hal` gatekeeper
   rc, core-before-hal board ordering and unchanged deferred keyring block.
 - `ci/validate_static.py` adds `check_stage1_tsupplicant_closure` with
-  fail-closed static checks for artifacts, rc, unique services, absent Stage 2
-  files/rc, unchanged gatekeeper/board/keyring state, docs/audit and
+  fail-closed static checks for artifacts, rc, unique services, only the
+  exact Stage 2 prodNV artifacts allowed with unrelated storage proxies
+  absent, unchanged gatekeeper/board/keyring state, docs/audit and
   build/workflow wiring; `tests/test_validate_static.py` adds mutation
   coverage in repository style.
 - `ci/build_orangefox.sh` adds `verify_stage1_tsupplicant_closure`
@@ -2620,7 +2622,156 @@ auth-token vs storage/v2 errors rather than retrying blindly.
   TAM verification control flow was not resolved statically. Recovery has no
   `gatekeeperd`, and whether recovery's gatekeeper Verify request uses v0/v1
   (storage-free on success) or v2 (TN/TD-dependent) is unproven. Failed-PIN
-  bookkeeping and Enroll/Delete storage dependencies also remain open. If
-  hardware shows storage-specific failures only after TAM loading succeeds,
-  evaluate the optional ns/prodnv storage proxies as Stage 2 after `/data`
-  and `/mnt/vendor` are really mounted.
+  bookkeeping and Enroll/Delete storage dependencies also remain open. The
+  separate Stage 2 (section 21) now adds only the prodNV storage proxy and a
+  fail-closed mount gate after `/mnt/vendor` is really mounted; ns/rpmb/
+  teens proxies remain deferred.
+
+## 21. Stage 2: prodNV storage proxy and fail-closed mount gate
+
+> **Status: statically validated and unit-tested only; not built or
+> hardware-tested.** This section records the Stage 2 prodNV-only storage
+> proxy added on `test/next-fbe`.
+
+### 21.1 Failure addressed and scope
+
+Recovery Verify reached the Gatekeeper TA and followed its v2
+`GetSecureFailureRecord` path, but the TA's TN open had no storage proxy:
+`com.android.trusty.storage.client.tn` was absent because no
+`sprdstorageproxyd -f prodnv` process was running. The failed TN open timed
+out with `-13`, Verify reported status `3`, and the HAL emitted `fail:3`.
+Stock `sprdstorageproxyd` for prodNV serves that TN from the prodNV
+filesystem mounted at `/mnt/vendor` (`/dev/block/by-name/prodnv` resolves to
+`/dev/block/mmcblk0p1`, ext4), using the existing
+`/mnt/vendor/productinfo/sprd_ss` directory. Recovery previously had no
+`/mnt/vendor` mount and only an init-created empty
+`/mnt/vendor/productinfo` directory. Stage 2 is deliberately minimal: only
+the `prodnv` proxy is added; `rpmb`, `ns`, `emmc` and `teens` proxies are not
+added, `client.td` is not causal, and no Gatekeeper/tsupplicant restart is
+needed because the TA opens TN on each Verify.
+
+### 21.2 Overlay inventory and provenance
+
+Stage 2 adds exactly three files under `recovery/root/` and edits two rc
+files:
+
+| Overlay file | Provenance | Size | Mode | SHA-256 |
+| --- | --- | ---: | --- | --- |
+| `vendor/bin/sprdstorageproxyd` | stock `vendor_a/bin/sprdstorageproxyd`, copied byte-exact | 96,776 B | `0755` | `1dc7403462f9ba422b21440cbe4ad825774a76e67b3727ec1d80a7cc3388b473` |
+| `vendor/etc/init/storageproxyd_recovery.rc` | authored recovery-only prodNV helper/proxy services | 707 B | `0644` | `ab733d50da3e316db0a6965c30081ad42415228be40ad0222637a7f6f2abdbb5` |
+| `system/bin/rmx3834-prodnv-setup.sh` | authored fail-closed root setup helper | 4,174 B | `0755` | `51bfba52df64be34136b7b8620fba7bd1576c3b868189f35475d3bd82b220d08` |
+
+- `sprdstorageproxyd` is the byte-identical stock ELF64 AArch64 binary
+  (96,776 B, mode `0755`). All eight `DT_NEEDED` libraries are already
+  present in recovery `/system/lib64`; **no libraries are copied** and no
+  linker/`ld.config.txt` change is needed. At startup it logs
+  `ss filesystem: <path>` and `trusty dev: <path>`; `-f prodnv` stores the
+  `-p` path only and does not create or validate
+  `/mnt/vendor/productinfo/sprd_ss`.
+- The authored `recovery/root/vendor/etc/init/storageproxyd_recovery.rc`
+  contains a concise comment explaining the recovery-only prodNV gate and
+  defines exactly two disabled oneshot services, with no `on` triggers, no
+  mkdir and no stock `factorytest`/`ro.bootmode=cali`/
+  `vendor.sprd.storageproxyd.enabled`/`ro.vendor.tee.gpapi.support`
+  triggers:
+
+  ```rc
+  service vendor.sprdstorage-setup /system/bin/rmx3834-prodnv-setup.sh
+      user root
+      group root system
+      disabled
+      oneshot
+      seclabel u:r:recovery:s0
+
+  service vendor.prodproxy /vendor/bin/sprdstorageproxyd -f prodnv -d /dev/trusty-ipc-dev0 -p /mnt/vendor/productinfo/sprd_ss
+      disabled
+      oneshot
+      group system
+      seclabel u:r:recovery:s0
+  ```
+
+  `vendor.prodproxy` omits `user` because the stock binary drops to uid/gid
+  1000 itself; both services use `seclabel u:r:recovery:s0` because stock
+  `u:r:tee:s0` is not a recovery drop-in. Stock
+  `storageproxyd_android.rc` is not copied (early `post-fs-data` mkdirs,
+  non-firing `factorytest`, unstared `late_start` in recovery and the
+  `ro.vendor.tee.gpapi.support=true` trigger that starts unrelated
+  `teensproxy`).
+- The authored `system/bin/rmx3834-prodnv-setup.sh` (mode `0755`, root
+  oneshot helper service) waits boundedly for `/dev/block/by-name/prodnv`
+  and requires `realpath` `/dev/block/mmcblk0p1`. It creates only the
+  `/mnt/vendor` mount point (`mkdir -p /mnt/vendor`), never productinfo or
+  `sprd_ss`. If `/mnt/vendor` is already mounted it validates the existing
+  source/fstype; otherwise it mounts
+  `mount -t ext4 -o noatime,nosuid,nodev,nomblk_io_submit,noauto_da_alloc`
+  with bounded retries. It then verifies `/proc/mounts` source resolves to
+  `/dev/block/mmcblk0p1`, fstype `ext4`, and `mountpoint -q /mnt/vendor`.
+  It requires the existing `/mnt/vendor/productinfo/sprd_ss` directory on
+  that real mount and **never creates** `/mnt/vendor/productinfo` or
+  `sprd_ss`: missing content logs the real mount listing and exits non-zero
+  without starting the proxy (fail-closed, no empty-directory fallback).
+  After `/dev/trusty-ipc-dev0` exists it runs only `start vendor.prodproxy`.
+  The helper never starts, stops or restarts `tsupplicant`, `gatekeeper` or
+  any other service.
+- `recovery/root/init.recovery.ums9230_hulk.rc` `on boot` runs
+  `class_start core`, `class_start hal`, `class_start early_hal`, then
+  `start vendor.sprdstorage-setup`; no rc action starts `vendor.prodproxy`
+  directly. `recovery/root/init.recovery.common.rc` removes
+  `mkdir /mnt/vendor/productinfo 0771 system root` and keeps the deferred
+  `install_keyring` block unchanged and last. No UI, fstab, SELinux
+  policy/context, linker, keymint, gatekeeper or tsupplicant file is
+  changed.
+
+### 21.3 Hard evidence gate and hardware pre-PIN procedure
+
+Real prodNV must be mounted before the proxy starts; the helper refuses an
+empty rootfs `/mnt/vendor/productinfo`/`sprd_ss` fallback. On a recovery
+boot using `adb -s YOUR_DEVICE_SERIAL` only (never flash, never create empty
+directories, never loop PIN attempts):
+
+1. Capture `dmesg`, `/tmp/recovery.log`, logcat and Trusty log if available.
+   Expect helper log tag `rmx3834-prodnv-setup` with the real prodNV mount
+   (`/dev/block/mmcblk0p1`, ext4) and `started only vendor.prodproxy`. If
+   missing `/mnt/vendor/productinfo/sprd_ss` is logged, stop; **do not
+   create** an empty `/mnt/vendor/productinfo` or `sprd_ss` directory and do
+   not start/restart services manually.
+2. `STAGE2_PRE_PIN_COMMAND`:
+   `adb -s YOUR_DEVICE_SERIAL shell "ps -A | grep -iE 'tsupp|storageproxy|gatekeeper|hwservicemanager'"`
+   Run twice a few seconds apart. Require two stable reads with **unchanged PIDs** for `hwservicemanager`, `tsupplicant`, the gatekeeper HAL
+   (`android.hardware.gatekeeper@1.0-service.trusty`) and
+   `vendor.prodproxy`.
+3. `STAGE2_MOUNT_CHECK_COMMAND`:
+   `adb -s YOUR_DEVICE_SERIAL shell "grep /mnt/vendor /proc/mounts; ls -ld /mnt/vendor/productinfo/sprd_ss"`
+   Require `/mnt/vendor` mounted from `/dev/block/mmcblk0p1` (or a source
+   resolving to it) with fstype `ext4` and an existing
+   `/mnt/vendor/productinfo/sprd_ss` directory.
+4. Inspect Trusty/logcat for `com.android.trusty.storage.client.tn`
+   creation (`client.tn` created) or at least no TA line 330 `-13` (TN open
+   timeout) error. Only after steps 2-3 pass and Trusty shows `client.tn`
+   or no line 330 `-13` may you type **one PIN**. If the PIN fails, capture
+   logs and classify TIPC/TAM vs auth-token vs storage/v2 vs `-13` errors;
+   do not retry blindly.
+
+### 21.4 Static verification and limitations
+
+- `tests/test_prodnv_stage2.py` checks the exact stock binary
+  size/hash/mode/ELF magic, exact two-service rc and options (disabled
+  oneshot, no user on `vendor.prodproxy`, recovery seclabel, no triggers or
+  forbidden proxies), fail-closed helper markers/mount/verification/start
+  order, board/common invariants, removed rootfs fallback and unchanged
+  Stage 1 files.
+- `ci/validate_static.py` adds `check_stage2_prodnv_proxy` with fail-closed
+  checks for artifacts, rc, helper, scope, board ordering, docs/audit and
+  build/workflow wiring; `tests/test_validate_static.py` adds mutation
+  coverage in repository style.
+- `ci/build_orangefox.sh` adds `verify_stage2_prodnv_proxy`
+  (`STAGE2_STATUS`/`STAGE2_RESULT`, summary
+  `stage2_prodnv_storage_proxy`/`stage2_prodnv_storage_proxy_verify`);
+  `.github/workflows/build-orangefox.yml` separately verifies the prepared
+  payload and writes `STAGE2_PRODNV_PROXY_PAYLOAD_VERIFIED.txt`.
+- **Not proven until hardware:** no build, flash or hardware boot has been
+  run for Stage 2 at the time of this overlay commit. Trusty `client.tn`
+  creation, removal of TA line 330 `-13`, Verify status change from `3`,
+  actual PIN unlock, and TWRP/OrangeFox `Update_Size`/unmount interaction
+  with an early `/mnt/vendor` mount remain to be confirmed on hardware.
+  `rpmb`, `ns` and `teens` proxies are intentionally not included.

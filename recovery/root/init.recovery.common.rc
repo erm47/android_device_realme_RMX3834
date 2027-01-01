@@ -152,7 +152,8 @@ on post-fs-data
     mkdir /data/vendor/ylog 0770 shell system
     mkdir /data/vendor/local/slogmodem 0770 shell system
     mkdir /data/vendor/local/mlogservice 0770 shell system
-    mkdir /mnt/vendor/productinfo 0771 system root
+    # Stage 2: /mnt/vendor/productinfo/sprd_ss must come from real prodNV
+    # mounted by vendor.sprdstorage-setup; never create it in the rootfs.
     mkdir /data/vendor/local/otpdata 0777 system root
 
 on property:ro.debuggable=1
